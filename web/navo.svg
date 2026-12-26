@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="tile" x1="8" y1="0" x2="54" y2="64" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#203662"/>
+      <stop offset=".62" stop-color="#0D1733"/>
+      <stop offset="1" stop-color="#17173D"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x1="15" y1="13" x2="48" y2="51" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7FE4FF"/>
+      <stop offset=".46" stop-color="#549AFF"/>
+      <stop offset="1" stop-color="#8771FF"/>
+    </linearGradient>
+    <linearGradient id="north" x1="47" y1="9" x2="47" y2="51" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#DBF9FF"/>
+      <stop offset=".46" stop-color="#82C7FF"/>
+      <stop offset="1" stop-color="#998CFF"/>
+    </linearGradient>
+  </defs>
+  <rect x=".75" y=".75" width="62.5" height="62.5" rx="14" fill="url(#tile)" stroke="#4568A8" stroke-width="1.5"/>
+  <path fill="url(#ribbon)" d="M12 51V13h10l20 22v16L22 29v22Z"/>
+  <path fill="url(#north)" d="M42 51V23l-6 2.5L47 9l11 16.5-6-2.5v28Z"/>
+</svg>

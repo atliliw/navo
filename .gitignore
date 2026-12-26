@@ -1,0 +1,9 @@
+/target/
+/workspace/
+/.agent-hub/
+/demo-ws/
+/demo-data/
+/.agent-hub-desktop/
+.env
+.env.*
+!.env.example

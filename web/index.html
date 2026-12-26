@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en" translate="no" class="notranslate"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="google" content="notranslate"><title>Navo</title>
+<link rel="icon" href="/assets/navo.ico" type="image/x-icon">
+<link rel="apple-touch-icon" href="/assets/navo.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="/assets/style.css"></head>
+<body>
+<aside id="rail">
+ <div class="brand"><img src="/assets/navo.svg" width="34" height="34" alt="">Navo</div>
+ <button id="new" data-icon="plus"><span data-t="New task"></span><kbd>Ctrl K</kbd></button>
+ <div id="sections"></div>
+ <label class="search" data-icon="search"><input id="query" type="search"></label>
+
+ <nav id="sessions"></nav>
+ <footer><div class="service"><i></i><span id="mode"></span><button id="quit" data-icon="power"></button></div>
+ <div id="path" dir="rtl" translate="no"></div></footer>
+</aside>
+<div id="shade"></div>
+<main>
+ <header><button data-icon="panel" id="menu"></button><select id="project" data-label="Project" aria-label="Project"></select><b>/</b><strong id="title"></strong>
+ <button id="lang"></button><button data-icon="folder" id="files"><span data-t="Files"></span></button></header>
+ <section id="manager" hidden></section>
+ <section id="stage">
+ <div id="hero"><canvas width="1500" height="390"></canvas>
+ <h1 data-t="What shall we build?"></h1><p id="sub"></p></div>
+ <div id="log" hidden><article></article></div>
+ <div id="dock">
+ <div id="composer">
+ <textarea id="task" rows="3" maxlength="32768"></textarea>
+ <div id="route"><select id="flow" data-label="Workflow" aria-label="Workflow"></select><span id="assignment"></span>
+ <label id="checkSelect"><span data-t="Verify"></span><select id="suite" data-label="Test suite" aria-label="Test suite">
+ <option value="" data-t="Off"></option><option value="node">Node.js</option><option value="cargo">Cargo</option><option value="python">Python</option></select></label>
+ <label id="budget" hidden><span data-t="Retries"></span><select id="repairs" data-label="Repair limit" aria-label="Repair limit"><option>0</option><option selected>1</option><option>2</option><option>3</option></select></label></div>
+ <div id="checkNotice" hidden></div>
+ <div class="controls">
+ <label class="picker"><span id="leadIcon"></span><select id="lead" data-label="Lead agent" aria-label="Lead agent"><option value="claude">Claude Code</option><option value="codex">Codex</option></select><span data-icon="down"></span></label>
+ <label class="pair"><input type="checkbox" id="peer"><span data-t="Peer review"></span></label>
+ <select id="reviewer" data-label="Reviewer" aria-label="Reviewer"></select>
+ <button id="send" data-icon="up"></button>
+ </div></div>
+ <div id="templates"></div>
+ <div id="hint"></div>
+ </div>
+ </section>
+</main>
+<aside id="drawer" hidden>
+ <header><strong data-t="Workspace files"></strong><button id="refresh" data-icon="refresh"></button><button id="close" data-icon="close"></button></header>
+ <div id="tree"></div><a id="transcript" target="_blank" rel="noreferrer">transcript.md ↗</a>
+</aside>
+<dialog><header><strong id="filename"></strong><button id="dismiss" data-icon="close"></button></header><pre id="source"></pre></dialog>
+<dialog id="editor"><form id="editForm"></form></dialog>
+<div id="toast" role="status" hidden></div>
+<script src="/assets/app.js"></script></body></html>

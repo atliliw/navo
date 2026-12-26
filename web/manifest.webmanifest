@@ -1,0 +1,12 @@
+{
+  "name": "Navo",
+  "short_name": "Navo",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#10141e",
+  "background_color": "#10141e",
+  "icons": [
+    { "src": "/assets/navo.png", "sizes": "256x256", "type": "image/png" },
+    { "src": "/assets/navo.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

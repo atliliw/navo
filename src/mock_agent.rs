@@ -1,0 +1,144 @@
+//! Deterministic mock agent used by tests and `--mock` demos (no model calls).
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from)
+}
+
+fn say(to: &str, text: &str) -> Result<()> {
+    let run_dir = env_path("AGENT_HUB_RUN_DIR").context("AGENT_HUB_RUN_DIR is not set")?;
+    let role = std::env::var("AGENT_HUB_AGENT").unwrap_or_else(|_| "claude".to_string());
+    let helper = std::env::var("AGENT_HUB_HELPER")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+        .context("cannot locate navo helper executable")?;
+    let status = Command::new(helper)
+        .arg("say")
+        .arg("--run-dir")
+        .arg(&run_dir)
+        .arg("--from")
+        .arg(&role)
+        .arg("--to")
+        .arg(to)
+        .arg("--text")
+        .arg(text)
+        .status()
+        .context("failed to run navo say")?;
+    if !status.success() {
+        bail!("navo say exited with {status}");
+    }
+    Ok(())
+}
+
+fn write_workspace_file(name: &str, content: &str) -> Result<()> {
+    let workspace = env_path("AGENT_HUB_WORKSPACE").unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&workspace)
+        .with_context(|| format!("create workspace {}", workspace.display()))?;
+    let path = workspace.join(name);
+    std::fs::write(&path, content).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+/// Run the mock agent behaviour for `role`/`scenario`.
+pub fn run_mock(role: &str, scenario: &str, prompt: &str) -> Result<()> {
+    // The mock changes a real fixture on repair, never a test runner result.
+    if scenario == "collab" {
+        match prompt.lines().nth(3) {
+            Some("Verified delivery / implement") => {
+                write_workspace_file("mock-delivery.txt", "candidate")?;
+                println!("FINAL: Initial mock implementation");
+                return Ok(());
+            }
+            Some("Verified delivery / repair") => {
+                write_workspace_file("mock-delivery.txt", "repaired")?;
+                println!("FINAL: Repaired mock implementation using supplied evidence");
+                return Ok(());
+            }
+            Some("Verified delivery / review") => {
+                println!("FINAL: APPROVE\nMock review completed");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    match scenario {
+        "request-changes" => {
+            println!("FINAL: REVISE\nMissing edge case");
+        }
+
+        "collab" => match role {
+            "claude" => {
+                let lower = prompt.to_ascii_lowercase();
+                if lower.contains("single-agent mode") {
+                    write_workspace_file(
+                        "claude_final.txt",
+                        "Claude Code finished the task in single-agent mode.\n",
+                    )?;
+                    println!("FINAL: Claude Code completed the task alone");
+                } else if lower.contains("approved: plan reviewed") {
+                    write_workspace_file(
+                        "claude_final.txt",
+                        "Claude Code summarized Codex's review and finished the task.\n",
+                    )?;
+                    println!("FINAL: Claude Code completed the task after Codex review");
+                } else {
+                    write_workspace_file("plan.txt", "claude plan for the shared task\n")?;
+                    say("codex", "Please review plan.txt and apply your change")?;
+                    println!("WAIT: sent review request to codex");
+                }
+            }
+            "codex" => {
+                let lower = prompt.to_ascii_lowercase();
+                if lower.contains("single-agent mode") {
+                    write_workspace_file(
+                        "review.txt",
+                        "codex completed the task in single-agent mode\n",
+                    )?;
+                    println!("FINAL: Codex completed the task alone");
+                } else if lower.contains("claude code completed") {
+                    println!("FINAL: Codex summarized the task after Claude Code review");
+                } else {
+                    write_workspace_file(
+                        "review.txt",
+                        "codex reviewed plan.txt and updated workspace\n",
+                    )?;
+                    say("claude", "approved: plan reviewed and workspace updated")?;
+                    println!("FINAL: Codex reviewed and approved the plan");
+                }
+            }
+            other => bail!("unknown mock role '{other}' (expected claude or codex)"),
+        },
+        "echo" => {
+            println!(
+                "FINAL: mock echo completed: {}",
+                prompt.lines().next().unwrap_or("")
+            );
+        }
+        "sleep" => {
+            std::thread::sleep(Duration::from_secs(60));
+            println!("FINAL: mock sleep completed");
+        }
+        "fail" => {
+            eprintln!("mock agent failure for role {role}");
+            std::process::exit(2);
+        }
+        other => bail!("unknown mock scenario '{other}'"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_scenario_is_rejected() {
+        assert!(run_mock("claude", "nope", "prompt").is_err());
+    }
+}
