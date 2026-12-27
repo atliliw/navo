@@ -1,24 +1,5 @@
-const runners = {
-  node: 'node --test --test-reporter=tap',
-  python: 'python -m unittest discover -v',
-  cargo: 'cargo test --workspace --color never',
-};
-const phaseName = (p) =>
-  t(
-    {
-      snapshot: 'Checking original tests',
-      replay: 'Replaying original tests',
-      replayed: 'Original tests checked',
-      implement: 'Implement',
-      test: 'Testing',
-      repair: 'Repair',
-      review: 'Review',
-      revision: 'Changes requested',
-      retest: 'Retesting',
-      tested: 'Test finished',
-      blocked: 'Blocked',
-    }[p] || 'Preparing',
-  );
+const runners = verificationCommands;
+const phaseName = (p) => t(deliveryPhaseKey(p));
 function runLabel(r) {
   if (!r.delivery || ['cancelled', 'queued'].includes(r.status)) return label(r.status);
   const report = r.last_check || latestReport(r);
@@ -39,11 +20,16 @@ function runLabel(r) {
 function checkNotice() {
   const suite = el('suite').value;
   el('budget').hidden = el('checkNotice').hidden = !suite;
+  if (typeof updateOrdinaryWarning === 'function') updateOrdinaryWarning();
+  if (typeof renderPlan === 'function') renderPlan();
   if (!suite) return;
+  const project = config?.workspace ? shortName(config.workspace) + ' · ' : '';
   el('checkNotice').textContent =
+    project +
     runners[suite] +
     ' · ' +
     t('Trusted projects only. Changed test files trigger a separate run with the originals.');
+  if (typeof ensurePreflight === 'function') ensurePreflight();
 }
 el('suite').onchange = checkNotice;
 
@@ -149,13 +135,33 @@ function repairDraft(r, next = null) {
     selectors(next, '', '');
   }
   restoreVerification(r);
+  const report = latestReport(r);
+  const targetProfile =
+    profile(lead.value) ||
+    (r.assignment?.lead ? profile(r.assignment.lead.id) || r.assignment.lead : null);
+  if (!r.delivery.check_only && typeof beginPlanHandoff === 'function')
+    beginPlanHandoff(handoffModel(r, targetProfile, catalog.profiles));
+  else if (typeof pendingHandoff !== 'undefined') pendingHandoff = null;
   references = next ? [] : r.references || [];
   renderReferences();
-  task.value = latestReport(r)?.original?.replay
-    ? t(
-        'The current tests passed, but the original tests did not. Compare the two results, fix the implementation and preserve the original assertions. Verify both suites.',
-      )
-    : t('Fix the failed tests above. Preserve the original assertions and verify the fix.');
+  if (report?.original?.replay && !report.passed) {
+    task.value = t(
+      'The current tests passed, but the original tests did not. Compare the two results, fix the implementation and preserve the original assertions. Verify both suites.',
+    );
+  } else if (report && !report.passed) {
+    task.value = t(
+      'Fix the failed tests above. Preserve the original assertions and verify the fix.',
+    );
+  } else if (r.budget?.stop_reason) {
+    task.value = format(
+      'The previous run stopped: {reason}. Continue from the candidate changes, preserve the original tests and finish verification.',
+      { reason: t(stopReasonKey(r.budget.stop_reason)) },
+    );
+  } else {
+    task.value = t(
+      'The previous agent run failed. Continue from the candidate changes, preserve the original task and tests, and verify the fix.',
+    );
+  }
   if (!r.delivery.check_only) task.value += '\n\n' + t('Original task') + '\n' + r.task;
   saveDraft();
   task.focus();
@@ -270,8 +276,24 @@ function evidence(r, parent, readOnly = false) {
       'meta',
       box,
     );
+  if (r.delivery && !r.delivery.check_only)
+    node(
+      'div',
+      t(r.isolate === true ? 'Isolated Git worktree' : 'Direct project folder'),
+      'baselineNote',
+      box,
+    );
   const report = latestReport(r);
   renderComparison(r, reports, box);
+  renderBudget(r, box);
+  const changes = typeof reviewLastChanges === 'function' ? reviewLastChanges(r.id) : null;
+  const outcome = deliveryOutcome(r, changes, { tools: config?.tools || {} });
+  if (outcome.kind !== 'ordinary') {
+    const callout = node('div', '', 'deliveryOutcome ' + outcome.tone, box);
+    node('strong', t(outcome.title), '', callout);
+    if (outcome.detail) node('div', t(outcome.detail), 'outcomeDetail', callout);
+    if (outcome.next) node('div', t(outcome.next), 'outcomeNext', callout);
+  }
   if (!active(r)) keepOriginals(r, box);
   if (r.status === 'failed') {
     // A failed assertion alone cannot explain a denied edit or a blocked
@@ -288,23 +310,39 @@ function evidence(r, parent, readOnly = false) {
   }
   if (readOnly) return;
   const actions = node('div', '', 'reportActions', box);
-  if (
+  const failedReport = !!report && report.passed === false;
+  const canRepair =
+    r.delivery &&
     r.status === 'failed' &&
-    last?.phase !== 'blocked' &&
-    report &&
-    !report.passed &&
-    report.exit_code !== null
-  ) {
+    !active(r) &&
+    (failedReport || !report || report.exit_code === null || !!r.budget?.stop_reason);
+  if (canRepair) {
     action(actions, 'Prepare fix', () => repairDraft(r), 'repairAction');
-    // Stay in this conversation so the new engine inherits the same
-    // original tests. A click creates an editable draft, never a model call.
-    const previous = r.assignment?.lead?.engine || profile(lead.value)?.engine;
-    const next = enabled().find((p) => p.engine !== previous && config.tools?.[p.engine] !== false);
-    if (next) {
-      const button = action(actions, '', () => repairDraft(r, next.id));
-      button.textContent = format('Hand off to {name}', { name: next.name });
-      button.title = t('Create a draft with failure evidence in this chat. Nothing is sent yet.');
+    if (!r.delivery.check_only) {
+      // Stay in this conversation so the new engine inherits the same
+      // original tests. A click creates an editable draft, never a model call.
+      const previous = r.assignment?.lead?.engine || profile(lead.value)?.engine;
+      const next = enabled().find(
+        (p) => p.engine !== previous && config.tools?.[p.engine] !== false,
+      );
+      if (next) {
+        const button = action(actions, '', () => repairDraft(r, next.id));
+        button.textContent = format('Hand off to {name}', { name: next.name });
+        button.title = t(
+          'Create a repair handoff draft with the task goal, candidate changes, remaining budget and original tests. Nothing is sent until you confirm.',
+        );
+      }
     }
+  }
+  if (r.delivery && !r.delivery.check_only && !active(r) && typeof openChanges === 'function') {
+    action(actions, 'Review changes', () => openChanges(r)).title = t(
+      'Inspect the candidate patch, apply it, undo an applied patch, or discard it.',
+    );
+  }
+  if (r.delivery && !r.delivery.check_only && r.status === 'failed' && !active(r)) {
+    action(actions, 'Run local check', () => submitRun(r.delivery.suite, r.id)).title = t(
+      'Runs tests in the project folder without calling an agent.',
+    );
   }
   if (!active(r) && report) {
     action(actions, 'Run tests again', () => submitRun(r.delivery.suite, r.id)).title =
@@ -323,6 +361,89 @@ function evidence(r, parent, readOnly = false) {
   }
 }
 
+function renderBudget(r, parent) {
+  const budget = budgetModel(r?.budget);
+  if (!budget) return;
+  const box = node('div', '', 'budgetReport', parent);
+  const headRow = node('div', '', 'grouphead', box);
+  node('b', t('Execution limits'), '', headRow);
+  if (budget.stop_reason) {
+    const stop = node('span', t(stopReasonKey(budget.stop_reason)), 'badge stopReason', headRow);
+    stop.title = budget.stop_reason;
+  }
+  const grid = node('div', '', 'budgetStats', box);
+  const noLimit = ' / ' + t('No limit');
+  const elapsed = (budget.elapsed_ms / 1000).toFixed(1) + ' s';
+  const elapsedValue =
+    budget.limits.max_seconds === null
+      ? elapsed + noLimit
+      : elapsed + ' / ' + budget.limits.max_seconds + ' s';
+  const callValue =
+    budget.limits.max_agent_calls === null
+      ? String(budget.calls) + noLimit
+      : String(budget.calls) + ' / ' + budget.limits.max_agent_calls;
+  const tokenValue =
+    budget.limits.max_reported_tokens === null
+      ? metric(budget.reported_tokens) + noLimit
+      : metric(budget.reported_tokens) + ' / ' + metric(budget.limits.max_reported_tokens);
+  const missingValue =
+    budget.missing_usage > 0
+      ? budget.missing_usage_exact
+        ? format('{n} call(s)', { n: budget.missing_usage })
+        : t('Some calls')
+      : t('None');
+  const cards = [
+    ['Elapsed time', elapsedValue, false],
+    ['Agent calls', callValue, false],
+    ['Reported tokens', tokenValue, false],
+    ['Missing usage', missingValue, budget.missing_usage > 0],
+  ];
+  for (const [caption, value, missing] of cards) {
+    const card = node('div', '', 'budgetCard' + (missing ? ' missing' : ''), grid);
+    node('small', t(caption), '', card);
+    node('b', value, '', card);
+  }
+  if (budget.missing_usage > 0)
+    node(
+      'div',
+      t('Some agent calls did not report usage; remaining token budget cannot be confirmed.'),
+      'budgetWarning',
+      box,
+    );
+  if (budget.limits.max_reported_tokens !== null && budget.missing_usage > 0)
+    node('div', t('Reported tokens left: unknown (usage missing)'), 'budgetWarning', box);
+  if (budget.phases.length) {
+    const details = node('details', '', 'budgetPhases', box);
+    details.open = true;
+    node('summary', t('Usage by phase'), '', details);
+    for (const phase of budget.phases) {
+      const row = node('div', '', 'budgetPhase', details);
+      node('span', phaseName(phase.phase), 'budgetPhaseName', row);
+      node('span', (phase.elapsed_ms / 1000).toFixed(1) + ' s', '', row);
+      node('span', format('{n} call(s)', { n: phase.calls }), '', row);
+      node('span', metric(phase.reported_tokens) + t(' tokens'), '', row);
+      node(
+        'span',
+        phase.missing_usage > 0
+          ? format('Missing usage: {n}', { n: phase.missing_usage })
+          : t('Usage reported'),
+        phase.missing_usage > 0 ? 'missing' : '',
+        row,
+      );
+    }
+  }
+  if (budget.stop_reason) {
+    node('div', t(stopReasonKey(budget.stop_reason)), 'budgetStop', box);
+    node('div', t(budgetStopNextKey(budget.stop_reason)), 'budgetNext', box);
+  }
+  node(
+    'div',
+    t('Reported tokens only. Actual cost depends on your provider and is not estimated here.'),
+    'budgetNote',
+    box,
+  );
+}
+
 // Background polls can repaint this page while a user chooses a runner.
 const selectedRunners = new Map();
 function localRunner() {
@@ -338,6 +459,17 @@ function localRunner() {
     info,
   );
   const command = node('code', '', '', info);
+  const scope = node('div', '', 'baselineHint', info);
+  node('div', format('Project: {path}', { path: config.workspace }), 'baselineHint', info);
+  node('div', t('Local checks need no agent sign-in.'), 'baselineHint', info);
+  node(
+    'div',
+    t(
+      'History and reports survive restarts. Original tests are reusable after a restart only when an encrypted copy is kept.',
+    ),
+    'baselineHint',
+    info,
+  );
   const notice = node('div', '', 'baselineHint', info);
   const controls = node('div', '', 'localControls', box);
   const suite = node('select', '', '', controls);
@@ -368,12 +500,13 @@ function localRunner() {
           ),
         )
       )
-        submitRun(suite.value);
+        submitRun(suite.value, null, { newBaseline: true });
     },
     'subtle',
   );
   function update() {
     command.textContent = runners[suite.value];
+    scope.textContent = t(runnerScopeKey(suite.value));
     baseline = recentBaseline(list, config.workspace, suite.value);
     const first =
       baseline &&
@@ -403,6 +536,15 @@ function localRunner() {
 function deliveryPage(top) {
   const runner = localRunner();
   savedOriginals();
+  const guide = node('div', '', 'box deliveryGuide', manager);
+  head(guide, 'How verified changes are protected');
+  for (const line of [
+    'Verified tasks run in a separate Git worktree when available; your project folder stays untouched until you apply a patch.',
+    'Review changed files and the diff. Applying requires final verification and the reviewed fingerprint; undo refuses if affected files changed.',
+    'Limits cap time, agent calls and reported tokens. Missing usage is marked and no cost estimate is shown.',
+    'Local checks need no agent sign-in. History and reports survive restarts; keep an encrypted copy to reuse original tests after a restart.',
+  ])
+    node('div', t(line), 'guideLine', guide);
   const button = top.querySelector('button');
   button.textContent = t('+ Verified task');
   button.onclick = async () => {

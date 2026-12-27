@@ -93,7 +93,11 @@ async function api(path, body) {
   );
   if (r.status === 202) return;
   const data = await r.json();
-  if (!r.ok) throw Error(t(data.error || r.statusText));
+  if (!r.ok) {
+    const error = Error(t(data.error || r.statusText));
+    error.status = r.status;
+    throw error;
+  }
   return data;
 }
 function connection(ok) {
@@ -116,7 +120,9 @@ function preferences() {
   );
   const issue = teamIssue();
   if (issue) el('sub').textContent = issue;
-  el('send').disabled = busy || !config || !!issue;
+  const planProblem = typeof planIssue === 'function' ? planIssue() : '';
+  el('send').disabled = busy || !config || !!issue || !!planProblem;
+  if (typeof renderPlan === 'function') renderPlan();
 }
 function teamIssue() {
   const required = [lead.value, peer.checked && reviewer.value].filter(Boolean);
@@ -177,6 +183,9 @@ function translate() {
   if (config) connection(true);
   navigation();
   paint(true);
+  if (typeof updateOrdinaryWarning === 'function') updateOrdinaryWarning();
+  if (typeof renderPlan === 'function') renderPlan();
+  if (typeof renderChangesDialog === 'function' && el('changesDialog')?.open) renderChangesDialog();
 }
 // Navigation and submission advance this token before waiting on the server.
 // An earlier poll or open must never replace a newer selection or its draft.
@@ -194,6 +203,10 @@ function saveDraft() {
       workflow: flow.value,
       suite: el('suite').value,
       repairs: el('repairs').value,
+      isolate: el('isolate')?.checked !== false,
+      limits: typeof planLimitValues === 'function' ? planLimitValues() : null,
+      baselineReset: !!el('baselineReset')?.checked,
+      handoff: typeof pendingHandoff !== 'undefined' ? pendingHandoff : null,
     });
   else drafts.delete(key);
 }
@@ -215,6 +228,7 @@ function restoreDraft(next = null) {
     selectors(draft.lead, draft.reviewer, draft.workflow);
     el('suite').value = draft.suite;
     el('repairs').value = draft.repairs;
+    if (typeof restorePlanDraft === 'function') restorePlanDraft(draft);
   } else {
     if (draft && !active(next))
       warn(t('Previous configuration unavailable. Check the team before sending.'));
@@ -239,6 +253,7 @@ function configureSession(next) {
   // question must not trigger another implementation and repair cycle.
   el('suite').value = '';
   el('repairs').value = 1;
+  if (typeof resetPlanControls === 'function') resetPlanControls();
   const available = enabled().filter((p) => config.tools?.[p.engine] !== false);
   const preferred = available.find((p) => p.id === config.lead_agent) || available[0];
   peer.checked =
@@ -371,7 +386,10 @@ function sessionRequest(text) {
   if (teamIssue()) throw Error(teamIssue());
   if (suite && config.tools?.[suite] === false)
     throw Error(t('Test runner not found. Install it on PATH and restart Navo.'));
-  return {
+  const planProblem = suite && typeof planIssue === 'function' ? planIssue() : '';
+  if (planProblem) throw Error(planProblem);
+  const limits = suite && typeof readPlanLimits === 'function' ? readPlanLimits() : null;
+  const request = {
     task: text,
     references: references.map(({ id, part }) => ({ id, part })),
     project: config.workspace,
@@ -383,13 +401,31 @@ function sessionRequest(text) {
     revision: catalog.revision,
     parent_id: current?.workspace === config.workspace ? selected : null,
   };
+  if (suite) {
+    const handoff =
+      typeof pendingHandoff !== 'undefined' &&
+      pendingHandoff &&
+      pendingHandoff.parentId === request.parent_id;
+    Object.assign(
+      request,
+      sessionRequestExtras({
+        suite,
+        checkOnly: false,
+        isolate: el('isolate')?.checked !== false,
+        limits,
+        resumeCandidate: !!handoff,
+        newBaseline: !!el('baselineReset')?.checked,
+      }),
+    );
+  }
+  return request;
 }
 
 function submit() {
   return submitRun();
 }
 
-async function submitRun(checkSuite = null, parent = null) {
+async function submitRun(checkSuite = null, parent = null, options = {}) {
   if (busy || !config) return;
   const text = checkSuite ? runners[checkSuite] : task.value.trim();
   if (!text) {
@@ -400,20 +436,43 @@ async function submitRun(checkSuite = null, parent = null) {
   busy = true;
   render();
   try {
-    const request = checkSuite
-      ? {
-          task: text,
-          project: config.workspace,
-          parent_id: parent,
-          delivery: { suite: checkSuite, repairs: 0, check_only: true },
-          peer_review: false,
-        }
-      : sessionRequest(text);
+    let request;
+    if (checkSuite) {
+      request = {
+        task: text,
+        project: config.workspace,
+        parent_id: parent,
+        delivery: { suite: checkSuite, repairs: 0, check_only: true },
+        peer_review: false,
+      };
+      if (options.newBaseline) request.new_baseline = true;
+    } else {
+      const suite = el('suite').value;
+      if (suite && typeof ensurePreflight === 'function') await ensurePreflight();
+      request = sessionRequest(text);
+      if (request.resume_candidate && pendingHandoff) {
+        const target = profile(lead.value) || profile(pendingHandoff.targetId);
+        const handoff = {
+          ...pendingHandoff,
+          targetId: target?.id || pendingHandoff.targetId,
+          targetName: target?.name || pendingHandoff.targetName,
+          switchesProvider: !!(
+            target?.engine &&
+            pendingHandoff.previousEngine &&
+            target.engine !== pendingHandoff.previousEngine
+          ),
+        };
+        const name = target?.name || pendingHandoff.targetName || agent(lead.value);
+        if (!confirm(format(t(handoffConfirmKey(handoff)), { name }))) return;
+      }
+    }
     const record = await api('sessions', request);
     if (!checkSuite) {
       task.value = '';
       references = [];
       renderReferences();
+      if (typeof pendingHandoff !== 'undefined') pendingHandoff = null;
+      if (typeof renderPlan === 'function') renderPlan();
     }
     // A second window may have appended a turn since our last poll.
     if (record.parent_id && record.parent_id !== request.parent_id) {

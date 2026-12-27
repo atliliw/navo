@@ -16,6 +16,52 @@ const recordedShipping = {
 };
 
 function welcome() {
+  const guide = node('section', '', 'box welcomeGuide', manager);
+  const guideHead = node('div', '', 'grouphead', guide);
+  node('h3', t('From folder to verified patch'), '', guideHead);
+  node(
+    'p',
+    t(
+      'No agent sign-in is required for local checks. Ordinary chat works directly in the project folder and can change files; verified tasks ask before applying changes.',
+    ),
+    '',
+    guide,
+  );
+  node(
+    'div',
+    format('Selected project · {path}', { path: config.workspace }),
+    'meta welcomeProject',
+    guide,
+  );
+  const steps = node('ol', '', 'guideSteps', guide);
+  for (const step of [
+    'Choose a trusted folder with tests. Navo runs only the commands shown below.',
+    'Run a local check first. You get current test results and a protected original-test baseline without calling an agent.',
+    'Start a verified task. It runs in a separate Git worktree when available; review changed files, the diff and both test results before applying.',
+    'Set limits for time, agent calls and reported tokens. If a CLI fails, hand off to another agent; you confirm before anything is sent to another provider.',
+  ])
+    node('li', t(step), '', steps);
+  const runnerFacts = node('div', '', 'runnerFacts', guide);
+  for (const [key, name] of Object.entries({ node: 'Node.js', python: 'Python', cargo: 'Cargo' })) {
+    const row = node('div', '', 'runnerFact', runnerFacts);
+    node('strong', name, '', row);
+    node('code', verificationCommands[key], '', row);
+    node(
+      'span',
+      t(config.tools?.[key] ? 'Found on PATH' : 'Not found on PATH'),
+      config.tools?.[key] ? 'foundText' : 'error',
+      row,
+    );
+    node('span', t(runnerScopeKey(key)), 'meta', row);
+  }
+  node(
+    'div',
+    t(
+      'History and reports survive restarts. Candidate patches stay available for review; original tests can be reused after a restart only when an encrypted copy is kept.',
+    ),
+    'meta restartNote',
+    guide,
+  );
   shippingExample(manager);
   const canTest = Object.keys(runners).some((key) => config.tools[key]);
   const box = node('section', '', 'box tryProject', manager);

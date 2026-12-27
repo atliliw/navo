@@ -30,7 +30,7 @@ try {
 
     for ($run = 1; $run -le $Repeat; $run++) {
         Write-Host "Test pass $run of $Repeat"
-        Invoke-NavoCheck node @('--test', 'tests/threads.test.cjs', 'tests/checks.test.cjs', 'tests/pilot.test.cjs')
+        Invoke-NavoCheck node @('--test', 'tests/threads.test.cjs', 'tests/checks.test.cjs', 'tests/pilot.test.cjs', 'tests/review.test.cjs', 'tests/ui.test.cjs')
         Invoke-NavoCheck cargo (@('test') + $build)
         if ($Stress) {
             Invoke-NavoCheck cargo (@('test') + $build + @('--test', 'desktop',

@@ -22,6 +22,12 @@ const MAX_ENTRIES: usize = 40_000;
 const MAX_TEST_FILES: usize = 2_000;
 const MAX_CACHED: usize = 8;
 
+tokio::task_local! {
+    /// Stable project path used for snapshot digests while files are read
+    /// from an isolated execution directory.
+    static PROJECT_IDENTITY: PathBuf;
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Comparison {
     pub files: usize,
@@ -55,6 +61,21 @@ impl Baselines {
         }
     }
 
+    /// Run isolated delivery with a stable project identity for snapshot
+    /// digests. Files are still captured from `root`, while digests are
+    /// calculated from `identity` so a worktree reuses project baselines.
+    /// When both paths are equal the previous fingerprints are unchanged.
+    pub(crate) async fn scope<F: std::future::Future>(identity: PathBuf, future: F) -> F::Output {
+        PROJECT_IDENTITY.scope(identity, future).await
+    }
+
+    /// Stable identity for snapshot hashing, defaulting to the read root.
+    fn identity(root: &Path) -> PathBuf {
+        PROJECT_IDENTITY
+            .try_with(|identity| identity.clone())
+            .unwrap_or_else(|_| root.to_owned())
+    }
+
     pub async fn acquire(
         &self,
         root: &Path,
@@ -70,6 +91,7 @@ impl Baselines {
             }
         }
 
+        let identity = Self::identity(root);
         let root = root.to_owned();
         #[cfg(windows)]
         let saved = self.archive.clone().zip(expected.map(str::to_owned));
@@ -77,11 +99,11 @@ impl Baselines {
             tokio::task::spawn_blocking(move || {
                 #[cfg(windows)]
                 if let Some((archive, key)) = saved {
-                    if let Some(original) = archive.load(&root, suite, &key)? {
+                    if let Some(original) = archive.load(&identity, suite, &key)? {
                         return Ok(original);
                     }
                 }
-                Snapshot::capture(&root, suite)
+                Snapshot::capture(&root, &identity, suite)
             })
             .await??,
         );
@@ -193,7 +215,7 @@ impl Snapshot {
         self.files.len()
     }
 
-    fn capture(root: &Path, suite: Suite) -> Result<Self> {
+    fn capture(root: &Path, identity: &Path, suite: Suite) -> Result<Self> {
         let mut files = BTreeMap::new();
         let mut left = MAX_TEST_BYTES;
         walk(root, |relative, meta| {
@@ -214,16 +236,16 @@ impl Snapshot {
             files.insert(relative.to_owned(), bytes);
             Ok(())
         })?;
-        Ok(Self::from_files(root, suite, files))
+        Ok(Self::from_files(identity, suite, files))
     }
 
-    fn from_files(root: &Path, suite: Suite, files: BTreeMap<PathBuf, Vec<u8>>) -> Self {
+    fn from_files(identity: &Path, suite: Suite, files: BTreeMap<PathBuf, Vec<u8>>) -> Self {
         let mut hash = Sha256::new();
         let mut field = |data: &[u8]| {
             hash.update((data.len() as u64).to_le_bytes());
             hash.update(data);
         };
-        field(root.as_os_str().as_encoded_bytes());
+        field(identity.as_os_str().as_encoded_bytes());
         field(suite.label().as_bytes());
         for (path, data) in &files {
             field(path.as_os_str().as_encoded_bytes());
@@ -237,9 +259,10 @@ impl Snapshot {
 
     pub async fn compare(self: &Arc<Self>, root: &Path, suite: Suite) -> Result<Comparison> {
         let original = self.clone();
+        let identity = Baselines::identity(root);
         let root = root.to_owned();
         tokio::task::spawn_blocking(move || {
-            let current = Self::capture(&root, suite)?;
+            let current = Self::capture(&root, &identity, suite)?;
             let mut result = Comparison {
                 files: original.len(),
                 changed: 0,
@@ -359,6 +382,43 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = fs::File::create(dir.path().join("oversized.test.js")).unwrap();
         file.set_len(MAX_TEST_BYTES as u64 + 1).unwrap();
-        assert!(Snapshot::capture(dir.path(), Suite::Node).is_err());
+        assert!(Snapshot::capture(dir.path(), dir.path(), Suite::Node).is_err());
+    }
+
+    #[tokio::test]
+    async fn scoped_identity_reuses_project_fingerprints_from_another_root() {
+        let project = tempfile::tempdir().unwrap();
+        let execution = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("test_api.py"), "original").unwrap();
+        fs::write(execution.path().join("test_api.py"), "original").unwrap();
+        let project_snapshot =
+            Snapshot::capture(project.path(), project.path(), Suite::Python).unwrap();
+        let cache = Baselines::default();
+        // Without a scope the execution path is the identity.
+        let unscoped = cache
+            .acquire(execution.path(), Suite::Python, None)
+            .await
+            .unwrap();
+        assert_ne!(unscoped.digest, project_snapshot.digest);
+        let scoped = Baselines::scope(project.path().to_owned(), async {
+            let snapshot = cache
+                .acquire(
+                    execution.path(),
+                    Suite::Python,
+                    Some(&project_snapshot.digest),
+                )
+                .await
+                .unwrap();
+            // Compare also hashes with the stable identity while reading the worktree.
+            let comparison = snapshot
+                .compare(execution.path(), Suite::Python)
+                .await
+                .unwrap();
+            (snapshot, comparison)
+        })
+        .await;
+        assert_eq!(scoped.0.digest, project_snapshot.digest);
+        assert_eq!(scoped.1.changed, 0);
+        assert_eq!(scoped.1.files, 1);
     }
 }

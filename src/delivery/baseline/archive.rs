@@ -38,9 +38,11 @@ impl Baselines {
         if !keep {
             return tokio::task::spawn_blocking(move || archive.remove(&key)).await?;
         }
+        let identity = Self::identity(root);
         let snapshot = self.acquire(root, suite, Some(&key)).await?;
         let root = root.to_owned();
-        tokio::task::spawn_blocking(move || archive.save(&root, suite, &snapshot)).await?
+        tokio::task::spawn_blocking(move || archive.save(&root, &identity, suite, &snapshot))
+            .await?
     }
 }
 
@@ -99,10 +101,10 @@ impl Archive {
         Ok(())
     }
 
-    fn save(&self, root: &Path, suite: Suite, snapshot: &Snapshot) -> Result<()> {
+    fn save(&self, root: &Path, identity: &Path, suite: Suite, snapshot: &Snapshot) -> Result<()> {
         let path = self.path(&snapshot.digest)?;
         if path.try_exists()? {
-            self.load(root, suite, &snapshot.digest)?;
+            self.load(identity, suite, &snapshot.digest)?;
             return Ok(());
         }
         ensure!(
@@ -128,7 +130,12 @@ impl Archive {
         Ok(())
     }
 
-    pub(super) fn load(&self, root: &Path, suite: Suite, key: &str) -> Result<Option<Snapshot>> {
+    pub(super) fn load(
+        &self,
+        identity: &Path,
+        suite: Suite,
+        key: &str,
+    ) -> Result<Option<Snapshot>> {
         let path = self.path(key)?;
         if !path.try_exists()? {
             return Ok(None);
@@ -147,7 +154,7 @@ impl Archive {
             UNREADABLE
         );
         let bytes = dpapi(&mut sealed, false).map_err(|_| anyhow::anyhow!(UNREADABLE))?;
-        let snapshot = decode(&bytes, root, suite).map_err(|_| anyhow::anyhow!(UNREADABLE))?;
+        let snapshot = decode(&bytes, identity, suite).map_err(|_| anyhow::anyhow!(UNREADABLE))?;
         ensure!(snapshot.digest == key, UNREADABLE);
         Ok(Some(snapshot))
     }
@@ -251,14 +258,42 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::write(root.join("test_total.py"), "original").unwrap();
         let archive = Archive::new(folder.path().join("kept"));
-        let original = Snapshot::capture(&root, Suite::Python).unwrap();
-        archive.save(&root, Suite::Python, &original).unwrap();
+        let original = Snapshot::capture(&root, &root, Suite::Python).unwrap();
+        archive
+            .save(&root, &root, Suite::Python, &original)
+            .unwrap();
         let key = &original.digest;
         assert!(archive.load(folder.path(), Suite::Python, key).is_err());
         assert!(archive.load(&root, Suite::Node, key).is_err());
         fs::write(archive.path(key).unwrap(), "truncated").unwrap();
         assert!(archive.load(&root, Suite::Python, key).is_err());
         assert!(archive.path("../project/test_total.py").is_err());
+    }
+
+    #[test]
+    fn saved_originals_reuse_the_stable_project_identity() {
+        let folder = tempfile::tempdir().unwrap();
+        let project = folder.path().join("project");
+        let worktree = folder.path().join("worktree");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&worktree).unwrap();
+        fs::write(project.join("test_total.py"), "original").unwrap();
+        fs::write(worktree.join("test_total.py"), "original").unwrap();
+        let original = Snapshot::capture(&project, &project, Suite::Python).unwrap();
+        let archive = Archive::new(folder.path().join("kept"));
+        archive
+            .save(&project, &project, Suite::Python, &original)
+            .unwrap();
+        let restored = archive
+            .load(&project, Suite::Python, &original.digest)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.digest, original.digest);
+        assert_eq!(restored.len(), 1);
+        // Loading with the worktree path as identity cannot claim the same key.
+        assert!(archive
+            .load(&worktree, Suite::Python, &original.digest)
+            .is_err());
     }
 
     #[test]
@@ -285,9 +320,9 @@ mod tests {
         let archive = Archive::new(folder.path().join("kept"));
         for n in 0..=MAX_SAVED {
             fs::write(root.join("one.test.js"), n.to_string()).unwrap();
-            let snapshot = Snapshot::capture(&root, Suite::Node).unwrap();
+            let snapshot = Snapshot::capture(&root, &root, Suite::Node).unwrap();
             assert_eq!(
-                archive.save(&root, Suite::Node, &snapshot).is_ok(),
+                archive.save(&root, &root, Suite::Node, &snapshot).is_ok(),
                 n < MAX_SAVED
             );
         }

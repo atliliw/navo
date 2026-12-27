@@ -15,8 +15,10 @@ pub mod mock_agent;
 pub mod orchestrator;
 mod projects;
 pub mod registry;
+pub mod routing;
 mod runtime;
 pub mod server;
+pub mod workspace;
 
 pub use agent::{build_prompt, parse_final, parse_wait, run_turn, AgentTurnInput, TurnResult};
 pub use app::{
@@ -27,4 +29,5 @@ pub use mailbox::{inbox_for, list_messages, send_message, AgentMessage};
 pub use orchestrator::{
     run_task, run_task_observed, CollaborationEvent, CollaborationOutcome, CollaborativeChain,
 };
+pub use routing::{Recommendation, Role, Sample};
 pub use server::{build_server, serve};

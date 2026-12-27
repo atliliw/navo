@@ -1208,6 +1208,853 @@ async fn restores_sibling_replies_and_serializes_stale_windows() {
     assert_eq!(std::fs::read(dir.join("second.json")).unwrap(), original);
 }
 
+// --- 0.1.0 isolation, review, budget and routing integration tests ---
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Navo Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Navo Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_repo(dir: &Path) -> String {
+    git(dir, &["init", "-q"]);
+    git(dir, &["config", "user.email", "test@example.invalid"]);
+    git(dir, &["config", "user.name", "Navo Test"]);
+    git(dir, &["config", "core.autocrlf", "false"]);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "base"]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+fn node_agent(script: &Path) -> navo::AgentCliConfig {
+    navo::AgentCliConfig {
+        program: "node".into(),
+        args: vec![script.display().to_string()],
+    }
+}
+
+const FIXED_SHIPPING_SOURCE: &str = "exports.fee = n => n >= 100 ? 0 : 5;\n";
+
+async fn get_changes(client: &Client, base: &str, id: &str) -> Value {
+    let response = client
+        .get(format!("{base}/api/sessions/{id}/changes"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn preflight_explains_missing_git_and_lists_dirty_paths_for_git_projects() {
+    let ws = TestDir::new("preflight");
+    let data = TestDir::new("preflight-data");
+    let repo = TestDir::new("preflight-repo");
+    std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+    let head = init_repo(&repo);
+    std::fs::write(repo.join("tracked.txt"), "edited\n").unwrap();
+    std::fs::write(repo.join("\u{65b0}\u{6587}\u{4ef6}.txt"), "untracked\n").unwrap();
+    std::fs::write(
+        data.join("projects.json"),
+        serde_json::to_vec(&[repo.to_path_buf()]).unwrap(),
+    )
+    .unwrap();
+    let base = spawn_desktop(&ws, &data).await;
+    let client = Client::new();
+    let plain: Value = client
+        .get(format!("{base}/api/preflight"))
+        .query(&[("workspace", ws.to_str().unwrap()), ("suite", "node")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plain["available"], false);
+    assert_eq!(plain["base_commit"], "");
+    assert_eq!(plain["dirty_paths"], json!([]));
+    assert!(plain["reason"].as_str().is_some_and(|r| !r.is_empty()));
+    assert!(plain["execution"].as_str().is_some_and(|p| !p.is_empty()));
+    assert_eq!(plain["recommendation"]["agent"], "claude");
+    assert_eq!(plain["recommendation"]["samples"], 0);
+    assert!(plain["recommendation"]["reason"]
+        .as_str()
+        .is_some_and(|r| !r.is_empty()));
+
+    let git_preflight: Value = client
+        .get(format!("{base}/api/preflight"))
+        .query(&[("workspace", repo.to_str().unwrap()), ("suite", "node")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(git_preflight["available"], true);
+    assert_eq!(git_preflight["base_commit"], head);
+    let dirty: Vec<&str> = git_preflight["dirty_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(dirty.contains(&"tracked.txt"), "{dirty:?}");
+    assert!(dirty.contains(&"\u{65b0}\u{6587}\u{4ef6}.txt"), "{dirty:?}");
+    assert!(git_preflight["reason"].is_null());
+    assert!(!git_preflight["execution"].as_str().unwrap().is_empty());
+
+    for query in [
+        vec![("workspace", repo.to_str().unwrap()), ("suite", "ruby")],
+        vec![
+            ("workspace", "/definitely/not/registered"),
+            ("suite", "node"),
+        ],
+    ] {
+        let response = client
+            .get(format!("{base}/api/preflight"))
+            .query(&query)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query:?}");
+    }
+}
+
+#[tokio::test]
+async fn preflight_recommendation_skips_disabled_agents_and_manual_choice_is_respected() {
+    let ws = TestDir::new("preflight-recommend");
+    let data = TestDir::new("preflight-recommend-data");
+    let base = spawn_desktop(&ws, &data).await;
+    let client = Client::new();
+    let registry_url = format!("{base}/api/registry");
+    let mut settings: Value = client
+        .get(&registry_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    settings["profiles"][0]["enabled"] = json!(false);
+    client
+        .post(&registry_url)
+        .json(&settings)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let preflight: Value = client
+        .get(format!("{base}/api/preflight"))
+        .query(&[("workspace", ws.to_str().unwrap()), ("suite", "node")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preflight["recommendation"]["agent"], "codex");
+    assert!(preflight["recommendation"]["reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("unavailable")));
+    let manual = create_session(
+        &client,
+        &base,
+        json!({"task": "manual choice", "profile_id": "codex", "peer_review": false}),
+    )
+    .await;
+    assert_eq!(manual["assignment"]["lead"]["id"], "codex");
+    wait_for_status(
+        &client,
+        &base,
+        manual["id"].as_str().unwrap(),
+        &["completed"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn isolated_delivery_reviews_applies_and_undoes_without_touching_user_changes() {
+    let repo = TestDir::new("isolate-review");
+    std::fs::write(
+        repo.join("shipping.cjs"),
+        "exports.fee = n => n > 100 ? 0 : 5;\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("shipping.test.cjs"), SHIPPING_TEST).unwrap();
+    std::fs::write(repo.join("staged.txt"), "base staged\n").unwrap();
+    std::fs::write(repo.join("unstaged.txt"), "base unstaged\n").unwrap();
+    let head = init_repo(&repo);
+    std::fs::write(repo.join("staged.txt"), "user staged\n").unwrap();
+    git(&repo, &["add", "staged.txt"]);
+    std::fs::write(repo.join("unstaged.txt"), "user unstaged\n").unwrap();
+    std::fs::write(repo.join("untracked.txt"), "user untracked\n").unwrap();
+    let staged_before = git(&repo, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged_before, "staged.txt");
+
+    let data = TestDir::new("isolate-review-data");
+    let script = data.join("fix.cjs");
+    std::fs::write(
+        &script,
+        r#"const fs = require('node:fs');
+fs.readFileSync(0, 'utf8');
+if (!fs.existsSync('shipping.test.cjs')) process.exit(8);
+fs.writeFileSync('shipping.cjs', 'exports.fee = n => n >= 100 ? 0 : 5;\n');
+console.log('FINAL: Fixed the shipping boundary');"#,
+    )
+    .unwrap();
+    let mut hub = mock_hub(&repo, 1);
+    hub.claude = node_agent(&script);
+    let base = spawn_with_config(hub, &data).await;
+    let client = Client::new();
+    let created = create_session(
+        &client,
+        &base,
+        json!({
+            "task": "Keep shipping free at 100",
+            "peer_review": false,
+            "isolate": true,
+            "delivery": {"suite": "node", "repairs": 0, "check_only": false}
+        }),
+    )
+    .await;
+    assert_eq!(created["isolate"], true);
+    assert_eq!(created["workspace"], repo.to_str().unwrap());
+    let id = created["id"].as_str().unwrap();
+    let done = wait_for_status(&client, &base, id, &["completed", "failed"]).await;
+    assert_eq!(done["status"], "completed", "{done}");
+
+    // The agent's change lives in the worktree, not in the user's tree.
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shipping.cjs")).unwrap(),
+        "exports.fee = n => n > 100 ? 0 : 5;\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("staged.txt")).unwrap(),
+        "user staged\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("unstaged.txt")).unwrap(),
+        "user unstaged\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("untracked.txt")).unwrap(),
+        "user untracked\n"
+    );
+
+    let changes = get_changes(&client, &base, id).await;
+    assert_eq!(changes["status"], "review_ready", "{changes}");
+    assert_eq!(changes["base_commit"], head);
+    let fingerprint = changes["fingerprint"].as_str().unwrap().to_string();
+    assert!(!fingerprint.is_empty());
+    assert!(changes["diff"].as_str().unwrap().contains("shipping.cjs"));
+    let files = changes["files"].as_array().unwrap();
+    let source = files
+        .iter()
+        .find(|f| f["path"] == "shipping.cjs")
+        .expect("changed source file listed");
+    assert_eq!(source["test"], false);
+    assert!(changes["blocked_reasons"].as_array().unwrap().is_empty());
+
+    let apply_url = format!("{base}/api/sessions/{id}/apply");
+    let stale = client
+        .post(&apply_url)
+        .json(&json!({"fingerprint": "not-the-fingerprint"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shipping.cjs")).unwrap(),
+        "exports.fee = n => n > 100 ? 0 : 5;\n"
+    );
+    let applied = client
+        .post(&apply_url)
+        .json(&json!({"fingerprint": fingerprint}))
+        .send()
+        .await
+        .unwrap();
+    assert!(applied.status().is_success(), "{}", applied.status());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shipping.cjs")).unwrap(),
+        FIXED_SHIPPING_SOURCE
+    );
+    // Applying must not stage the patch or disturb the user's index.
+    assert_eq!(
+        git(&repo, &["diff", "--cached", "--name-only"]),
+        "staged.txt"
+    );
+    let applied_changes = get_changes(&client, &base, id).await;
+    assert_eq!(applied_changes["status"], "applied", "{applied_changes}");
+    assert!(client
+        .post(&apply_url)
+        .json(&json!({"fingerprint": fingerprint}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_client_error());
+
+    let undo_url = format!("{base}/api/sessions/{id}/undo");
+    assert_eq!(
+        client
+            .post(&undo_url)
+            .json(&json!({"fingerprint": "not-the-fingerprint"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let undone = client
+        .post(&undo_url)
+        .json(&json!({"fingerprint": fingerprint}))
+        .send()
+        .await
+        .unwrap();
+    assert!(undone.status().is_success(), "{}", undone.status());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shipping.cjs")).unwrap(),
+        "exports.fee = n => n > 100 ? 0 : 5;\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("staged.txt")).unwrap(),
+        "user staged\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("unstaged.txt")).unwrap(),
+        "user unstaged\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("untracked.txt")).unwrap(),
+        "user untracked\n"
+    );
+    assert_eq!(
+        git(&repo, &["diff", "--cached", "--name-only"]),
+        "staged.txt"
+    );
+    assert_eq!(git(&repo, &["status", "--porcelain"]).lines().count(), 3);
+    let reverted = get_changes(&client, &base, id).await;
+    assert_eq!(reverted["status"], "reverted", "{reverted}");
+}
+
+#[tokio::test]
+async fn undo_refuses_to_overwrite_later_edits_and_ordinary_sessions_have_no_changes() {
+    let repo = TestDir::new("undo-conflict");
+    std::fs::write(
+        repo.join("shipping.cjs"),
+        "exports.fee = n => n > 100 ? 0 : 5;\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("shipping.test.cjs"), SHIPPING_TEST).unwrap();
+    init_repo(&repo);
+    let data = TestDir::new("undo-conflict-data");
+    let script = data.join("fix.cjs");
+    std::fs::write(
+        &script,
+        format!(
+            "const fs=require('node:fs');fs.readFileSync(0,'utf8');fs.writeFileSync('shipping.cjs',{source:?});console.log('FINAL: fixed');",
+            source = FIXED_SHIPPING_SOURCE
+        ),
+    )
+    .unwrap();
+    let mut hub = mock_hub(&repo, 1);
+    hub.claude = node_agent(&script);
+    let base = spawn_with_config(hub, &data).await;
+    let client = Client::new();
+
+    let ordinary = create_session(
+        &client,
+        &base,
+        json!({
+            "task": "Local test only",
+            "peer_review": false,
+            "delivery": {"suite": "node", "repairs": 0, "check_only": true}
+        }),
+    )
+    .await;
+    let ordinary_id = ordinary["id"].as_str().unwrap();
+    wait_for_status(&client, &base, ordinary_id, &["failed", "completed"]).await;
+    let missing = client
+        .get(format!("{base}/api/sessions/{ordinary_id}/changes"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let created = create_session(
+        &client,
+        &base,
+        json!({
+            "task": "Fix shipping",
+            "peer_review": false,
+            "isolate": true,
+            "delivery": {"suite": "node", "repairs": 0, "check_only": false}
+        }),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let done = wait_for_status(&client, &base, id, &["completed", "failed"]).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    let changes = get_changes(&client, &base, id).await;
+    let fingerprint = changes["fingerprint"].as_str().unwrap();
+    assert!(client
+        .post(format!("{base}/api/sessions/{id}/apply"))
+        .json(&json!({"fingerprint": fingerprint}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    // A later user edit must be preserved; undo refuses instead of clobbering it.
+    std::fs::write(repo.join("shipping.cjs"), "exports.fee = () => 42;\n").unwrap();
+    let refused = client
+        .post(format!("{base}/api/sessions/{id}/undo"))
+        .json(&json!({"fingerprint": fingerprint}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shipping.cjs")).unwrap(),
+        "exports.fee = () => 42;\n"
+    );
+}
+
+#[tokio::test]
+async fn rejected_candidate_blocks_apply_and_discard_is_idempotent() {
+    let repo = TestDir::new("discard");
+    std::fs::write(
+        repo.join("shipping.cjs"),
+        "exports.fee = n => n > 100 ? 0 : 5;\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("shipping.test.cjs"), SHIPPING_TEST).unwrap();
+    init_repo(&repo);
+    let data = TestDir::new("discard-data");
+    let script = data.join("weaken.cjs");
+    std::fs::write(
+        &script,
+        r#"const fs = require('node:fs');
+fs.readFileSync(0, 'utf8');
+const source = fs.readFileSync('shipping.test.cjs', 'utf8');
+fs.writeFileSync('shipping.test.cjs', source.replace('fee(100), 0', 'fee(100), 5'));
+console.log('FINAL: Candidate weakened the fixture');"#,
+    )
+    .unwrap();
+    let mut hub = mock_hub(&repo, 1);
+    hub.claude = node_agent(&script);
+    let base = spawn_with_config(hub, &data).await;
+    let client = Client::new();
+    let created = create_session(
+        &client,
+        &base,
+        json!({
+            "task": "Keep shipping free at 100",
+            "peer_review": false,
+            "isolate": true,
+            "delivery": {"suite": "node", "repairs": 0, "check_only": false}
+        }),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let failed = wait_for_status(&client, &base, id, &["failed"]).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let changes = get_changes(&client, &base, id).await;
+    assert_eq!(changes["status"], "needs_repair", "{changes}");
+    assert!(!changes["blocked_reasons"].as_array().unwrap().is_empty());
+    let fingerprint = changes["fingerprint"].as_str().unwrap();
+    let refused = client
+        .post(format!("{base}/api/sessions/{id}/apply"))
+        .json(&json!({"fingerprint": fingerprint}))
+        .send()
+        .await
+        .unwrap();
+    assert!(refused.status().is_client_error());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shipping.cjs")).unwrap(),
+        "exports.fee = n => n > 100 ? 0 : 5;\n"
+    );
+
+    let discard_url = format!("{base}/api/sessions/{id}/discard");
+    for _ in 0..2 {
+        let response = client
+            .post(&discard_url)
+            .json(&json!({"fingerprint": fingerprint}))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+    }
+    let discarded = get_changes(&client, &base, id).await;
+    assert_eq!(discarded["status"], "discarded", "{discarded}");
+    // Discarding removes only the worktree owned by this candidate.
+    let worktrees = git(&repo, &["worktree", "list", "--porcelain"])
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .count();
+    assert_eq!(worktrees, 1, "candidate worktree was not removed");
+
+    // Running candidates cannot be discarded.
+    let mut sleeping = mock_hub(&repo, 1);
+    sleeping.claude = mock_agent("claude", "sleep");
+    let slow_data = TestDir::new("discard-slow-data");
+    let slow_base = spawn_with_config(sleeping, &slow_data).await;
+    let running = create_session(
+        &client,
+        &slow_base,
+        json!({
+            "task": "Long task",
+            "peer_review": false,
+            "isolate": true,
+            "delivery": {"suite": "node", "repairs": 0, "check_only": false}
+        }),
+    )
+    .await;
+    let running_id = running["id"].as_str().unwrap();
+    wait_for_status(&client, &slow_base, running_id, &["running"]).await;
+    let busy = client
+        .post(format!("{slow_base}/api/sessions/{running_id}/discard"))
+        .json(&json!({"fingerprint": ""}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy.status(), StatusCode::CONFLICT);
+    client
+        .post(format!("{slow_base}/api/sessions/{running_id}/cancel"))
+        .send()
+        .await
+        .unwrap();
+    wait_for_status(&client, &slow_base, running_id, &["cancelled"]).await;
+}
+
+#[tokio::test]
+async fn handoff_resumes_candidate_original_tests_and_remaining_budget() {
+    let repo = TestDir::new("handoff-resume");
+    std::fs::write(
+        repo.join("shipping.cjs"),
+        "exports.fee = n => n > 100 ? 0 : 5;\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("shipping.test.cjs"), SHIPPING_TEST).unwrap();
+    init_repo(&repo);
+    let data = TestDir::new("handoff-resume-data");
+    let weaken = data.join("weaken.cjs");
+    std::fs::write(
+        &weaken,
+        r#"const fs = require('node:fs');
+fs.readFileSync(0, 'utf8');
+const source = fs.readFileSync('shipping.test.cjs', 'utf8');
+fs.writeFileSync('shipping.test.cjs', source.replace('fee(100), 0', 'fee(100), 5'));
+console.log('FINAL: Candidate weakened the fixture');"#,
+    )
+    .unwrap();
+    let repair = data.join("repair.cjs");
+    std::fs::write(
+        &repair,
+        format!(
+            r#"const fs = require('node:fs');
+const prompt = fs.readFileSync(0, 'utf8');
+const current = fs.readFileSync('shipping.test.cjs', 'utf8');
+if (!current.includes('fee(100), 5')) process.exit(7);
+if (!prompt.includes('Original suite replay') && !prompt.includes('replay')) process.exit(6);
+fs.writeFileSync('shipping.cjs', {source:?});
+fs.writeFileSync('shipping.test.cjs', current.replace('fee(100), 5', 'fee(100), 0'));
+console.log('FINAL: Fixed the implementation and restored the original assertion');"#,
+            source = FIXED_SHIPPING_SOURCE
+        ),
+    )
+    .unwrap();
+    let mut hub = mock_hub(&repo, 1);
+    hub.claude = node_agent(&weaken);
+    hub.codex = node_agent(&repair);
+    let base = spawn_with_config(hub, &data).await;
+    let client = Client::new();
+
+    let parent = create_session(
+        &client,
+        &base,
+        json!({
+            "task": "Keep shipping free at 100",
+            "peer_review": false,
+            "isolate": true,
+            "limits": {"max_seconds": 60, "max_agent_calls": 2},
+            "delivery": {"suite": "node", "repairs": 0, "check_only": false}
+        }),
+    )
+    .await;
+    let parent_id = parent["id"].as_str().unwrap();
+    let failed = wait_for_status(&client, &base, parent_id, &["failed"]).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert_eq!(failed["budget"]["calls"], 1);
+    assert_eq!(failed["budget"]["limits"]["max_agent_calls"], 2);
+    let parent_changes = get_changes(&client, &base, parent_id).await;
+    assert_eq!(parent_changes["status"], "needs_repair", "{parent_changes}");
+
+    // Resume requires an explicit parent candidate.
+    let invalid = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({
+            "task": "Fix the failed check",
+            "peer_review": false,
+            "isolate": true,
+            "resume_candidate": true,
+            "delivery": {"suite": "node", "repairs": 0, "check_only": false}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let handoff = create_session(
+        &client,
+        &base,
+        json!({
+            "task": "Fix the failed check",
+            "parent_id": parent_id,
+            "profile_id": "codex",
+            "peer_review": false,
+            "isolate": true,
+            "resume_candidate": true,
+            "delivery": {"suite": "node", "repairs": 0, "check_only": false}
+        }),
+    )
+    .await;
+    let handoff_id = handoff["id"].as_str().unwrap();
+    let fixed = wait_for_status(&client, &base, handoff_id, &["completed", "failed"]).await;
+    assert_eq!(fixed["status"], "completed", "{fixed}");
+    assert_eq!(fixed["budget"]["limits"]["max_agent_calls"], 2);
+    assert_eq!(fixed["budget"]["calls"], 2);
+    let fixed_changes = get_changes(&client, &base, handoff_id).await;
+    assert_eq!(fixed_changes["status"], "review_ready", "{fixed_changes}");
+    let files = fixed_changes["files"].as_array().unwrap();
+    assert!(files
+        .iter()
+        .any(|f| f["path"] == "shipping.cjs" && f["test"] == false));
+    // Any remaining test-file change must be labelled as a test file.
+    for file in files.iter().filter(|f| f["path"] == "shipping.test.cjs") {
+        assert_eq!(file["test"], true);
+    }
+    // The user's project was never touched during the handoff.
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shipping.cjs")).unwrap(),
+        "exports.fee = n => n > 100 ? 0 : 5;\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shipping.test.cjs")).unwrap(),
+        SHIPPING_TEST
+    );
+}
+
+#[tokio::test]
+async fn new_baseline_resets_original_tests_after_local_test_edits() {
+    let repo = TestDir::new("new-baseline");
+    std::fs::write(
+        repo.join("shipping.cjs"),
+        "exports.fee = n => n > 100 ? 0 : 5;\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("shipping.test.cjs"), SHIPPING_TEST).unwrap();
+    init_repo(&repo);
+    let data = TestDir::new("new-baseline-data");
+    let fix = data.join("fix.cjs");
+    std::fs::write(
+        &fix,
+        format!(
+            "const fs=require('node:fs');fs.readFileSync(0,'utf8');fs.writeFileSync('shipping.cjs',{source:?});console.log('FINAL: fixed');",
+            source = FIXED_SHIPPING_SOURCE
+        ),
+    )
+    .unwrap();
+    let mut hub = mock_hub(&repo, 1);
+    hub.claude = node_agent(&fix);
+    let base = spawn_with_config(hub, &data).await;
+    let client = Client::new();
+
+    // A local check while the working tree has a modified test captures that
+    // uncommitted test as the thread's original baseline.
+    let weakened = SHIPPING_TEST.replace("fee(100), 0", "fee(100), 5");
+    std::fs::write(repo.join("shipping.test.cjs"), &weakened).unwrap();
+    std::fs::write(repo.join("shipping.cjs"), FIXED_SHIPPING_SOURCE).unwrap();
+    let local = create_session(
+        &client,
+        &base,
+        json!({
+            "task": "Local check",
+            "peer_review": false,
+            "delivery": {"suite": "node", "repairs": 0, "check_only": true}
+        }),
+    )
+    .await;
+    let local_id = local["id"].as_str().unwrap();
+    wait_for_status(&client, &base, local_id, &["completed", "failed"]).await;
+
+    let body = |new_baseline: bool| {
+        json!({
+            "task": "Fix shipping in isolation",
+            "parent_id": local_id,
+            "peer_review": false,
+            "isolate": true,
+            "new_baseline": new_baseline,
+            "delivery": {"suite": "node", "repairs": 0, "check_only": false}
+        })
+    };
+    // Without an explicit baseline choice, isolation must stop and explain why.
+    let refused = client
+        .post(format!("{base}/api/sessions"))
+        .json(&body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let error = refused.json::<Value>().await.unwrap();
+    assert!(error["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("shipping.test.cjs"));
+
+    let reset = create_session(&client, &base, body(true)).await;
+    let reset = wait_for_status(
+        &client,
+        &base,
+        reset["id"].as_str().unwrap(),
+        &["failed", "completed"],
+    )
+    .await;
+    assert_eq!(reset["status"], "completed", "{reset}");
+    // The uncommitted working-tree test edit is still untouched.
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shipping.test.cjs")).unwrap(),
+        weakened
+    );
+}
+
+#[tokio::test]
+async fn budget_limits_are_validated_persisted_and_stop_extra_agent_calls() {
+    let ws = TestDir::new("budget");
+    let data = TestDir::new("budget-data");
+    let base = spawn_desktop(&ws, &data).await;
+    let client = Client::new();
+    for limits in [
+        json!({"max_seconds": 0}),
+        json!({"max_agent_calls": 0}),
+        json!({"max_reported_tokens": 0}),
+        json!({"max_agent_calls": -1}),
+    ] {
+        let response = client
+            .post(format!("{base}/api/sessions"))
+            .json(&json!({"task": "bad limits", "peer_review": false, "limits": limits}))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_client_error(),
+            "{limits} -> {}",
+            response.status()
+        );
+    }
+
+    let chat = create_session(
+        &client,
+        &base,
+        json!({
+            "task": "hello",
+            "peer_review": false,
+            "limits": {"max_seconds": 60, "max_agent_calls": 2, "max_reported_tokens": 100000}
+        }),
+    )
+    .await;
+    let chat = wait_for_status(
+        &client,
+        &base,
+        chat["id"].as_str().unwrap(),
+        &["completed", "failed"],
+    )
+    .await;
+    assert_eq!(chat["status"], "completed", "{chat}");
+    let budget = &chat["budget"];
+    assert_eq!(budget["limits"]["max_seconds"], 60);
+    assert_eq!(budget["limits"]["max_agent_calls"], 2);
+    assert_eq!(budget["limits"]["max_reported_tokens"], 100000);
+    assert!(budget["elapsed_ms"].is_u64());
+    assert_eq!(budget["calls"], 1);
+    assert!(budget["missing_usage"].is_boolean() || budget["missing_usage"].is_u64());
+    assert!(budget["phases"].is_array());
+    let stored = SessionStore::load(data.to_path_buf());
+    let record = stored.get(chat["id"].as_str().unwrap()).unwrap();
+    assert!(record.budget.is_some());
+
+    // The fixture needs implement + repair; one allowed agent call stops before repair.
+    let repo = TestDir::new("budget-stop");
+    std::fs::write(
+        repo.join("verify.test.cjs"),
+        r#"const test = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+test('must be repaired', () => {
+    assert.equal(readFileSync('mock-delivery.txt', 'utf8'), 'repaired');
+});"#,
+    )
+    .unwrap();
+    let mut hub = mock_hub(&repo, 1);
+    hub.codex = mock_agent("codex", "collab");
+    let stop_base = spawn_with_config(hub, &TestDir::new("budget-stop-data")).await;
+    let created = create_session(
+        &client,
+        &stop_base,
+        json!({
+            "task": "Fix the fixture",
+            "peer_review": false,
+            "limits": {"max_agent_calls": 1},
+            "delivery": {"suite": "node", "repairs": 1}
+        }),
+    )
+    .await;
+    let stopped = wait_for_status(
+        &client,
+        &stop_base,
+        created["id"].as_str().unwrap(),
+        &["failed"],
+    )
+    .await;
+    assert_eq!(stopped["status"], "failed", "{stopped}");
+    assert_eq!(stopped["budget"]["calls"], 1);
+    assert!(stopped["budget"]["stop_reason"]
+        .as_str()
+        .is_some_and(|r| !r.is_empty()));
+    // The repair attempt must stop before running a second agent or test.
+    let tested = stopped["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["phase"] == "tested")
+        .count();
+    assert_eq!(tested, 1, "{stopped}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("mock-delivery.txt")).unwrap(),
+        "candidate"
+    );
+}
+
 /// Run explicitly when changing queue behavior. Concurrent HTTP requests all
 /// use a stale root, as several tabs would before their next polling cycle.
 #[tokio::test]

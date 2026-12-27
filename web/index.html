@@ -80,7 +80,63 @@
                 </select>
               </label>
             </div>
+            <div id="ordinaryWarning" hidden></div>
             <div id="checkNotice" hidden></div>
+            <div id="plan" hidden>
+              <div id="planFacts"></div>
+              <div id="planControls" hidden>
+                <div id="planLimits">
+                  <label class="limitField">
+                    <span data-t="Time limit (s)"></span>
+                    <input
+                      id="limitSeconds"
+                      type="number"
+                      min="1"
+                      step="1"
+                      inputmode="numeric"
+                      data-label="Time limit in seconds"
+                      aria-label="Time limit in seconds"
+                    />
+                    <small id="limitSecondsError" class="fieldError"></small>
+                  </label>
+                  <label class="limitField">
+                    <span data-t="Agent call limit"></span>
+                    <input
+                      id="limitCalls"
+                      type="number"
+                      min="1"
+                      step="1"
+                      inputmode="numeric"
+                      data-label="Agent call limit"
+                    />
+                    <small id="limitCallsError" class="fieldError"></small>
+                  </label>
+                  <label class="limitField">
+                    <span data-t="Reported token limit"></span>
+                    <input
+                      id="limitTokens"
+                      type="number"
+                      min="1"
+                      step="1"
+                      inputmode="numeric"
+                      data-label="Reported token limit"
+                    />
+                    <small id="limitTokensError" class="fieldError"></small>
+                  </label>
+                </div>
+                <label id="planIsolateWrap" class="pair planIsolate">
+                  <input type="checkbox" id="isolate" checked />
+                  <span data-t="Isolated worktree"></span>
+                </label>
+                <label id="baselineResetWrap" class="planCheck" hidden>
+                  <input type="checkbox" id="baselineReset" />
+                  <span data-t="Reset baseline to current test files"></span>
+                </label>
+              </div>
+              <div id="planNote" class="planNote"></div>
+              <div id="planRecommendation"></div>
+              <div id="planHandoff" hidden></div>
+            </div>
             <div class="controls">
               <label class="picker">
                 <span id="leadIcon"></span>
@@ -146,6 +202,13 @@
         <button id="closeReport" data-icon="close" data-label="Close"></button>
       </header>
       <div id="reportBody"></div>
+    </dialog>
+    <dialog id="changesDialog" aria-labelledby="changesTitle">
+      <header>
+        <strong id="changesTitle" data-t="Review changes"></strong>
+        <button id="changesClose" data-icon="close" data-label="Close"></button>
+      </header>
+      <div id="changesBody"></div>
     </dialog>
     <dialog id="pilotDialog" aria-labelledby="pilotTitle">
       <header>

@@ -39,7 +39,8 @@ function updateComposer(r, turns) {
   el('stop').setAttribute('aria-label', el('stop').title);
   el('send').title = running ? t('Queue follow-up') : t('Send');
   el('send').setAttribute('aria-label', el('send').title);
-  el('send').disabled = busy || !config || !!teamIssue();
+  const planProblem = typeof planIssue === 'function' ? planIssue() : '';
+  el('send').disabled = busy || !config || !!teamIssue() || !!planProblem;
   task.readOnly = busy;
   el('suite').disabled = el('repairs').disabled = !!running || busy;
   checkNotice();
@@ -240,6 +241,8 @@ function render() {
     r?.status,
     r?.events.length,
     r?.live,
+    r?.budget,
+    r?.isolate,
     busy,
     history.map((x) => [x.id, x.status, x.updated_at_ms]),
     liveParent?.live,

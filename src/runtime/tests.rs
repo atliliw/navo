@@ -36,6 +36,35 @@ async fn only_terminal_usage_is_counted() {
 }
 
 #[tokio::test]
+async fn zero_usage_is_reported_and_cache_counters_are_not_added() {
+    let data = br#"{"type":"result","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":100}}
+{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":3,"cached_input_tokens":50,"reasoning_output_tokens":2}}"#;
+    let counts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let copy = counts.clone();
+    let meter: Meter = std::sync::Arc::new(move |a, b| copy.lock().unwrap().push((a, b)));
+    METER
+        .scope(meter, read_output(&data[..], true))
+        .await
+        .unwrap();
+    assert_eq!(*counts.lock().unwrap(), vec![(0, 0), (12, 3)]);
+}
+
+#[tokio::test]
+async fn missing_usage_does_not_call_the_meter() {
+    let data = br#"{"type":"result","usage":{"cache_read_input_tokens":100}}
+{"type":"turn.completed"}
+{"type":"result","result":"done"}"#;
+    let counts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let copy = counts.clone();
+    let meter: Meter = std::sync::Arc::new(move |a, b| copy.lock().unwrap().push((a, b)));
+    METER
+        .scope(meter, read_output(&data[..], true))
+        .await
+        .unwrap();
+    assert!(counts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn fragmented_tool_input_shows_description_without_arguments() {
     let data = br#"{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"name":"Bash"}}}
 {"type":"stream_event","event":{"index":2,"delta":{"partial_json":"{\"command\":\"git secret\","}}}

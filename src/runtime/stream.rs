@@ -75,12 +75,25 @@ impl Output {
     fn accept(&mut self, event: &Value) {
         let kind = event["type"].as_str().unwrap_or_default();
         if matches!(kind, "result" | "turn.completed") {
+            // Only terminal usage events are counted; stream deltas are not.
+            // Both CLIs report incremental input/output counts per terminal
+            // event. Cache counters are ignored: Codex includes cached input
+            // inside input_tokens, and Claude reports cache tokens separately.
+            // A reported zero still calls the meter, while a missing or
+            // malformed usage object does not, so the budget can distinguish
+            // reported zero from missing data.
             let usage = &event["usage"];
             if let (Some(input), Some(output)) = (
                 usage["input_tokens"].as_u64(),
                 usage["output_tokens"].as_u64(),
             ) {
                 let _ = METER.try_with(|meter| meter(input, output));
+                // Record the same terminal event against the active run
+                // budget. The budget counts events, so this call also marks
+                // the reserved CallGuard as having reported usage.
+                if let Some(budget) = super::budget::current() {
+                    budget.record_tokens(input, output);
+                }
             }
         }
         match kind {
@@ -158,4 +171,35 @@ pub(crate) async fn read_output(
         }
     }
     Ok(output.answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::budget::{Budget, RunLimits};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn terminal_usage_is_recorded_in_the_active_budget() {
+        let data = br#"{"type":"result","usage":{"input_tokens":5,"output_tokens":8}}"#;
+        let budget = Budget::new(RunLimits::default(), None).unwrap();
+        let meter: crate::runtime::Meter = Arc::new(|_, _| {});
+        budget
+            .scope(async move {
+                let mut call =
+                    super::super::budget::reserve_call()?.expect("active budget context");
+                call.mark_started();
+                crate::runtime::METER
+                    .scope(meter, read_output(&data[..], true))
+                    .await
+                    .unwrap();
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let report = budget.report();
+        assert_eq!(report.calls, 1);
+        assert_eq!(report.reported_tokens, 13);
+        assert_eq!(report.missing_usage, 0);
+    }
 }

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+pub mod budget;
 #[cfg(windows)]
 pub(crate) mod process_tree;
 mod stream;
@@ -23,7 +24,9 @@ const LOG_BYTES: usize = 64 * 1024;
 /// Discarding half the buffer at a time bounds the copying cost on noisy runs.
 pub(crate) async fn capture_tail(mut reader: impl AsyncRead + Unpin) -> std::io::Result<String> {
     let mut bytes = Vec::with_capacity(LOG_BYTES);
-    let mut chunk = [0; 8192];
+    // Keep the read buffer on the heap so the async future stays small on
+    // tokio worker stacks.
+    let mut chunk = vec![0u8; 8192];
     loop {
         let n = reader.read(&mut chunk).await?;
         if n == 0 {

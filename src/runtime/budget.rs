@@ -1,0 +1,956 @@
+//! Per-run limits for wall time, agent calls and reported tokens.
+//!
+//! The desktop layer creates one budget after the workspace semaphore is
+//! acquired and wraps the actual execution in `Budget::scope`. The scope
+//! installs the budget as task-local state so agent turns and verification
+//! share the same clock, call counter and usage counters without changing
+//! the public signatures of the execution modules.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+
+const MAX_SECONDS_LIMIT: u64 = 7 * 24 * 60 * 60;
+const MAX_AGENT_CALLS_LIMIT: u32 = 1_000;
+const MAX_REPORTED_TOKENS_LIMIT: u64 = 1_000_000_000_000;
+
+/// Canonical stop reasons recorded in `BudgetReport::stop_reason`.
+pub const STOP_MAX_SECONDS: &str = "max_seconds";
+pub const STOP_MAX_AGENT_CALLS: &str = "max_agent_calls";
+pub const STOP_MAX_REPORTED_TOKENS: &str = "max_reported_tokens";
+pub const STOP_MISSING_USAGE: &str = "missing_usage";
+pub const STOP_NO_PROGRESS: &str = "no_progress";
+pub const STOP_CANCELLED: &str = "cancelled";
+
+/// Optional positive limits for one queued execution.
+#[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_agent_calls: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reported_tokens: Option<u64>,
+}
+
+impl RunLimits {
+    /// Reject zero values and unreasonable upper bounds before execution.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(seconds) = self.max_seconds {
+            if seconds == 0 {
+                bail!("max_seconds must be a positive number");
+            }
+            if seconds > MAX_SECONDS_LIMIT {
+                bail!("max_seconds must not exceed {MAX_SECONDS_LIMIT}");
+            }
+        }
+        if let Some(calls) = self.max_agent_calls {
+            if calls == 0 {
+                bail!("max_agent_calls must be a positive number");
+            }
+            if calls > MAX_AGENT_CALLS_LIMIT {
+                bail!("max_agent_calls must not exceed {MAX_AGENT_CALLS_LIMIT}");
+            }
+        }
+        if let Some(tokens) = self.max_reported_tokens {
+            if tokens == 0 {
+                bail!("max_reported_tokens must be a positive number");
+            }
+            if tokens > MAX_REPORTED_TOKENS_LIMIT {
+                bail!("max_reported_tokens must not exceed {MAX_REPORTED_TOKENS_LIMIT}");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Usage attributed to one execution phase (for example `implement`, `test`
+/// or `review`). `missing_usage` counts agent calls that ended without a
+/// reported usage event.
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PhaseReport {
+    pub phase: String,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub calls: u32,
+    #[serde(default)]
+    pub reported_tokens: u64,
+    #[serde(default)]
+    pub missing_usage: u32,
+}
+
+/// Snapshot of budget consumption for persistence and the desktop API.
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BudgetReport {
+    #[serde(default)]
+    pub limits: RunLimits,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub calls: u32,
+    #[serde(default)]
+    pub reported_tokens: u64,
+    #[serde(default)]
+    pub missing_usage: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub phases: Vec<PhaseReport>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    limits: RunLimits,
+    /// Monotonic start of the current scope. Queue waiting time is excluded.
+    started: Instant,
+    /// Frozen end time once the scope finishes, is cancelled or times out.
+    ended: Option<Instant>,
+    /// Usage inherited from a handoff's previous budget report.
+    prior_elapsed_ms: u64,
+    calls: u32,
+    reported_tokens: u64,
+    missing_usage: u32,
+    /// Number of terminal usage events recorded by the active scope. A call
+    /// guard compares this count with its starting value to distinguish a
+    /// reported zero from a missing usage event.
+    usage_events: u64,
+    phase: String,
+    phase_started: Instant,
+    phases: Vec<PhaseReport>,
+    stop_reason: Option<String>,
+}
+
+impl Inner {
+    fn elapsed_ms(&self, now: Instant) -> u64 {
+        let end = self.ended.unwrap_or(now);
+        self.prior_elapsed_ms
+            .saturating_add(end.saturating_duration_since(self.started).as_millis() as u64)
+    }
+
+    fn flush_phase(&mut self, now: Instant) {
+        if self.phase.is_empty() {
+            self.phase_started = now;
+            return;
+        }
+        let delta = now
+            .saturating_duration_since(self.phase_started)
+            .as_millis() as u64;
+        self.phase_started = now;
+        if delta == 0 {
+            return;
+        }
+        let name = self.phase.clone();
+        if let Some(entry) = self.phases.iter_mut().find(|p| p.phase == name) {
+            entry.elapsed_ms = entry.elapsed_ms.saturating_add(delta);
+        } else {
+            self.phases.push(PhaseReport {
+                phase: name,
+                elapsed_ms: delta,
+                ..PhaseReport::default()
+            });
+        }
+    }
+
+    fn set_phase(&mut self, name: &str) {
+        let now = Instant::now();
+        self.flush_phase(now);
+        self.phase = name.to_string();
+        self.phase_started = now;
+        if !name.is_empty() && !self.phases.iter().any(|p| p.phase == name) {
+            self.phases.push(PhaseReport {
+                phase: name.to_string(),
+                ..PhaseReport::default()
+            });
+        }
+    }
+
+    fn current_phase_mut(&mut self) -> &mut PhaseReport {
+        let now = Instant::now();
+        if self.phase.is_empty() {
+            self.phase = "run".to_string();
+        }
+        self.flush_phase(now);
+        let name = self.phase.clone();
+        if let Some(index) = self.phases.iter().position(|p| p.phase == name) {
+            &mut self.phases[index]
+        } else {
+            let index = self.phases.len();
+            self.phases.push(PhaseReport {
+                phase: name,
+                ..PhaseReport::default()
+            });
+            &mut self.phases[index]
+        }
+    }
+}
+
+/// Shared budget handle installed in task-local context by `Budget::scope`.
+#[derive(Clone, Debug)]
+pub struct Budget {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl Budget {
+    /// Create a budget, optionally inheriting usage from a previous report.
+    pub fn new(limits: RunLimits, prior: Option<BudgetReport>) -> Result<Self> {
+        limits.validate()?;
+        let now = Instant::now();
+        let mut inner = Inner {
+            limits,
+            started: now,
+            // No elapsed time accrues until scope starts, so queue waiting is
+            // never charged against the execution limit.
+            ended: Some(now),
+            prior_elapsed_ms: 0,
+            calls: 0,
+            reported_tokens: 0,
+            missing_usage: 0,
+            usage_events: 0,
+            phase: String::new(),
+            phase_started: now,
+            phases: Vec::new(),
+            stop_reason: None,
+        };
+        if let Some(prior) = prior {
+            inner.prior_elapsed_ms = prior.elapsed_ms;
+            inner.calls = prior.calls;
+            inner.reported_tokens = prior.reported_tokens;
+            inner.missing_usage = prior.missing_usage;
+            inner.phases = prior.phases;
+        }
+        Ok(Self {
+            inner: Arc::new(Mutex::new(inner)),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn begin(&self) -> Result<()> {
+        let mut inner = self.lock();
+        let now = Instant::now();
+        if let Some(reason) = inner.stop_reason.clone() {
+            bail!("Execution is stopped: {reason}");
+        }
+        inner.started = now;
+        inner.ended = None;
+        inner.phase.clear();
+        inner.phase_started = now;
+        if let Some(max) = inner.limits.max_seconds {
+            let limit_ms = max.saturating_mul(1000);
+            if inner.prior_elapsed_ms >= limit_ms {
+                inner.ended = Some(now);
+                inner.stop_reason = Some(STOP_MAX_SECONDS.to_string());
+                bail!("Execution time limit reached: maximum of {max} second(s)");
+            }
+        }
+        Ok(())
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        let inner = self.lock();
+        let max = inner.limits.max_seconds?;
+        let limit_ms = max.saturating_mul(1000);
+        let remaining = Duration::from_millis(limit_ms.saturating_sub(inner.prior_elapsed_ms));
+        Some(inner.started + remaining)
+    }
+
+    fn limit_seconds(&self) -> Option<u64> {
+        self.lock().limits.max_seconds
+    }
+
+    /// Run `future` as the active budget scope, enforcing the wall-time limit.
+    ///
+    /// Dropping the returned future (for example through task cancellation)
+    /// kills supervised child processes through their drop guards and records
+    /// the `cancelled` stop reason.
+    pub async fn scope<F, T>(&self, future: F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>> + Send,
+        T: Send,
+    {
+        self.begin()?;
+        let current = self.clone();
+        BUDGET
+            .scope(
+                current.clone(),
+                async move {
+                    let mut guard = ScopeGuard::new(current.clone());
+                    let result = match current.deadline() {
+                        Some(deadline) => match tokio::time::timeout_at(deadline, future).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                current.stop(STOP_MAX_SECONDS);
+                                let max = current.limit_seconds().unwrap_or_default();
+                                Err(anyhow!(
+                                    "Agent run timed out: execution time limit of {max} second(s) reached"
+                                ))
+                            }
+                        },
+                        None => future.await,
+                    };
+                    guard.complete();
+                    result
+                },
+            )
+            .await
+    }
+
+    /// Current consumption snapshot. Safe to call while the scope is running.
+    pub fn report(&self) -> BudgetReport {
+        let mut inner = self.lock();
+        let now = inner.ended.unwrap_or_else(Instant::now);
+        inner.flush_phase(now);
+        let elapsed_ms = inner.elapsed_ms(now);
+        BudgetReport {
+            limits: inner.limits,
+            elapsed_ms,
+            calls: inner.calls,
+            reported_tokens: inner.reported_tokens,
+            missing_usage: inner.missing_usage,
+            stop_reason: inner.stop_reason.clone(),
+            phases: inner.phases.clone(),
+        }
+    }
+
+    /// Remaining wall time, or `None` when no time limit is configured.
+    pub fn remaining(&self) -> Option<Duration> {
+        let inner = self.lock();
+        let max = inner.limits.max_seconds?;
+        let now = inner.ended.unwrap_or_else(Instant::now);
+        let prior = Duration::from_millis(inner.prior_elapsed_ms);
+        let elapsed = now.saturating_duration_since(inner.started);
+        Some(
+            Duration::from_secs(max)
+                .saturating_sub(prior)
+                .saturating_sub(elapsed),
+        )
+    }
+
+    fn finish(&self) {
+        let mut inner = self.lock();
+        let now = Instant::now();
+        inner.flush_phase(now);
+        if inner.ended.is_none() {
+            inner.ended = Some(now);
+        }
+    }
+
+    pub(crate) fn stop(&self, reason: &str) {
+        let mut inner = self.lock();
+        if inner.stop_reason.is_none() {
+            inner.stop_reason = Some(reason.to_string());
+        }
+    }
+
+    pub(crate) fn set_phase(&self, name: &str) {
+        self.lock().set_phase(name);
+    }
+
+    fn check_alive(&self) -> Result<()> {
+        let mut inner = self.lock();
+        alive_gate(&mut inner)
+    }
+
+    /// Verify that another paid agent call is permitted without reserving it.
+    pub(crate) fn check_call_allowed(&self) -> Result<()> {
+        let mut inner = self.lock();
+        call_gate(&mut inner)
+    }
+
+    pub(crate) fn reserve_call(&self) -> Result<CallGuard> {
+        let mut inner = self.lock();
+        call_gate(&mut inner)?;
+        inner.calls = inner.calls.saturating_add(1);
+        let usage_before = inner.usage_events;
+        let entry = inner.current_phase_mut();
+        entry.calls = entry.calls.saturating_add(1);
+        Ok(CallGuard {
+            budget: self.clone(),
+            usage_before,
+            started: false,
+        })
+    }
+
+    pub(crate) fn record_tokens(&self, input: u64, output: u64) {
+        let total = input.saturating_add(output);
+        let mut inner = self.lock();
+        // Count the terminal event even when the token total is zero so a
+        // reported zero is not confused with missing usage.
+        inner.usage_events = inner.usage_events.saturating_add(1);
+        inner.reported_tokens = inner.reported_tokens.saturating_add(total);
+        let entry = inner.current_phase_mut();
+        entry.reported_tokens = entry.reported_tokens.saturating_add(total);
+    }
+
+    fn has_usage_event_since(&self, baseline: u64) -> bool {
+        self.lock().usage_events > baseline
+    }
+
+    fn record_missing_usage(&self) {
+        let mut inner = self.lock();
+        inner.missing_usage = inner.missing_usage.saturating_add(1);
+        let entry = inner.current_phase_mut();
+        entry.missing_usage = entry.missing_usage.saturating_add(1);
+    }
+
+    /// Stop a run whose reported usage exceeded a configured token limit.
+    pub(crate) fn finish_usage_check(&self) -> Result<()> {
+        let mut inner = self.lock();
+        if let Some(max) = inner.limits.max_reported_tokens {
+            if inner.reported_tokens > max {
+                if inner.stop_reason.is_none() {
+                    inner.stop_reason = Some(STOP_MAX_REPORTED_TOKENS.to_string());
+                }
+                bail!(
+                    "Reported token limit exceeded: {} of {max} tokens",
+                    inner.reported_tokens
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Gate for any further work: an existing stop reason or the wall-time limit.
+fn alive_gate(inner: &mut Inner) -> Result<()> {
+    if let Some(reason) = inner.stop_reason.clone() {
+        bail!("Execution stopped: {reason}");
+    }
+    if let Some(max) = inner.limits.max_seconds {
+        let limit_ms = max.saturating_mul(1000);
+        let elapsed = inner.elapsed_ms(Instant::now());
+        if elapsed >= limit_ms {
+            inner.stop_reason = Some(STOP_MAX_SECONDS.to_string());
+            bail!("Execution time limit reached: maximum of {max} second(s)");
+        }
+    }
+    Ok(())
+}
+
+/// Shared gate for call reservation and preflight checks. Sets a stop reason
+/// when a limit blocks progress so the persisted report explains why.
+fn call_gate(inner: &mut Inner) -> Result<()> {
+    alive_gate(inner)?;
+    if let Some(max) = inner.limits.max_agent_calls {
+        if inner.calls >= max {
+            inner.stop_reason = Some(STOP_MAX_AGENT_CALLS.to_string());
+            bail!("Agent call limit reached: maximum of {max} call(s)");
+        }
+    }
+    if let Some(max) = inner.limits.max_reported_tokens {
+        if inner.reported_tokens >= max {
+            inner.stop_reason = Some(STOP_MAX_REPORTED_TOKENS.to_string());
+            bail!(
+                "Reported token limit reached: {} of {max} tokens",
+                inner.reported_tokens
+            );
+        }
+        // Missing usage means the remaining token budget cannot be verified.
+        // Block further paid calls until a new budget or handoff is chosen.
+        if inner.missing_usage > 0 {
+            inner.stop_reason = Some(STOP_MISSING_USAGE.to_string());
+            bail!("Cannot verify the remaining token budget because prior usage was not reported");
+        }
+    }
+    Ok(())
+}
+
+/// Tracks one reserved agent call. A process that exits without reporting
+/// usage marks the call as missing usage when the guard drops.
+#[derive(Debug)]
+pub(crate) struct CallGuard {
+    budget: Budget,
+    /// Usage-event count when the call was reserved.
+    usage_before: u64,
+    started: bool,
+}
+
+impl CallGuard {
+    pub(crate) fn mark_started(&mut self) {
+        self.started = true;
+    }
+}
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        if self.started && !self.budget.has_usage_event_since(self.usage_before) {
+            self.budget.record_missing_usage();
+        }
+    }
+}
+
+struct ScopeGuard {
+    budget: Budget,
+    completed: bool,
+}
+
+impl ScopeGuard {
+    fn new(budget: Budget) -> Self {
+        Self {
+            budget,
+            completed: false,
+        }
+    }
+
+    fn complete(&mut self) {
+        self.completed = true;
+        self.budget.finish();
+    }
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.budget.stop(STOP_CANCELLED);
+            self.budget.finish();
+        }
+    }
+}
+
+tokio::task_local! {
+    static BUDGET: Budget;
+}
+
+/// Budget active for the current task, if any.
+pub(crate) fn current() -> Option<Budget> {
+    BUDGET.try_with(|budget| budget.clone()).ok()
+}
+
+pub(crate) fn set_phase(name: &str) {
+    if let Some(budget) = current() {
+        budget.set_phase(name);
+    }
+}
+
+pub(crate) fn check_alive() -> Result<()> {
+    match current() {
+        Some(budget) => budget.check_alive(),
+        None => Ok(()),
+    }
+}
+
+/// Fail early when the next paid agent call would exceed the budget.
+pub(crate) fn can_start_call() -> Result<()> {
+    match current() {
+        Some(budget) => budget.check_call_allowed(),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn remaining() -> Option<Duration> {
+    current().and_then(|budget| budget.remaining())
+}
+
+pub(crate) fn stop(reason: &str) {
+    if let Some(budget) = current() {
+        budget.stop(reason);
+    }
+}
+
+pub(crate) fn reserve_call() -> Result<Option<CallGuard>> {
+    match current() {
+        Some(budget) => budget.reserve_call().map(Some),
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn limits_require_positive_values() {
+        assert!(RunLimits {
+            max_seconds: Some(0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(RunLimits {
+            max_agent_calls: Some(0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(RunLimits {
+            max_reported_tokens: Some(0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(RunLimits {
+            max_seconds: Some(MAX_SECONDS_LIMIT + 1),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(RunLimits {
+            max_agent_calls: Some(MAX_AGENT_CALLS_LIMIT + 1),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(RunLimits {
+            max_reported_tokens: Some(MAX_REPORTED_TOKENS_LIMIT + 1),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(RunLimits {
+            max_seconds: Some(1),
+            max_agent_calls: Some(1),
+            max_reported_tokens: Some(1),
+        }
+        .validate()
+        .is_ok());
+        assert!(RunLimits::default().validate().is_ok());
+    }
+
+    #[test]
+    fn limits_and_reports_round_trip_through_json() {
+        let limits: RunLimits = serde_json::from_str("{}").unwrap();
+        assert_eq!(limits, RunLimits::default());
+        let limits: RunLimits =
+            serde_json::from_str(r#"{"max_seconds":30,"max_agent_calls":2}"#).unwrap();
+        assert_eq!(limits.max_seconds, Some(30));
+        assert_eq!(limits.max_agent_calls, Some(2));
+        assert_eq!(limits.max_reported_tokens, None);
+        assert!(serde_json::from_str::<RunLimits>(r#"{"max_agent_calls":-1}"#).is_err());
+
+        let report = BudgetReport {
+            limits,
+            elapsed_ms: 12,
+            calls: 1,
+            reported_tokens: 34,
+            missing_usage: 0,
+            stop_reason: Some(STOP_MAX_SECONDS.into()),
+            phases: vec![PhaseReport {
+                phase: "implement".into(),
+                elapsed_ms: 12,
+                calls: 1,
+                reported_tokens: 34,
+                missing_usage: 0,
+            }],
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        let restored: BudgetReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(report, restored);
+    }
+
+    #[tokio::test]
+    async fn scope_records_phases_calls_and_tokens() {
+        let budget = Budget::new(RunLimits::default(), None).unwrap();
+        assert!(current().is_none());
+        let result: Result<()> = budget
+            .scope(async {
+                assert!(current().is_some());
+                set_phase("implement");
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    current().unwrap().record_tokens(3, 4);
+                }
+                set_phase("review");
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                }
+                Ok(())
+            })
+            .await;
+        assert!(result.is_ok());
+        assert!(current().is_none());
+        let report = budget.report();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.reported_tokens, 7);
+        assert_eq!(report.missing_usage, 1);
+        assert!(report.stop_reason.is_none());
+        let names: Vec<_> = report.phases.iter().map(|p| p.phase.as_str()).collect();
+        assert_eq!(names, ["implement", "review"]);
+        assert_eq!(report.phases[0].calls, 1);
+        assert_eq!(report.phases[0].reported_tokens, 7);
+        assert_eq!(report.phases[0].missing_usage, 0);
+        assert_eq!(report.phases[1].calls, 1);
+        assert_eq!(report.phases[1].missing_usage, 1);
+    }
+
+    #[tokio::test]
+    async fn zero_usage_event_is_reported_and_unstarted_call_is_not_missing() {
+        let budget = Budget::new(RunLimits::default(), None).unwrap();
+        budget
+            .scope(async {
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    current().unwrap().record_tokens(0, 0);
+                }
+                {
+                    // A guard dropped before the process starts (for example
+                    // when spawning fails) must not count as missing usage.
+                    let _call = reserve_call()?.expect("budget context");
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let report = budget.report();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.reported_tokens, 0);
+        assert_eq!(report.missing_usage, 0);
+    }
+
+    #[tokio::test]
+    async fn missing_usage_blocks_next_call_only_when_tokens_are_limited() {
+        let budget = Budget::new(
+            RunLimits {
+                max_reported_tokens: Some(100),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let result: Result<()> = budget
+            .scope(async {
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                }
+                let err = reserve_call()
+                    .expect_err("second call must be blocked")
+                    .to_string();
+                assert!(err.contains("usage was not reported"), "{err}");
+                Ok(())
+            })
+            .await;
+        assert!(result.is_ok());
+        let report = budget.report();
+        assert_eq!(report.calls, 1);
+        assert_eq!(report.missing_usage, 1);
+        assert_eq!(report.stop_reason.as_deref(), Some(STOP_MISSING_USAGE));
+
+        let budget = Budget::new(
+            RunLimits {
+                max_agent_calls: Some(2),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let result: Result<()> = budget
+            .scope(async {
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                }
+                let _second = reserve_call()?.expect("budget context");
+                Ok(())
+            })
+            .await;
+        assert!(result.is_ok());
+        let report = budget.report();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.missing_usage, 1);
+        assert!(report.stop_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn prior_usage_is_inherited_and_call_limit_blocks_extra_calls() {
+        let prior = BudgetReport {
+            limits: RunLimits::default(),
+            elapsed_ms: 500,
+            calls: 1,
+            reported_tokens: 40,
+            missing_usage: 0,
+            stop_reason: Some(STOP_MAX_AGENT_CALLS.into()),
+            phases: vec![PhaseReport {
+                phase: "implement".into(),
+                elapsed_ms: 500,
+                calls: 1,
+                reported_tokens: 40,
+                missing_usage: 0,
+            }],
+        };
+        let budget = Budget::new(
+            RunLimits {
+                max_agent_calls: Some(2),
+                ..Default::default()
+            },
+            Some(prior),
+        )
+        .unwrap();
+        let result: Result<()> = budget
+            .scope(async {
+                set_phase("implement");
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    current().unwrap().record_tokens(5, 5);
+                }
+                let err = reserve_call()
+                    .expect_err("third call must be blocked")
+                    .to_string();
+                assert!(err.contains("call limit"), "{err}");
+                Ok(())
+            })
+            .await;
+        assert!(result.is_ok());
+        let report = budget.report();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.reported_tokens, 50);
+        assert_eq!(report.stop_reason.as_deref(), Some(STOP_MAX_AGENT_CALLS));
+        assert!(report.elapsed_ms >= 500);
+        let phase = report
+            .phases
+            .iter()
+            .find(|p| p.phase == "implement")
+            .unwrap();
+        assert_eq!(phase.calls, 2);
+        assert_eq!(phase.reported_tokens, 50);
+        assert!(phase.elapsed_ms >= 500);
+    }
+
+    #[tokio::test]
+    async fn reported_token_limit_allows_reaching_limit_then_blocks_and_flags_excess() {
+        let budget = Budget::new(
+            RunLimits {
+                max_reported_tokens: Some(10),
+                max_agent_calls: Some(5),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let result: Result<()> = budget
+            .scope(async {
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    current().unwrap().record_tokens(6, 4);
+                }
+                current().unwrap().finish_usage_check()?;
+                let err = reserve_call()
+                    .expect_err("next call must be blocked")
+                    .to_string();
+                assert!(err.contains("token limit"), "{err}");
+                Ok(())
+            })
+            .await;
+        assert!(result.is_ok());
+        let report = budget.report();
+        assert_eq!(report.reported_tokens, 10);
+        assert_eq!(
+            report.stop_reason.as_deref(),
+            Some(STOP_MAX_REPORTED_TOKENS)
+        );
+
+        let budget = Budget::new(
+            RunLimits {
+                max_reported_tokens: Some(10),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let result: Result<()> = budget
+            .scope(async {
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    current().unwrap().record_tokens(8, 5);
+                }
+                let err = current()
+                    .unwrap()
+                    .finish_usage_check()
+                    .expect_err("excess must fail")
+                    .to_string();
+                assert!(err.contains("exceeded"), "{err}");
+                Ok(())
+            })
+            .await;
+        assert!(result.is_ok());
+        let report = budget.report();
+        assert_eq!(report.reported_tokens, 13);
+        assert_eq!(
+            report.stop_reason.as_deref(),
+            Some(STOP_MAX_REPORTED_TOKENS)
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_time_budget_stops_before_running_work() {
+        let prior = BudgetReport {
+            elapsed_ms: 1000,
+            ..Default::default()
+        };
+        let budget = Budget::new(
+            RunLimits {
+                max_seconds: Some(1),
+                ..Default::default()
+            },
+            Some(prior),
+        )
+        .unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let result: Result<()> = budget
+            .scope(async move {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(!ran.load(Ordering::SeqCst));
+        let report = budget.report();
+        assert_eq!(report.stop_reason.as_deref(), Some(STOP_MAX_SECONDS));
+        assert_eq!(report.elapsed_ms, 1000);
+    }
+
+    #[tokio::test]
+    async fn scope_timeout_stops_long_work() {
+        let budget = Budget::new(
+            RunLimits {
+                max_seconds: Some(1),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let result: Result<()> = budget
+            .scope(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(())
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let report = budget.report();
+        assert_eq!(report.stop_reason.as_deref(), Some(STOP_MAX_SECONDS));
+        assert!(report.elapsed_ms >= 1000);
+    }
+
+    #[tokio::test]
+    async fn cancellation_records_stop_reason() {
+        let budget = Budget::new(RunLimits::default(), None).unwrap();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            budget.scope(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok::<_, anyhow::Error>(())
+            }),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert_eq!(budget.report().stop_reason.as_deref(), Some(STOP_CANCELLED));
+    }
+}

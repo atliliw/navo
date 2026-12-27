@@ -148,6 +148,14 @@ function row(parent, r, compact = false) {
         !r.delivery?.check_only &&
         format(r.turns === 1 ? '{n} turn' : '{n} turns', { n: r.turns }),
       !compact && r.usage ? metric(r.usage[0] + r.usage[1]) + t(' tokens') : null,
+      !compact && r.delivery && !r.delivery.check_only && r.isolate === true
+        ? t('Isolated worktree')
+        : null,
+      !compact && r.delivery && !r.delivery.check_only && r.isolate === false
+        ? t('Direct project folder')
+        : null,
+      !compact && r.budget?.stop_reason ? t(stopReasonKey(r.budget.stop_reason)) : null,
+      !compact && r.budget?.missing_usage ? t('Missing usage') : null,
     ]
       .filter(Boolean)
       .join('  ·  '),
@@ -207,7 +215,23 @@ function stats(parent, monitor) {
     line.insertAdjacentHTML('beforeend', icon(ico, 19));
     node('b', String(value), '', card);
   }
-  if (monitor) node('p', t('Only reported input and output tokens are counted.'), 'meta', parent);
+  if (monitor) {
+    node('p', t('Only reported input and output tokens are counted.'), 'meta', parent);
+    const overview =
+      typeof budgetOverview === 'function'
+        ? budgetOverview(list)
+        : { tasks: 0, missing: 0, stopped: 0 };
+    if (overview.tasks)
+      node(
+        'p',
+        format(
+          'Execution limits recorded in {tasks} task(s) · {missing} missing usage report(s) · {stopped} stopped by a limit',
+          overview,
+        ),
+        'meta budgetOverview',
+        parent,
+      );
+  }
   if (!monitor && failed)
     action(
       parent,
@@ -365,7 +389,17 @@ function paint(force = false) {
     en,
     config?.workspace,
     catalog.revision,
-    list.map((r) => [r.id, r.status, r.active_agent, r.turns, r.usage, r.phase, r.attempt]),
+    list.map((r) => [
+      r.id,
+      r.status,
+      r.active_agent,
+      r.turns,
+      r.usage,
+      r.phase,
+      r.attempt,
+      r.budget,
+      r.isolate,
+    ]),
   ]);
   if (!force && fingerprint === key) return;
   fingerprint = key;
@@ -388,7 +422,7 @@ function paint(force = false) {
     text,
   );
   const desc = {
-    delivery: 'Local tests, repairs and verification records.',
+    delivery: 'Local tests, isolated tasks, patch review and apply records.',
     overview: 'Local workspace · ',
     profiles: 'Configure models, roles and instructions.',
     workflows: 'Save reusable teams and instructions.',

@@ -30,6 +30,36 @@ function verificationSummary(run, translate) {
   if (baseline?.files && /^[a-f0-9]{64}$/.test(baseline.digest)) {
     lines.push(t('Original tests') + ' · SHA-256 ' + baseline.digest);
   } else lines.push(t('No original test fingerprint available.'));
+  if (run.isolate === true) lines.push(t('Isolated Git worktree'));
+  else if (run.isolate === false && !run.delivery.check_only)
+    lines.push(t('Direct project folder'));
+  if (run.budget && typeof run.budget === 'object') {
+    const numbers = (value) =>
+      Number.isFinite(Number(value)) && Number(value) >= 0 ? Number(value) : 0;
+    const calls = numbers(run.budget.calls);
+    const tokens = numbers(run.budget.reported_tokens);
+    const seconds = (numbers(run.budget.elapsed_ms) / 1000).toFixed(1);
+    lines.push(
+      t('Execution limits') +
+        ' · ' +
+        calls +
+        ' ' +
+        t('agent call(s)') +
+        ' · ' +
+        tokens +
+        ' ' +
+        t('reported token(s)') +
+        ' · ' +
+        seconds +
+        ' s',
+    );
+    if (run.budget.missing_usage)
+      lines.push(
+        t('Some agent calls did not report usage; remaining token budget cannot be confirmed.'),
+      );
+    if (run.budget.stop_reason)
+      lines.push(t('Stop reason') + ' · ' + String(run.budget.stop_reason));
+  }
   if (run.delivery.suite === 'cargo')
     lines.push(
       t(

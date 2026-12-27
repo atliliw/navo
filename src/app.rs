@@ -12,6 +12,7 @@ mod history;
 #[cfg(windows)]
 mod originals;
 mod recall;
+mod workspaces;
 pub use recall::{Excerpt, Selection};
 
 pub use files::FileEntry;
@@ -33,8 +34,10 @@ use tokio::net::TcpListener;
 
 use self::history::History;
 use crate::config::HubConfig;
+use crate::delivery::Baselines;
 use crate::orchestrator::{run_task_observed, CollaborationEvent, EventSink};
 use crate::registry::{Assignment, Registry};
+use crate::runtime::budget::{Budget, BudgetReport, RunLimits};
 use crate::server::build_server;
 
 const MAX_SESSION_TASK_CHARS: usize = 32 * 1024;
@@ -97,6 +100,12 @@ pub struct SessionRecord {
     pub delivery: Option<crate::delivery::Plan>,
     #[serde(default)]
     pub usage: Option<[u64; 2]>,
+    /// Whether this verified delivery runs in an isolated Git worktree.
+    #[serde(default)]
+    pub isolate: bool,
+    /// Execution budget report, present once a limited run starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetReport>,
 }
 
 fn default_lead_agent() -> String {
@@ -149,6 +158,10 @@ pub struct SessionSummary {
     #[serde(default)]
     pub delivery: Option<crate::delivery::Plan>,
     pub usage: Option<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetReport>,
+    #[serde(default)]
+    pub isolate: bool,
     pub workspace: String,
 }
 
@@ -215,6 +228,7 @@ pub struct SessionStore {
     registry: Mutex<Result<Registry, String>>,
     lane: tokio::sync::Semaphore,
     stops: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    budgets: Mutex<HashMap<String, Arc<Budget>>>,
     sessions: Mutex<History>,
 }
 
@@ -255,6 +269,10 @@ impl SessionStore {
                 }
             }
         }
+        // Reconcile interrupted isolated workspaces before serving requests.
+        if let Err(error) = crate::workspace::WorkspaceManager::recover(&data_dir) {
+            eprintln!("navo: workspace recovery failed: {error}");
+        }
         Arc::new(Self {
             baselines: crate::delivery::Baselines::desktop(&data_dir),
             projects: crate::projects::Projects::new(&data_dir),
@@ -262,12 +280,21 @@ impl SessionStore {
             data_dir,
             lane: tokio::sync::Semaphore::new(1),
             stops: Mutex::new(HashMap::new()),
+            budgets: Mutex::new(HashMap::new()),
             sessions: Mutex::new(History::restore(sessions)),
         })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, History> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn active_budget(&self, id: &str) -> Option<Arc<Budget>> {
+        self.budgets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
     }
 
     fn persist(&self, record: &SessionRecord) {
@@ -370,6 +397,8 @@ impl SessionStore {
                         .filter(|e| matches!(e, CollaborationEvent::TurnFinished { .. }))
                         .count(),
                     usage: record.usage,
+                    budget: record.budget.clone(),
+                    isolate: record.isolate,
                     delivery: record.delivery,
                     phase: record.events.iter().rev().find_map(|e| {
                         if let CollaborationEvent::Delivery { phase, .. } = e {
@@ -411,6 +440,7 @@ impl SessionStore {
 
     /// Apply a progress event to a session and persist it.
     pub fn apply_event(&self, id: &str, event: CollaborationEvent) {
+        let budget = self.active_budget(id);
         let updated = {
             let mut map = self.lock();
             let Some(record) = map.get_mut(id) else {
@@ -436,8 +466,31 @@ impl SessionStore {
                 }
                 _ => {}
             }
+            // Refresh live progress with the current budget snapshot.
+            if let Some(budget) = &budget {
+                record.budget = Some(budget.report());
+            }
             record.events.push(event);
             record.updated_at_ms = now_ms();
+            record.clone()
+        };
+        self.persist(&updated);
+    }
+
+    /// Force a session into the failed state, including after a provisional
+    /// completion that could not record its candidate changes.
+    pub fn fail_session(&self, id: &str, error: String) {
+        let updated = {
+            let mut map = self.lock();
+            let Some(record) = map.get_mut(id) else {
+                return;
+            };
+            if record.status != SessionStatus::Failed {
+                record.status = SessionStatus::Failed;
+                record.error = Some(error.clone());
+                record.events.push(CollaborationEvent::Failed { error });
+                record.updated_at_ms = now_ms();
+            }
             record.clone()
         };
         self.persist(&updated);
@@ -492,6 +545,19 @@ pub struct CreateSessionRequest {
     pub project: Option<PathBuf>,
     pub delivery: Option<crate::delivery::Plan>,
     pub parent_id: Option<String>,
+    /// Run a verified delivery in an isolated Git worktree. Legacy clients
+    /// omit this field and keep executing directly in the project directory.
+    #[serde(default)]
+    pub isolate: bool,
+    /// Optional execution limits; omitted fields stay unlimited.
+    #[serde(default)]
+    pub limits: Option<RunLimits>,
+    /// Resume the parent's candidate changes for an explicit repair handoff.
+    #[serde(default)]
+    pub resume_candidate: bool,
+    /// Confirm a fresh original-test baseline after local test edits.
+    #[serde(default)]
+    pub new_baseline: bool,
 }
 
 /// API error response.
@@ -516,6 +582,70 @@ impl ApiError {
     }
 }
 
+/// Resolve execution limits for an explicit repair handoff. Omitted limits
+/// inherit the parent limits unchanged; explicit limits may only tighten them
+/// and must not drop any limit the parent configured.
+fn resolve_handoff_limits(
+    requested: Option<RunLimits>,
+    parent: Option<&BudgetReport>,
+) -> Result<RunLimits, String> {
+    let inherited = parent.map(|report| report.limits).unwrap_or_default();
+    let Some(requested) = requested else {
+        return Ok(inherited);
+    };
+    if let (Some(next), Some(previous)) = (requested.max_seconds, inherited.max_seconds) {
+        if next > previous {
+            return Err("A repair handoff cannot increase the previous max_seconds limit".into());
+        }
+    }
+    if let (Some(next), Some(previous)) = (requested.max_agent_calls, inherited.max_agent_calls) {
+        if next > previous {
+            return Err(
+                "A repair handoff cannot increase the previous max_agent_calls limit".into(),
+            );
+        }
+    }
+    if let (Some(next), Some(previous)) =
+        (requested.max_reported_tokens, inherited.max_reported_tokens)
+    {
+        if next > previous {
+            return Err(
+                "A repair handoff cannot increase the previous max_reported_tokens limit".into(),
+            );
+        }
+    }
+    if inherited.max_seconds.is_some() && requested.max_seconds.is_none() {
+        return Err("A repair handoff cannot clear the previous max_seconds limit".into());
+    }
+    if inherited.max_agent_calls.is_some() && requested.max_agent_calls.is_none() {
+        return Err("A repair handoff cannot clear the previous max_agent_calls limit".into());
+    }
+    if inherited.max_reported_tokens.is_some() && requested.max_reported_tokens.is_none() {
+        return Err("A repair handoff cannot clear the previous max_reported_tokens limit".into());
+    }
+    Ok(RunLimits {
+        max_seconds: requested.max_seconds.or(inherited.max_seconds),
+        max_agent_calls: requested.max_agent_calls.or(inherited.max_agent_calls),
+        max_reported_tokens: requested
+            .max_reported_tokens
+            .or(inherited.max_reported_tokens),
+    })
+}
+
+/// Only an explicit repair handoff inherits the parent's remaining budget.
+/// Unrelated continuation turns ignore the parent budget so an exhausted
+/// previous run cannot block them.
+fn handoff_prior_budget(
+    resume_candidate: bool,
+    load_parent: impl FnOnce() -> Option<BudgetReport>,
+) -> Option<BudgetReport> {
+    if resume_candidate {
+        load_parent()
+    } else {
+        None
+    }
+}
+
 /// Build the axum router (HTML assets + JSON API).
 pub fn build_router(state: DesktopState) -> Router {
     let router = assets::routes();
@@ -533,7 +663,12 @@ pub fn build_router(state: DesktopState) -> Router {
         .route("/api/memory/search", post(recall::search))
         .route("/api/registry", get(registry).post(save_registry))
         .route("/api/sessions", get(list_sessions).post(create_session))
+        .route("/api/preflight", get(workspaces::preflight))
         .route("/api/sessions/{id}/cancel", post(cancel_session))
+        .route("/api/sessions/{id}/changes", get(workspaces::changes))
+        .route("/api/sessions/{id}/apply", post(workspaces::apply))
+        .route("/api/sessions/{id}/undo", post(workspaces::undo))
+        .route("/api/sessions/{id}/discard", post(workspaces::discard))
         .route("/api/sessions/{id}", get(get_session))
         .route("/api/sessions/{id}/files", get(files::list_files))
         .route("/api/sessions/{id}/file", get(files::read_file))
@@ -714,6 +849,24 @@ async fn create_session(
     if plan.is_some_and(|p| p.repairs > 3) {
         return Err(ApiError::bad_request("Maximum 3 repair attempts"));
     }
+    if request.isolate && !plan.is_some_and(|p| !p.check_only) {
+        return Err(ApiError::bad_request(
+            "Isolation requires a verified delivery task",
+        ));
+    }
+    if let Some(limits) = &request.limits {
+        limits
+            .validate()
+            .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    }
+    if request.resume_candidate && request.parent_id.is_none() {
+        return Err(ApiError::bad_request("resume_candidate requires parent_id"));
+    }
+    if request.resume_candidate && !request.isolate {
+        return Err(ApiError::bad_request(
+            "resume_candidate requires an isolated verified task",
+        ));
+    }
     let task = request.task.trim().to_string();
     if task.is_empty() {
         return Err(ApiError::bad_request("task must not be empty"));
@@ -760,8 +913,67 @@ async fn create_session(
     let peer_review = assignment.as_ref().is_some_and(|a| a.reviewer.is_some());
     let project = resolve_project(&state, request.project.as_deref())?;
     let workspace = project.display().to_string();
+    if request.resume_candidate {
+        let parent_id = request
+            .parent_id
+            .as_deref()
+            .ok_or_else(|| ApiError::bad_request("resume_candidate requires parent_id"))?;
+        let parent = state
+            .sessions
+            .get(parent_id)
+            .ok_or_else(|| ApiError::not_found("Previous session missing"))?;
+        if parent.workspace != workspace {
+            return Err(ApiError::bad_request(
+                "Continue a task in the same workspace",
+            ));
+        }
+        let Some(parent_plan) = parent.delivery else {
+            return Err(ApiError::bad_request(
+                "Previous session has no isolated candidate changes",
+            ));
+        };
+        if !parent.isolate {
+            return Err(ApiError::bad_request(
+                "Previous session has no isolated candidate changes",
+            ));
+        }
+        let Some(next_plan) = plan else {
+            return Err(ApiError::bad_request(
+                "resume_candidate requires an isolated verified task",
+            ));
+        };
+        if parent_plan.suite != next_plan.suite {
+            return Err(ApiError::bad_request(
+                "Previous candidate uses a different test runner",
+            ));
+        }
+        if request.new_baseline {
+            return Err(ApiError::bad_request(
+                "A repair handoff cannot reset the original test baseline",
+            ));
+        }
+        resolve_handoff_limits(request.limits, parent.budget.as_ref())
+            .map_err(ApiError::bad_request)?;
+        workspaces::ensure_resumable(&state, &parent)?;
+    }
+    if request.isolate {
+        let suite = plan.expect("isolation requires a plan").suite;
+        // A resume handoff reuses the parent's candidate baseline; only fresh
+        // isolation requires an explicit choice for uncommitted test edits.
+        workspaces::check_available(
+            &state.data_dir,
+            &project,
+            suite,
+            request.new_baseline || request.resume_candidate,
+        )?;
+    }
     let references = recall::resolve(&state.sessions.lock(), &workspace, &request.references)?;
     let now = now_ms();
+    let isolated = request.isolate;
+    let request_limits = request.limits;
+    let report_budget = request.limits.is_some() || plan.is_some_and(|p| !p.check_only);
+    let resume_candidate = request.resume_candidate;
+    let new_baseline = request.new_baseline;
     let mut record = SessionRecord {
         references: references.clone(),
         id: uuid::Uuid::new_v4().to_string(),
@@ -782,6 +994,8 @@ async fn create_session(
         lead_agent: lead_agent.clone(),
         peer_review,
         events: Vec::new(),
+        isolate: isolated,
+        budget: None,
     };
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
     let wait_for = state.sessions.append(&mut record, stop)?;
@@ -790,6 +1004,8 @@ async fn create_session(
     let session_id = record.id.clone();
     let mut hub = state.hub.clone();
     let prompt_workspace = record.workspace.clone();
+    let project_path = project.clone();
+    let data_dir = state.data_dir.clone();
     hub.workspace = project;
     if let Some(assignment) = assignment {
         assignment.configure(&mut hub, state.mock);
@@ -798,7 +1014,16 @@ async fn create_session(
     tokio::spawn(async move {
         let observer_id = session_id.clone();
         let observer_sessions = sessions.clone();
+        // For isolated runs, hold back the completion event until the
+        // candidate patch and review state are recorded, so a completed
+        // session always has reviewable changes ready.
+        let deferred_finished: Arc<Mutex<Option<CollaborationEvent>>> = Arc::new(Mutex::new(None));
+        let deferred_sink = deferred_finished.clone();
         let sink: EventSink = Arc::new(move |event| {
+            if isolated && matches!(event, CollaborationEvent::Finished { .. }) {
+                *deferred_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(event);
+                return;
+            }
             observer_sessions.apply_event(&observer_id, event);
         });
         let progress = sessions.clone();
@@ -821,7 +1046,12 @@ async fn create_session(
                 usage[1] = usage[1].saturating_add(output);
             }
         });
-        let execute = async {
+        let mut active_budget: Option<Arc<Budget>> = None;
+        let mut candidate_handled = false;
+        // Box the outer execution state machine; nested delivery, verification
+        // and test-check futures are boxed as well so debug builds do not
+        // overflow a tokio worker stack while polling this task.
+        let execute = Box::pin(async {
             // Wait outside the workspace semaphore so the preceding turn can finish.
             if let Some(parent) = wait_for {
                 loop {
@@ -860,44 +1090,170 @@ async fn create_session(
             if let Some(r) = sessions.lock().get_mut(&session_id) {
                 r.status = SessionStatus::Running;
             }
-            let work = async {
-                if let Some(plan) = plan {
-                    let expected = sessions.lock().test_baseline(
+            // Only an explicit repair handoff inherits the parent's remaining
+            // budget. Unrelated continuation turns start fresh instead of
+            // inheriting an exhausted parent budget.
+            let prior = handoff_prior_budget(resume_candidate, || {
+                parent_id.as_deref().and_then(|pid| {
+                    let history = sessions.lock();
+                    history.get(pid).and_then(|p| p.budget.clone())
+                })
+            });
+            let limits = if resume_candidate {
+                match resolve_handoff_limits(request_limits, prior.as_ref()) {
+                    Ok(limits) => limits,
+                    Err(message) => {
+                        sessions.mark_failed_if_running(&session_id, message);
+                        return;
+                    }
+                }
+            } else {
+                request_limits.unwrap_or_default()
+            };
+            let budget = match Budget::new(limits, prior) {
+                Ok(budget) => Arc::new(budget),
+                Err(err) => {
+                    sessions.mark_failed_if_running(&session_id, format!("{err:#}"));
+                    return;
+                }
+            };
+            if report_budget {
+                active_budget = Some(budget.clone());
+                sessions
+                    .budgets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(session_id.clone(), budget.clone());
+            }
+            let work = Box::pin(async {
+                let mut execution_hub = hub.clone();
+                if isolated {
+                    let prepared = workspaces::prepare(
+                        &data_dir,
+                        &session_id,
+                        &project_path,
+                        plan.expect("isolation requires a plan").suite,
                         parent_id.as_deref(),
-                        &prompt_workspace,
-                        plan.suite,
-                    );
-                    crate::delivery::deliver_with_baseline(
-                        &hub,
+                        resume_candidate,
+                    )
+                    .map_err(|err| anyhow!("Cannot isolate workspace: {err:#}"))?;
+                    execution_hub.workspace = prepared.execution;
+                }
+                if let Some(plan) = plan {
+                    let expected = if new_baseline {
+                        None
+                    } else {
+                        sessions.lock().test_baseline(
+                            parent_id.as_deref(),
+                            &prompt_workspace,
+                            plan.suite,
+                        )
+                    };
+                    let result = Box::pin(crate::delivery::deliver_with_baseline(
+                        &execution_hub,
                         &prompt,
                         plan,
                         sink,
                         &sessions.baselines,
                         expected.as_deref(),
-                    )
-                    .await
+                    ))
+                    .await;
+                    if isolated {
+                        let accepted = result.is_ok();
+                        let events = sessions
+                            .get(&session_id)
+                            .map(|record| record.events)
+                            .unwrap_or_default();
+                        let input = workspaces::acceptance_input(&events);
+                        let finish_result =
+                            workspaces::finish(&data_dir, &session_id, accepted, input);
+                        candidate_handled = finish_result.is_ok();
+                        finish_result
+                            .map_err(|err| anyhow!("Cannot record candidate changes: {err:#}"))?;
+                        if let Some(event) = deferred_finished
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            sessions.apply_event(&session_id, event);
+                        }
+                    }
+                    result
                 } else {
-                    run_task_observed(&hub, &prompt, sink).await.map(|_| ())
+                    Box::pin(run_task_observed(&execution_hub, &prompt, sink))
+                        .await
+                        .map(|_| ())
                 }
-            };
+            });
+            // Budget scope starts after the semaphore, around actual execution.
+            let future = Baselines::scope(project_path.clone(), budget.scope(work));
             if let Err(err) = crate::runtime::PROGRESS
-                .scope(stream, crate::runtime::METER.scope(meter, work))
+                .scope(stream, crate::runtime::METER.scope(meter, future))
                 .await
             {
-                sessions.mark_failed_if_running(&session_id, format!("{err:#}"));
+                let message = format!("{err:#}");
+                if isolated
+                    && sessions
+                        .get(&session_id)
+                        .is_some_and(|r| r.status == SessionStatus::Completed)
+                {
+                    sessions.fail_session(&session_id, message);
+                } else {
+                    sessions.mark_failed_if_running(&session_id, message);
+                }
             }
-        };
+            // Persist the final budget before the lane permit is released so
+            // a handoff child reads the completed parent report.
+            if report_budget {
+                let updated = {
+                    let mut map = sessions.lock();
+                    if let Some(r) = map.get_mut(&session_id) {
+                        r.budget = Some(budget.report());
+                        r.updated_at_ms = now_ms();
+                        Some(r.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(r) = updated {
+                    sessions.persist(&r);
+                }
+            }
+        });
         let cancelled = tokio::select! {
             biased;
             _=&mut stopped=>true,
             _=execute=>false,
         };
-        if cancelled {
+        sessions
+            .budgets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id);
+        let report = if report_budget {
+            active_budget.as_ref().map(|budget| budget.report())
+        } else {
+            None
+        };
+        if isolated && !candidate_handled {
+            // An interrupted, cancelled or timed-out candidate must not stay
+            // in the running state.
+            workspaces::settle(&data_dir, &session_id);
+        }
+        {
             let mut map = sessions.lock();
             if let Some(r) = map.get_mut(&session_id) {
-                if matches!(r.status, SessionStatus::Running | SessionStatus::Queued) {
+                let mut changed = false;
+                if cancelled && matches!(r.status, SessionStatus::Running | SessionStatus::Queued) {
                     r.status = SessionStatus::Cancelled;
                     r.live.clear();
+                    changed = true;
+                }
+                if let Some(report) = report {
+                    r.budget = Some(report);
+                    changed = true;
+                }
+                if changed {
                     r.updated_at_ms = now_ms();
                     sessions.persist(r);
                 }
@@ -1062,5 +1418,100 @@ mod tests {
         ];
         assert_eq!(active_agent_from_events(&events), None);
         assert_eq!(agents_from_events(&events), vec!["claude"]);
+    }
+
+    #[test]
+    fn handoff_limits_inherit_tighten_and_reject_increase_or_clear() {
+        let parent = BudgetReport {
+            limits: RunLimits {
+                max_seconds: Some(60),
+                max_agent_calls: Some(2),
+                max_reported_tokens: None,
+            },
+            ..BudgetReport::default()
+        };
+        let inherited = resolve_handoff_limits(None, Some(&parent)).unwrap();
+        assert_eq!(inherited, parent.limits);
+
+        let tightened = resolve_handoff_limits(
+            Some(RunLimits {
+                max_seconds: Some(30),
+                max_agent_calls: Some(1),
+                max_reported_tokens: Some(500),
+            }),
+            Some(&parent),
+        )
+        .unwrap();
+        assert_eq!(
+            tightened,
+            RunLimits {
+                max_seconds: Some(30),
+                max_agent_calls: Some(1),
+                max_reported_tokens: Some(500),
+            }
+        );
+
+        let increased = resolve_handoff_limits(
+            Some(RunLimits {
+                max_seconds: Some(61),
+                max_agent_calls: Some(2),
+                max_reported_tokens: None,
+            }),
+            Some(&parent),
+        )
+        .unwrap_err();
+        assert!(increased.contains("max_seconds"), "{increased}");
+
+        let cleared = resolve_handoff_limits(
+            Some(RunLimits {
+                max_seconds: Some(60),
+                max_agent_calls: None,
+                max_reported_tokens: None,
+            }),
+            Some(&parent),
+        )
+        .unwrap_err();
+        assert!(cleared.contains("max_agent_calls"), "{cleared}");
+
+        let unlimited = BudgetReport::default();
+        let added = resolve_handoff_limits(
+            Some(RunLimits {
+                max_seconds: Some(5),
+                max_agent_calls: None,
+                max_reported_tokens: None,
+            }),
+            Some(&unlimited),
+        )
+        .unwrap();
+        assert_eq!(added.max_seconds, Some(5));
+        assert_eq!(added.max_agent_calls, None);
+
+        // Legacy parents without a budget report keep working.
+        let legacy = resolve_handoff_limits(Some(RunLimits::default()), None).unwrap();
+        assert_eq!(legacy, RunLimits::default());
+    }
+
+    #[test]
+    fn non_repair_turns_do_not_inherit_an_exhausted_parent_budget() {
+        let exhausted = BudgetReport {
+            limits: RunLimits {
+                max_agent_calls: Some(2),
+                ..RunLimits::default()
+            },
+            calls: 2,
+            stop_reason: Some("max_agent_calls".into()),
+            ..BudgetReport::default()
+        };
+        let mut loads = 0;
+        let prior = handoff_prior_budget(false, || {
+            loads += 1;
+            Some(exhausted.clone())
+        });
+        assert!(prior.is_none());
+        assert_eq!(loads, 0);
+
+        let handoff = handoff_prior_budget(true, || Some(exhausted)).unwrap();
+        assert_eq!(handoff.calls, 2);
+        assert_eq!(handoff.limits.max_agent_calls, Some(2));
     }
 }

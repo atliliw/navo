@@ -1,6 +1,6 @@
 //! Subprocess wrapper for local Claude Code / Codex CLI agents.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,7 @@ use tokio::process::Command;
 
 use crate::config::AgentCliConfig;
 use crate::mailbox::AgentMessage;
+use crate::runtime::budget;
 
 /// Everything an agent needs for one turn.
 pub struct AgentTurnInput<'a> {
@@ -130,36 +131,115 @@ pub fn parse_wait(raw: &str) -> bool {
     })
 }
 
+/// Snapshot of everything a turn needs after the caller's borrowed input can
+/// be released. Owning these values keeps borrowed `&str` data out of the
+/// subprocess future, which must be `Send + 'static` for spawned tasks.
+struct TurnRequest {
+    config: AgentCliConfig,
+    timeout: Duration,
+    helper_command: String,
+    agent: String,
+    peer: String,
+    task: String,
+    run_dir: PathBuf,
+    workspace: PathBuf,
+    peer_enabled: bool,
+    prompt: String,
+}
+
+impl TurnRequest {
+    fn new(
+        config: &AgentCliConfig,
+        timeout: Duration,
+        helper_command: &str,
+        input: &AgentTurnInput<'_>,
+        prompt: String,
+    ) -> Self {
+        Self {
+            config: config.clone(),
+            timeout,
+            helper_command: helper_command.to_string(),
+            agent: input.agent.to_string(),
+            peer: input.peer.to_string(),
+            task: input.task.to_string(),
+            run_dir: input.run_dir.to_path_buf(),
+            workspace: input.workspace.to_path_buf(),
+            peer_enabled: input.peer_enabled,
+            prompt,
+        }
+    }
+}
+
 /// Execute one agent turn with a bounded timeout.
-pub async fn run_turn(
+pub fn run_turn(
     config: &AgentCliConfig,
     timeout: Duration,
     helper_command: &str,
     input: &AgentTurnInput<'_>,
-) -> Result<TurnResult> {
-    run_prompt(config, timeout, helper_command, input, &build_prompt(input)).await
+) -> impl std::future::Future<Output = Result<TurnResult>> + Send + 'static {
+    let request = TurnRequest::new(config, timeout, helper_command, input, build_prompt(input));
+    run_turn_owned(request)
 }
 
 /// Verification supplies its own phase-specific instructions and verdict format.
-pub(crate) async fn run_delivery_turn(
+pub(crate) fn run_delivery_turn(
     config: &AgentCliConfig,
     timeout: Duration,
     input: &AgentTurnInput<'_>,
-) -> Result<TurnResult> {
-    run_prompt(config, timeout, input.helper_command, input, input.task).await
+) -> impl std::future::Future<Output = Result<TurnResult>> + Send + 'static {
+    let request = TurnRequest::new(
+        config,
+        timeout,
+        input.helper_command,
+        input,
+        input.task.to_string(),
+    );
+    run_turn_owned(request)
 }
 
-async fn run_prompt(
-    config: &AgentCliConfig,
-    timeout: Duration,
-    helper_command: &str,
-    input: &AgentTurnInput<'_>,
-    prompt: &str,
-) -> Result<TurnResult> {
+/// Capture one subprocess using only owned values so the returned future is
+/// independent of any caller borrow.
+async fn capture_process(
+    mut child: tokio::process::Child,
+    mut stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    stderr: tokio::process::ChildStderr,
+    prompt: Vec<u8>,
+    structured: bool,
+) -> std::io::Result<(std::process::ExitStatus, String, String)> {
+    // Drain both pipes while writing the prompt. A chatty CLI may fill either
+    // OS buffer before it finishes consuming stdin.
+    let write = async move {
+        stdin.write_all(&prompt).await?;
+        drop(stdin);
+        Ok::<_, std::io::Error>(())
+    };
+    let (status, text, errors, _) = tokio::try_join!(
+        child.wait(),
+        crate::runtime::read_output(stdout, structured),
+        crate::runtime::capture_tail(stderr),
+        write
+    )?;
+    Ok((status, text, errors))
+}
+
+async fn run_turn_owned(request: TurnRequest) -> Result<TurnResult> {
+    let TurnRequest {
+        config,
+        timeout,
+        helper_command,
+        agent,
+        peer,
+        task,
+        run_dir,
+        workspace,
+        peer_enabled,
+        prompt,
+    } = request;
     let started = Instant::now();
-    let last_message_path = input
-        .run_dir
-        .join(format!("{}-last-message.txt", input.agent));
+    // Preflight checks and reserves one paid call before the process starts.
+    let mut reservation = budget::reserve_call()?;
+    let last_message_path = run_dir.join(format!("{agent}-last-message.txt"));
     let last_message_enabled = config.args.iter().any(|arg| arg.contains("{last_message}"));
     if last_message_enabled {
         let _ = std::fs::remove_file(&last_message_path);
@@ -168,7 +248,7 @@ async fn run_prompt(
         .args
         .iter()
         .map(|arg| {
-            arg.replace("{workspace}", &input.workspace.display().to_string())
+            arg.replace("{workspace}", &workspace.display().to_string())
                 .replace("{last_message}", &last_message_path.display().to_string())
         })
         .collect();
@@ -176,17 +256,17 @@ async fn run_prompt(
     let mut command = Command::new(&config.program);
     command
         .args(&args)
-        .current_dir(input.workspace)
-        .env("AGENT_HUB_RUN_DIR", input.run_dir)
-        .env("AGENT_HUB_WORKSPACE", input.workspace)
-        .env("AGENT_HUB_AGENT", input.agent)
-        .env("AGENT_HUB_PEER", input.peer)
+        .current_dir(&workspace)
+        .env("AGENT_HUB_RUN_DIR", &run_dir)
+        .env("AGENT_HUB_WORKSPACE", &workspace)
+        .env("AGENT_HUB_AGENT", &agent)
+        .env("AGENT_HUB_PEER", &peer)
         .env(
             "AGENT_HUB_PEER_ENABLED",
-            if input.peer_enabled { "1" } else { "0" },
+            if peer_enabled { "1" } else { "0" },
         )
-        .env("AGENT_HUB_TASK", input.task)
-        .env("AGENT_HUB_HELPER", helper_command)
+        .env("AGENT_HUB_TASK", &task)
+        .env("AGENT_HUB_HELPER", &helper_command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -194,41 +274,59 @@ async fn run_prompt(
 
     let mut child = command.spawn().with_context(|| {
         format!(
-            "failed to spawn agent '{}' (program '{}')",
-            input.agent, config.program
+            "failed to spawn agent '{agent}' (program '{}')",
+            config.program
         )
     })?;
+    if let Some(call) = reservation.as_mut() {
+        call.mark_started();
+    }
     #[cfg(windows)]
     let _job = crate::runtime::process_tree::attach(&child)
         .context("Cannot supervise agent process tree")?;
-    let mut stdin = child.stdin.take().unwrap();
+    let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let structured = args.iter().any(|s| s == "stream-json" || s == "--json");
-    let capture = async {
-        // Drain both pipes while writing the prompt. A chatty CLI may fill
-        // either OS buffer before it finishes consuming stdin.
-        let write = async move {
-            stdin.write_all(prompt.as_bytes()).await?;
-            drop(stdin);
-            Ok::<_, std::io::Error>(())
-        };
-        let (status, text, errors, _) = tokio::try_join!(
-            child.wait(),
-            crate::runtime::read_output(stdout, structured),
-            crate::runtime::capture_tail(stderr),
-            write
-        )?;
-        Ok::<_, std::io::Error>((status, text, errors))
+
+    // Child processes and their job objects are dropped on timeout, which
+    // terminates the supervised process tree before returning the error.
+    let budget_remaining = budget::remaining();
+    let (effective_timeout, budget_limited) = match budget_remaining {
+        Some(remaining) if remaining <= timeout => (remaining, true),
+        _ => (timeout, false),
     };
-    let (status, stdout, errors) =
-        tokio::time::timeout(timeout, capture).await.map_err(|_| {
-            anyhow!(
-                "agent '{}' timed out after {}ms and was terminated",
-                input.agent,
+    let (status, stdout, errors) = match tokio::time::timeout(
+        effective_timeout,
+        capture_process(
+            child,
+            stdin,
+            stdout,
+            stderr,
+            prompt.into_bytes(),
+            structured,
+        ),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) if budget_limited => {
+            budget::stop(budget::STOP_MAX_SECONDS);
+            return Err(anyhow!(
+                "agent '{agent}' timed out after {}ms: execution time limit reached",
+                effective_timeout.as_millis()
+            ));
+        }
+        Err(_) => {
+            return Err(anyhow!(
+                "agent '{agent}' timed out after {}ms and was terminated",
                 timeout.as_millis()
-            )
-        })??;
+            ));
+        }
+    };
+    if let Some(active) = budget::current() {
+        active.finish_usage_check()?;
+    }
     if !status.success() {
         let tail: String = errors
             .chars()
@@ -239,8 +337,7 @@ async fn run_prompt(
             .rev()
             .collect();
         bail!(
-            "agent '{}' exited with status {}: {}",
-            input.agent,
+            "agent '{agent}' exited with status {}: {}",
             status
                 .code()
                 .map(|code| code.to_string())
@@ -261,15 +358,12 @@ async fn run_prompt(
 
     // A CLI can create an empty last-message file before failing to reply.
     if structured && raw_output.is_empty() {
-        bail!("No response from {}", input.agent);
+        bail!("No response from {agent}");
     }
     // Protocol words quoted in chat or code samples are ordinary text.
     // Delivery validates its own explicit verdict against the raw message.
-    let final_text = input
-        .peer_enabled
-        .then(|| parse_final(&raw_output))
-        .flatten();
-    let wait = input.peer_enabled && parse_wait(&raw_output);
+    let final_text = peer_enabled.then(|| parse_final(&raw_output)).flatten();
+    let wait = peer_enabled && parse_wait(&raw_output);
     Ok(TurnResult {
         raw_output,
         final_text,
@@ -290,4 +384,42 @@ pub async fn read_stdin() -> Result<String> {
         return Err(anyhow!("no prompt provided on stdin"));
     }
     Ok(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send_static<T: Send + 'static>(_: T) {}
+
+    #[test]
+    fn turn_futures_are_owned_send_and_static() {
+        let config = AgentCliConfig {
+            program: "agent".into(),
+            args: Vec::new(),
+        };
+        let workspace = std::path::Path::new(".");
+        let input = AgentTurnInput {
+            agent: "claude",
+            peer: "codex",
+            task: "task",
+            run_dir: workspace,
+            workspace,
+            helper_command: "navo",
+            inbox: &[],
+            recent_transcript: "",
+            peer_enabled: true,
+        };
+        assert_send_static(run_turn(
+            &config,
+            std::time::Duration::from_secs(1),
+            "navo",
+            &input,
+        ));
+        assert_send_static(run_delivery_turn(
+            &config,
+            std::time::Duration::from_secs(1),
+            &input,
+        ));
+    }
 }

@@ -106,22 +106,41 @@ impl CollaborativeChain {
     }
 
     /// Run one task and return the final answer.
-    pub async fn run_task(&self, task: &str) -> Result<String> {
-        Ok(self.run_task_with_outcome(task).await?.output)
+    pub fn run_task(
+        &self,
+        task: &str,
+    ) -> impl std::future::Future<Output = Result<String>> + Send + '_ {
+        let task = task.to_owned();
+        async move { Ok(self.run_task_owned(task, None).await?.output) }
     }
 
     /// Run one task and return the final answer plus audit paths.
-    pub async fn run_task_with_outcome(&self, task: &str) -> Result<CollaborationOutcome> {
-        self.run_task_with_outcome_observed(task, None).await
+    pub fn run_task_with_outcome(
+        &self,
+        task: &str,
+    ) -> impl std::future::Future<Output = Result<CollaborationOutcome>> + Send + '_ {
+        let task = task.to_owned();
+        async move { self.run_task_owned(task, None).await }
     }
 
     /// Run one task while emitting progress events to `observer`.
-    pub async fn run_task_with_outcome_observed(
+    pub fn run_task_with_outcome_observed(
         &self,
         task: &str,
         observer: Option<EventSink>,
+    ) -> impl std::future::Future<Output = Result<CollaborationOutcome>> + Send + '_ {
+        // Own the task before the async block so no borrowed `&str` from the
+        // caller is captured across await points.
+        let task = task.to_owned();
+        async move { self.run_task_owned(task, observer).await }
+    }
+
+    async fn run_task_owned(
+        &self,
+        task: String,
+        observer: Option<EventSink>,
     ) -> Result<CollaborationOutcome> {
-        let task = task.trim();
+        let task = task.trim().to_owned();
         if task.is_empty() {
             return Err(anyhow!("task must not be empty"));
         }
@@ -164,6 +183,24 @@ impl CollaborativeChain {
 
         for turn_index in 0..max_turns {
             let turn_no = turn_index + 1;
+            // Stop before emitting a turn event when the shared budget cannot
+            // fund another paid agent call.
+            if let Err(err) = crate::runtime::budget::can_start_call() {
+                let message = format!("{err:#}");
+                transcript.push_str(&format!(
+                    "## Turn {turn_no} - {current} (stopped)\n\n{message}\n\n"
+                ));
+                let _ = std::fs::write(&transcript_path, &transcript);
+                emit(
+                    observer.as_ref(),
+                    CollaborationEvent::Failed { error: message },
+                );
+                return Err(err.context(format!(
+                    "collaboration stopped (transcript: {})",
+                    transcript_path.display()
+                )));
+            }
+            crate::runtime::budget::set_phase(&format!("turn-{turn_no}"));
             let messages_before = list_messages(&run_dir)?;
             let before_ids: HashSet<String> =
                 messages_before.iter().map(|m| m.id.clone()).collect();
@@ -187,24 +224,6 @@ impl CollaborativeChain {
             } else {
                 String::new()
             };
-            let assigned;
-            let turn_task = if let Some(role) = self.config.roles.get(&current) {
-                assigned = format!("{role}\n\nUser task:\n{task}");
-                &assigned
-            } else {
-                task
-            };
-            let turn_input = AgentTurnInput {
-                agent: &current,
-                peer: other,
-                task: turn_task,
-                run_dir: &run_dir,
-                workspace: &workspace,
-                helper_command: &self.config.helper_command,
-                inbox: &inbox,
-                recent_transcript: &recent,
-                peer_enabled: peer_review,
-            };
             emit(
                 observer.as_ref(),
                 CollaborationEvent::TurnStarted {
@@ -214,14 +233,35 @@ impl CollaborativeChain {
                     inbox: inbox.clone(),
                 },
             );
-            let result = match run_turn(
-                cli,
-                self.config.turn_timeout,
-                &self.config.helper_command,
-                &turn_input,
-            )
-            .await
-            {
+            // `run_turn` snapshots the input into an owned future, so the
+            // borrowed turn input is released before the await point.
+            let turn_future = {
+                let assigned;
+                let turn_task = if let Some(role) = self.config.roles.get(&current) {
+                    assigned = format!("{role}\n\nUser task:\n{task}");
+                    assigned.as_str()
+                } else {
+                    task.as_str()
+                };
+                let turn_input = AgentTurnInput {
+                    agent: &current,
+                    peer: other,
+                    task: turn_task,
+                    run_dir: &run_dir,
+                    workspace: &workspace,
+                    helper_command: &self.config.helper_command,
+                    inbox: &inbox,
+                    recent_transcript: &recent,
+                    peer_enabled: peer_review,
+                };
+                run_turn(
+                    cli,
+                    self.config.turn_timeout,
+                    &self.config.helper_command,
+                    &turn_input,
+                )
+            };
+            let result = match turn_future.await {
                 Ok(result) => result,
                 Err(err) => {
                     let message = format!("{err:#}");
@@ -455,16 +495,20 @@ impl BaseChain for CollaborativeChain {
     }
 
     async fn invoke(&self, inputs: HashMap<String, Value>) -> Result<ChainResult, ChainError> {
-        let raw = inputs
+        // Copy the task out of the input map before awaiting so the boxed
+        // async_trait future never holds a borrowed `&str` across awaits.
+        let task = inputs
             .get("input")
-            .ok_or_else(|| ChainError::MissingInput("input".to_string()))?;
-        let task = raw
+            .ok_or_else(|| ChainError::MissingInput("input".to_string()))?
             .as_str()
-            .ok_or_else(|| ChainError::InputError("input must be a string".to_string()))?;
+            .ok_or_else(|| ChainError::InputError("input must be a string".to_string()))?
+            .to_owned();
+        drop(inputs);
         let output = self
-            .run_task(task)
+            .run_task_owned(task, None)
             .await
-            .map_err(|err| ChainError::ExecutionError(format!("{err:#}")))?;
+            .map_err(|err| ChainError::ExecutionError(format!("{err:#}")))?
+            .output;
         let mut result = HashMap::new();
         result.insert("output".to_string(), Value::String(output));
         Ok(result)
@@ -476,21 +520,24 @@ impl BaseChain for CollaborativeChain {
 }
 
 /// Convenience helper: run a task against a config.
-pub async fn run_task(config: &HubConfig, task: &str) -> Result<CollaborationOutcome> {
+pub fn run_task(
+    config: &HubConfig,
+    task: &str,
+) -> impl std::future::Future<Output = Result<CollaborationOutcome>> + Send + 'static {
     let chain = CollaborativeChain::new(config.clone());
-    chain.run_task_with_outcome(task).await
+    let task = task.to_owned();
+    async move { chain.run_task_owned(task, None).await }
 }
 
 /// Run a task while emitting progress events to `observer`.
-pub async fn run_task_observed(
+pub fn run_task_observed(
     config: &HubConfig,
     task: &str,
     observer: EventSink,
-) -> Result<CollaborationOutcome> {
+) -> impl std::future::Future<Output = Result<CollaborationOutcome>> + Send + 'static {
     let chain = CollaborativeChain::new(config.clone());
-    chain
-        .run_task_with_outcome_observed(task, Some(observer))
-        .await
+    let task = task.to_owned();
+    async move { chain.run_task_owned(task, Some(observer)).await }
 }
 
 /// Create a fresh temp workspace for tests/demos.
@@ -498,4 +545,23 @@ pub fn fresh_temp_workspace(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send<T: Send>(_: T) {}
+
+    #[test]
+    fn public_entry_points_return_send_futures() {
+        let config = HubConfig::new(std::env::temp_dir());
+        assert_send(run_task(&config, "task"));
+        let sink: EventSink = Arc::new(|_| {});
+        assert_send(run_task_observed(&config, "task", sink));
+        let chain = CollaborativeChain::new(config);
+        assert_send(chain.run_task("task"));
+        assert_send(chain.run_task_with_outcome("task"));
+        assert_send(chain.run_task_with_outcome_observed("task", None));
+    }
 }

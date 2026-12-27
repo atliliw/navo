@@ -31,6 +31,8 @@ const APP_JS: &str = concat!(
     "\n",
     include_str!("../../web/editor.js"),
     "\n",
+    include_str!("../../web/review.js"),
+    "\n",
     include_str!("../../web/delivery.js"),
     "\n",
     include_str!("../../web/originals.js"),
@@ -38,6 +40,10 @@ const APP_JS: &str = concat!(
     include_str!("../../web/projects.js"),
     "\n",
     include_str!("../../web/memory.js"),
+    "\n",
+    include_str!("../../web/preflight.js"),
+    "\n",
+    include_str!("../../web/changes.js"),
     "\ntranslate(); sync(); artwork();\n"
 );
 const STYLE_CSS: &str = concat!(
@@ -51,7 +57,9 @@ const STYLE_CSS: &str = concat!(
     "\n",
     include_str!("../../web/projects.css"),
     "\n",
-    include_str!("../../web/memory.css")
+    include_str!("../../web/memory.css"),
+    "\n",
+    include_str!("../../web/changes.css")
 );
 
 fn asset(content_type: &'static str, bytes: &'static [u8]) -> impl IntoResponse {
