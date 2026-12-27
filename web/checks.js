@@ -1,0 +1,65 @@
+// The summary can be pasted into a review. Use an allowlist of structured
+// fields so prompts, paths, runner output and model responses stay local.
+function verificationSummary(run, translate) {
+  const t = translate;
+  const suite = { node: 'Node.js', python: 'Python', cargo: 'Cargo' }[run.delivery.suite];
+  const baseline = run.events.find((e) => e.type === 'test_baseline');
+  const verdict =
+    run.status !== 'completed'
+      ? 'Not verified'
+      : run.delivery.check_only || !baseline?.files
+        ? 'Current tests passed'
+        : 'Verified';
+  const lines = ['Navo · ' + suite + ' · ' + t(verdict)];
+  const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : 0);
+  for (const { type, attempt, report, phase } of run.events) {
+    if (type !== 'delivery' || !report) continue;
+    const title = t(report.original?.replay ? 'Original tests' : 'Current tests');
+    const row = ['#' + count(attempt) + ' ' + title];
+    if (phase === 'blocked') row.push(t('Check incomplete'));
+    else {
+      row.push(t('{n} passed').replace('{n}', count(report.tests)));
+      for (const key of ['failed', 'skipped']) {
+        const value = count(report.diagnostic?.[key]);
+        if (value) row.push(t('{n} ' + key).replace('{n}', value));
+      }
+      if (!report.passed && !report.diagnostic?.failed) row.push(t('Not verified'));
+    }
+    lines.push('- ' + row.join(' · '));
+  }
+  if (baseline?.files && /^[a-f0-9]{64}$/.test(baseline.digest)) {
+    lines.push(t('Original tests') + ' · SHA-256 ' + baseline.digest);
+  } else lines.push(t('No original test fingerprint available.'));
+  if (run.delivery.suite === 'cargo')
+    lines.push(
+      t(
+        'Only Rust integration tests in tests/ are protected. Inline tests run with the current code.',
+      ),
+    );
+  return lines.join('\n');
+}
+
+// Only reuse a check with actual originals. A blocked retry may have no
+// snapshot of its own, so keep looking back through project history.
+function recentBaseline(rows, workspace, suite) {
+  return rows.find(
+    (row) =>
+      row.workspace === workspace &&
+      row.delivery?.suite === suite &&
+      row.last_check?.original?.files > 0 &&
+      !['queued', 'running'].includes(row.status),
+  );
+}
+
+// History contains both model-free checks and agent tasks. Count final
+// outcomes from the same rows the user sees, including failed local runs.
+function deliveryStats(runs) {
+  return [
+    ['Local checks', runs.filter((r) => r.delivery.check_only).length],
+    ['Agent checks', runs.filter((r) => !r.delivery.check_only).length],
+    ['Passed', runs.filter((r) => r.status === 'completed').length],
+    ['Not verified', runs.filter((r) => r.status === 'failed').length],
+  ];
+}
+if (typeof module !== 'undefined')
+  module.exports = { verificationSummary, recentBaseline, deliveryStats };

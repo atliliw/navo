@@ -1,0 +1,22 @@
+Navo | Windows x64 user trial
+
+Use a trusted project with tests that already run on your machine.
+Supported runners are Node.js built-in tests, Python unittest and Cargo.
+No AI sign-in is needed. Tests run with your local permissions.
+
+1. Extract the ZIP and double-click navo.exe. Choose EN or ZH as needed.
+2. Open Trial feedback and select Start trial. Try to get one local result
+   for your own project without using an AI agent. There is no time limit.
+   The shipping example is optional and does not count.
+3. Open Trial feedback again, answer both questions and review the fields.
+   Save the feedback file even if you got stuck. Share it only if you agree.
+4. After the seven-day observation period, save an updated file from the
+   same browser profile. Please do not run a test just to complete the trial.
+
+There is no automatic reporting. The feedback file contains a random ID,
+elapsed seconds, two answers and a repeat-check status. It contains no
+project names, paths, prompts, code, logs or account names. Clear trial data
+removes your ID and answers from this browser. It does not remove history.
+
+This preview is unsigned. It uses %LOCALAPPDATA%\Navo Pilot and runs only
+on http://127.0.0.1:18092/. To stop Navo use the sidebar power button.

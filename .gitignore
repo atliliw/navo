@@ -1,4 +1,5 @@
 /target/
+/dist/
 /workspace/
 /.agent-hub/
 /demo-ws/

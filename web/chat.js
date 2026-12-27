@@ -1,0 +1,265 @@
+// Render an ordered conversation. Only the latest turn has a full event
+// stream, while earlier turns use lightweight summaries and transcript links.
+let liveParent = null;
+function renderLive(parent, text) {
+  const parts = text.split(/(^› [^\n]*)/gm);
+  let tools = [];
+  function flush() {
+    if (!tools.length) return;
+    const group = node('details', '', 'activity', parent);
+    node(
+      'summary',
+      format('Tool activity ({count})', { count: tools.length }) + ' · ' + tools.at(-1),
+      '',
+      group,
+    );
+    for (const line of tools) node('div', line, 'command', group);
+    tools = [];
+  }
+  for (const part of parts) {
+    if (part.startsWith('› ')) tools.push(part.slice(2));
+    else if (part.trim()) {
+      flush();
+      node('div', part.trim(), 'content', parent);
+    }
+  }
+  flush();
+}
+function updateComposer(r, turns) {
+  const running = active(r),
+    follow = r && r.workspace === config?.workspace;
+  $('main').classList.toggle('active', !!r);
+  if (el('hero').hidden !== !!r) el('hero').hidden = !!r;
+  el('templates').hidden = !!r;
+  log.hidden = !r;
+  el('title').textContent = r ? runTitle(turns[0] || r) : t('New task');
+  el('stop').hidden = !running;
+  el('stop').disabled = busy;
+  el('stop').title = t('Stop task');
+  el('stop').setAttribute('aria-label', el('stop').title);
+  el('send').title = running ? t('Queue follow-up') : t('Send');
+  el('send').setAttribute('aria-label', el('send').title);
+  el('send').disabled = busy || !config || !!teamIssue();
+  task.readOnly = busy;
+  el('suite').disabled = el('repairs').disabled = !!running || busy;
+  checkNotice();
+  lockSelectors();
+  task.placeholder = running
+    ? t('Queue a follow-up…')
+    : follow
+      ? t('Continue this conversation…')
+      : t('Describe a task, paste code or an error…');
+  el('hint').textContent = running
+    ? t('Enter to queue · Shift + Enter for a new line')
+    : follow
+      ? t('Recent context included · Enter to send')
+      : t('Enter to send   ·   Shift + Enter for a new line');
+  el('transcript').hidden = !r?.transcript_path;
+  if (r?.transcript_path) el('transcript').href = '/api/sessions/' + r.id + '/transcript';
+}
+
+function renderHistoryTurn(turn) {
+  const row = node('section', '', 'historyTurn', article);
+  row.dataset.turn = turn.id;
+  node('div', turn.task, 'question content', row);
+  showSources(turn, row);
+  const engine = turn.lead_engine || turn.lead_agent || turn.lead_id;
+  const name = turn.lead_name || turn.assignment?.lead?.name || agent(engine);
+  const head = node(
+    'div',
+    name + (turn.status === 'completed' && !turn.delivery ? '' : ' · ' + runLabel(turn)),
+    'by ' + engine,
+    row,
+  );
+  if (Object.hasOwn(icons, engine)) head.insertAdjacentHTML('afterbegin', icon(engine, 21));
+  if (turn.status === 'completed' || (turn.delivery && turn.status === 'failed')) {
+    const transcript = node('a', t('Transcript'), 'turnLink', head);
+    transcript.href = '/api/sessions/' + turn.id + '/transcript';
+    transcript.target = '_blank';
+    transcript.rel = 'noopener';
+  }
+  if (turn.output && !turn.delivery?.check_only) handoffButton(turn, head);
+  if (turn.output)
+    node('button', t('Copy'), '', head).onclick = () =>
+      navigator.clipboard.writeText(turn.output).catch(warn);
+  if (turn.last_check) {
+    renderCheck(turn.last_check, row);
+    action(row, 'View test report', () => openReport(turn), 'reportLink');
+  }
+  if (turn.output && !turn.delivery?.check_only) node('div', turn.output, 'content', row);
+  else if (liveParent?.id === turn.id && liveParent.live) renderLive(row, liveParent.live);
+  else if (turn.error && (!turn.last_check || turn.last_check.passed))
+    node('div', t(turn.error), 'content error', row);
+}
+
+function renderAssignment(details, r) {
+  const a = r.assignment;
+  node(
+    'div',
+    [
+      a.workflow?.name,
+      a.lead.name + (a.lead.model ? ' / ' + a.lead.model : ''),
+      a.reviewer ? '→ ' + a.reviewer.name : '',
+      r.usage
+        ? ' · ' +
+          (r.usage[0] + r.usage[1]).toLocaleString(document.documentElement.lang) +
+          t(' tokens')
+        : '',
+    ]
+      .filter(Boolean)
+      .join('  '),
+    'meta',
+    details,
+  );
+  const d = node('details', '', 'audit', details);
+  node('summary', t('Run configuration'), '', d);
+  for (const p of [a.lead, a.reviewer].filter(Boolean)) {
+    node(
+      'div',
+      p.name +
+        ' · ' +
+        agent(p.engine) +
+        ' · ' +
+        (p.model || t('Default model')) +
+        '\n' +
+        p.instructions,
+      'content',
+      d,
+    );
+  }
+  if (a.workflow)
+    node(
+      'div',
+      a.workflow.name + ' · ' + a.workflow.rounds + t(' round limit') + '\n' + a.workflow.brief,
+      'content',
+      d,
+    );
+}
+
+function renderRunDetails(r, assigned) {
+  const details = node('details', '', 'runDetails', article);
+  const finished = r.events.filter((e) => e.type === 'turn_finished');
+  const duration = finished.reduce((ms, e) => ms + e.duration_ms, 0);
+  const title = [t('Run details')];
+  if (finished.length)
+    title.push(
+      format(finished.length === 1 ? '{n} turn' : '{n} turns', { n: finished.length }),
+      (duration / 1000).toFixed(1) + ' s',
+    );
+  node('summary', title.join(' · '), '', details);
+  if (r.assignment) renderAssignment(details, r);
+  let runningAgent = null;
+  for (const e of r.events) {
+    if (e.type === 'delivery') milestone(e, details);
+    if (e.type === 'turn_started') runningAgent = e.agent;
+    if (e.type === 'turn_finished' || e.type === 'message') {
+      const d = node('details', '', '', details);
+      const m = e.message;
+      const caption = m
+        ? assigned(m.from) + ' → ' + assigned(m.to) + (e.auto ? t(' · Relay') : '')
+        : '#' +
+          e.turn +
+          '  ' +
+          assigned(e.agent) +
+          ' · ' +
+          (e.duration_ms / 1000).toFixed(1) +
+          ' s';
+      node('summary', caption, '', d);
+      node('div', m ? m.text : e.raw_output, 'content', d);
+      if (!m) runningAgent = null;
+    }
+  }
+  return runningAgent;
+}
+
+function renderLatestTurn(r) {
+  const running = active(r);
+  const assigned = (engine) =>
+    [r.assignment?.lead, r.assignment?.reviewer].find((p) => p?.engine === engine)?.name ||
+    agent(engine);
+  node('div', r.task, 'question content', article);
+  showSources(r, article);
+  const runningAgent = renderRunDetails(r, assigned);
+  if (r.delivery) evidence(r, article);
+  const role = r.delivery && running && !runningAgent ? 'navo' : runningAgent || r.lead_agent;
+  const local = r.delivery?.check_only;
+  const failedCheck = r.status === 'failed' && latestReport(r)?.passed === false;
+  if (local || failedCheck) {
+    if (r.error && (!failedCheck || (!local && !r.error.startsWith('Acceptance failed after '))))
+      node('div', t(r.error), 'content error', article);
+    if (running && r.live) renderLive(article, r.live);
+    return;
+  }
+  const by = node(
+    'div',
+    (r.delivery && running && !runningAgent ? 'Navo' : assigned(role)) +
+      (r.status === 'completed' && !r.delivery ? '' : ' · ' + runLabel(r)),
+    'by ' + role,
+    article,
+  );
+  by.insertAdjacentHTML('afterbegin', icon(role, 21));
+  if (running) node('i', '', r.status, by);
+  if (r.output) handoffButton(r, by);
+  if (r.output)
+    node('button', t('Copy'), '', by).onclick = () =>
+      navigator.clipboard
+        .writeText(r.output)
+        .then(() => warn(t('Copied')))
+        .catch(warn);
+  if (running && r.live) renderLive(article, r.live);
+  else
+    node(
+      'div',
+      r.error ? t(r.error) : r.output || (r.status === 'queued' ? t('Waiting for workspace…') : ''),
+      'content ' + (r.error ? 'error' : ''),
+      article,
+    );
+  if (['failed', 'cancelled'].includes(r.status))
+    node('button', t('Edit and retry'), '', article).onclick = () => {
+      if (task.value.trim() || references.length)
+        return warn(t('Finish or clear your draft first.'));
+      task.value = r.task;
+      if (r.delivery) restoreVerification(r);
+      if (r.references?.length && !references.length) {
+        references = r.references;
+        renderReferences();
+      }
+      task.focus();
+    };
+}
+
+function render() {
+  const r = current,
+    turns = conversation(selected),
+    history = turns.slice(0, -1);
+  // Live output can change between two events. Avoid rebuilding the article
+  // on every poll, but keep the running parent visible above queued follow-ups.
+  const key = JSON.stringify([
+    !!config,
+    r?.id,
+    r?.status,
+    r?.events.length,
+    r?.live,
+    busy,
+    history.map((x) => [x.id, x.status, x.updated_at_ms]),
+    liveParent?.live,
+  ]);
+  if (lastRender === key) return;
+  lastRender = key;
+  updateComposer(r, turns);
+  if (!r) return;
+
+  // Keep the reader's scroll position and expanded details across stream updates.
+  const bottom =
+    log.scrollHeight - log.scrollTop - log.clientHeight < 80 || article.dataset.id !== r.id;
+  const expanded = [...article.querySelectorAll('details')].map((d) => d.open);
+  if (article.dataset.id !== r.id) expanded.length = 0;
+  article.dataset.id = r.id;
+  article.replaceChildren();
+  for (const prior of history) renderHistoryTurn(prior);
+  renderLatestTurn(r);
+  article.querySelectorAll('details').forEach((d, i) => {
+    if (expanded[i] !== undefined) d.open = expanded[i];
+  });
+  if (bottom) log.scrollTop = log.scrollHeight;
+}

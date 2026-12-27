@@ -1,60 +1,25 @@
 //! End-to-end tests for the local desktop web workbench (mock agents, no model calls).
 
+mod support;
+
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use navo::{build_router, AgentCliConfig, DesktopState, HubConfig, SessionStore};
+use navo::{build_router, DesktopState, HubConfig, SessionStore};
+use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
+use support::{mock_agent, mock_hub, TestDir};
 
-fn mock_bin() -> String {
-    env!("CARGO_BIN_EXE_navo").to_string()
+async fn spawn_desktop(workspace: &Path, data_dir: &Path) -> String {
+    spawn_with_config(mock_hub(workspace, 3), data_dir).await
 }
 
-fn mock_hub(workspace: &Path) -> HubConfig {
-    let bin = mock_bin();
-    let mut config = HubConfig::new(workspace);
-    config.helper_command = bin.clone();
-    config.claude = AgentCliConfig {
-        program: bin.clone(),
-        args: vec![
-            "mock-agent".into(),
-            "--role".into(),
-            "claude".into(),
-            "--scenario".into(),
-            "collab".into(),
-        ],
-    };
-    config.codex = AgentCliConfig {
-        program: bin,
-        args: vec![
-            "mock-agent".into(),
-            "--role".into(),
-            "codex".into(),
-            "--scenario".into(),
-            "collab".into(),
-        ],
-    };
-    config.max_rounds = 3;
-    config.turn_timeout = Duration::from_secs(20);
-    config
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("navo-{name}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
-
-async fn spawn_desktop(workspace: PathBuf, data_dir: PathBuf) -> String {
-    spawn_with_config(mock_hub(&workspace), data_dir).await
-}
-
-async fn spawn_with_config(hub: HubConfig, data_dir: PathBuf) -> String {
+async fn spawn_with_config(hub: HubConfig, data_dir: &Path) -> String {
     let state = DesktopState {
         hub,
-        data_dir: data_dir.clone(),
+        data_dir: data_dir.to_owned(),
         mock: true,
-        sessions: SessionStore::load(data_dir),
+        sessions: SessionStore::load(data_dir.to_owned()),
     };
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -67,12 +32,134 @@ async fn spawn_with_config(hub: HubConfig, data_dir: PathBuf) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+async fn create_session(client: &Client, base: &str, body: Value) -> Value {
+    let response = client
+        .post(format!("{base}/api/sessions"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    response.json().await.unwrap()
+}
+
+/// Bound the entire poll, including HTTP requests. Fail immediately if a
+/// terminal status makes the expected transition impossible.
+async fn wait_for_status(client: &Client, base: &str, id: &str, expected: &[&str]) -> Value {
+    let url = format!("{base}/api/sessions/{id}");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let row: Value = client
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let status = row["status"].as_str().expect("session status");
+            if expected.contains(&status) {
+                return row;
+            }
+            assert!(
+                matches!(status, "queued" | "running"),
+                "session {id} expected {expected:?}, got {status}: {}",
+                row["error"]
+            );
+            assert!(
+                row["output"].is_null(),
+                "session {id} published a result before completion"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("session {id} did not reach {expected:?}"))
+}
+
+async fn wait_session(client: &Client, base: &str, id: &str) -> Value {
+    wait_for_status(client, base, id, &["completed"]).await
+}
+
+#[tokio::test]
+async fn project_memory_handoff_uses_the_server_copy_and_survives_reload() {
+    let workspace = TestDir::new("handoff");
+    let data_dir = TestDir::new("handoff-data");
+    let base = spawn_desktop(&workspace, &data_dir).await;
+    let client = Client::new();
+    let source = create_session(
+        &client,
+        &base,
+        json!({
+            "task":"Investigate intermittent queue stalls", "peer_review":false
+        }),
+    )
+    .await;
+    let id = source["id"].as_str().unwrap();
+    let original = wait_session(&client, &base, id).await;
+    let hits: Vec<Value> = client
+        .post(format!("{base}/api/memory/search"))
+        .json(&json!({"project":original["workspace"],"query":"completed alone"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], id);
+    assert_eq!(hits[0]["text"], original["output"]);
+
+    let next = create_session(
+        &client,
+        &base,
+        json!({
+            "task":"Check the fix", "lead_agent":"codex", "peer_review":false,
+            "references":[{"id":id,"part":0,"text":"client forged this"}]
+        }),
+    )
+    .await;
+    let result = wait_session(&client, &base, next["id"].as_str().unwrap()).await;
+    assert!(result["parent_id"].is_null());
+    assert_eq!(result["task"], "Check the fix");
+    assert_eq!(result["references"][0], hits[0]);
+    assert_eq!(result["lead_agent"], "codex");
+    let log = std::fs::read_to_string(result["transcript_path"].as_str().unwrap()).unwrap();
+    assert!(log.contains(original["output"].as_str().unwrap()));
+    assert!(!log.contains("client forged this"));
+    let reloaded = SessionStore::load(data_dir.to_path_buf());
+    let stored = reloaded.get(next["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_value(stored.references).unwrap(),
+        result["references"]
+    );
+    for invalid in [
+        json!([{"id":"missing"}]),
+        json!([{"id":id,"part":123}]),
+        json!([{"id":id},{"id":id}]),
+        json!([{"id":id},{"id":"2"},{"id":"3"},{"id":"4"}]),
+    ] {
+        let response = client
+            .post(format!("{base}/api/sessions"))
+            .json(&json!({"task":"reject","references":invalid}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(SessionStore::load(data_dir.to_path_buf()).list().len(), 2);
+}
+
 #[tokio::test]
 async fn desktop_session_api_end_to_end() {
-    let workspace = temp_dir("ws");
-    let data_dir = temp_dir("data");
-    let base = spawn_desktop(workspace.clone(), data_dir.clone()).await;
-    let client = reqwest::Client::new();
+    let workspace = TestDir::new("ws");
+    let data_dir = TestDir::new("data");
+    let base = spawn_desktop(&workspace, &data_dir).await;
+    let client = Client::new();
 
     // Static UI + config
     let index = client.get(format!("{base}/")).send().await.unwrap();
@@ -100,40 +187,17 @@ async fn desktop_session_api_end_to_end() {
     assert_eq!(config["mock"], true);
 
     // Create a session
-    let created = client
-        .post(format!("{base}/api/sessions"))
-        .json(&json!({ "task": "coordinate a small change in the workspace" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created.status(), reqwest::StatusCode::CREATED);
-    let created: Value = created.json().await.unwrap();
-    let id = created["id"].as_str().unwrap().to_string();
+    let created = create_session(
+        &client,
+        &base,
+        json!({
+            "task": "coordinate a small change in the workspace"
+        }),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
 
-    // Poll until completed
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let detail = loop {
-        let response: Value = client
-            .get(format!("{base}/api/sessions/{id}"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if response["status"] == "completed" {
-            break response;
-        }
-        if response["status"] == "failed" {
-            panic!("session failed: {response}");
-        }
-        assert!(
-            Instant::now() < deadline,
-            "session did not complete: {response}"
-        );
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    };
-
+    let detail = wait_session(&client, &base, id).await;
     assert!(
         detail["output"]
             .as_str()
@@ -142,13 +206,13 @@ async fn desktop_session_api_end_to_end() {
         "unexpected output: {detail}"
     );
     let events = detail["events"].as_array().expect("events array");
-    let agents: Vec<String> = events
+    let agents: Vec<&str> = events
         .iter()
         .filter(|event| event["type"] == "turn_started")
-        .map(|event| event["agent"].as_str().unwrap_or("").to_string())
+        .map(|event| event["agent"].as_str().expect("agent name"))
         .collect();
-    assert!(agents.contains(&"claude".to_string()), "agents: {agents:?}");
-    assert!(agents.contains(&"codex".to_string()), "agents: {agents:?}");
+    assert!(agents.contains(&"claude"), "agents: {agents:?}");
+    assert!(agents.contains(&"codex"), "agents: {agents:?}");
     assert!(
         events.iter().any(|event| event["type"] == "message"),
         "expected agent messages in events"
@@ -168,10 +232,7 @@ async fn desktop_session_api_end_to_end() {
         .await
         .unwrap();
     assert!(
-        list.as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["id"] == id.as_str()),
+        list.as_array().unwrap().iter().any(|item| item["id"] == id),
         "session list missing {id}: {list}"
     );
 
@@ -227,40 +288,63 @@ async fn desktop_session_api_end_to_end() {
         .await
         .unwrap()
         .contains("approved: plan reviewed"));
-
-    let _ = std::fs::remove_dir_all(workspace);
-    let _ = std::fs::remove_dir_all(data_dir);
 }
 
 #[tokio::test]
 async fn desktop_rejects_empty_task_and_unknown_session() {
-    let workspace = temp_dir("ws2");
-    let data_dir = temp_dir("data2");
-    let base = spawn_desktop(workspace.clone(), data_dir.clone()).await;
-    let client = reqwest::Client::new();
+    let workspace = TestDir::new("ws2");
+    let data_dir = TestDir::new("data2");
+    let base = spawn_desktop(&workspace, &data_dir).await;
+    let client = Client::new();
     let empty = client
         .post(format!("{base}/api/sessions"))
         .json(&json!({ "task": "   " }))
         .send()
         .await
         .unwrap();
-    assert_eq!(empty.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
     let missing = client
         .get(format!("{base}/api/sessions/does-not-exist"))
         .send()
         .await
         .unwrap();
-    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
-    let _ = std::fs::remove_dir_all(workspace);
-    let _ = std::fs::remove_dir_all(data_dir);
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn workspace_preview_truncates_only_when_the_byte_limit_is_exceeded() {
+    const LIMIT: usize = 256 * 1024;
+    let workspace = TestDir::new("preview");
+    let data = TestDir::new("preview-data");
+    let base = spawn_desktop(&workspace, &data).await;
+    let client = Client::new();
+
+    // A full preview is not evidence that the user is missing a byte.
+    for size in [LIMIT - 1, LIMIT, LIMIT + 1] {
+        std::fs::write(workspace.join("source.txt"), vec![b'x'; size]).unwrap();
+        let row: Value = client
+            .get(format!("{base}/api/sessions/current/file"))
+            .query(&[("path", "source.txt")])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(row["size"], size);
+        assert_eq!(row["truncated"], size > LIMIT);
+        assert_eq!(row["content"].as_str().unwrap().len(), size.min(LIMIT));
+    }
 }
 
 #[tokio::test]
 async fn per_session_lead_and_single_agent_mode() {
-    let workspace = temp_dir("ws3");
-    let data_dir = temp_dir("data3");
-    let base = spawn_desktop(workspace.clone(), data_dir.clone()).await;
-    let client = reqwest::Client::new();
+    let workspace = TestDir::new("ws3");
+    let data_dir = TestDir::new("data3");
+    let base = spawn_desktop(&workspace, &data_dir).await;
+    let client = Client::new();
 
     let bad = client
         .post(format!("{base}/api/sessions"))
@@ -268,61 +352,37 @@ async fn per_session_lead_and_single_agent_mode() {
         .send()
         .await
         .unwrap();
-    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
-    let created: Value = client
-        .post(format!("{base}/api/sessions"))
-        .json(&json!({
+    let created = create_session(
+        &client,
+        &base,
+        json!({
             "task": "run with codex only",
             "lead_agent": "codex",
             "peer_review": false
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
     assert_eq!(created["lead_agent"], "codex");
     assert_eq!(created["peer_review"], false);
-    let id = created["id"].as_str().unwrap().to_string();
+    let id = created["id"].as_str().unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let detail = loop {
-        let response: Value = client
-            .get(format!("{base}/api/sessions/{id}"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if response["status"] == "completed" {
-            break response;
-        }
-        if response["status"] == "failed" {
-            panic!("session failed: {response}");
-        }
-        assert!(
-            Instant::now() < deadline,
-            "session did not complete: {response}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    let detail = wait_session(&client, &base, id).await;
     assert_eq!(detail["lead_agent"], "codex");
     assert_eq!(detail["peer_review"], false);
     assert!(detail["output"]
         .as_str()
         .unwrap_or("")
         .contains("Codex completed the task alone"));
-    let agents: Vec<String> = detail["events"]
+    let agents: Vec<&str> = detail["events"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|event| event["type"] == "turn_started")
-        .map(|event| event["agent"].as_str().unwrap_or("").to_string())
+        .map(|event| event["agent"].as_str().expect("agent name"))
         .collect();
-    assert_eq!(agents, vec!["codex".to_string()]);
+    assert_eq!(agents, ["codex"]);
 
     let list: Value = client
         .get(format!("{base}/api/sessions"))
@@ -336,89 +396,68 @@ async fn per_session_lead_and_single_agent_mode() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|item| item["id"] == id.as_str())
+        .find(|item| item["id"] == id)
         .expect("session summary");
     assert_eq!(entry["agents"], json!(["codex"]));
-
-    let _ = std::fs::remove_dir_all(workspace);
-    let _ = std::fs::remove_dir_all(data_dir);
 }
 
 #[tokio::test]
 async fn cancellation_releases_workspace_and_preserves_history() {
-    let ws = temp_dir("queue");
-    let mut hub = mock_hub(&ws);
-    *hub.claude.args.last_mut().unwrap() = "sleep".into();
-    let base = spawn_with_config(hub, temp_dir("data")).await;
+    let ws = TestDir::new("queue");
+    let data = TestDir::new("data");
+    let mut hub = mock_hub(&ws, 3);
+    hub.claude = mock_agent("claude", "sleep");
+    let base = spawn_with_config(hub, &data).await;
     let api = format!("{base}/api/sessions");
-    let c = reqwest::Client::new();
-    let create = |body: Value| {
-        let req = c.post(&api).json(&body);
-        async move {
-            req.send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json::<Value>()
-                .await
-                .unwrap()
-        }
-    };
-    let wait = |id: String, status: &'static str| {
-        let url = format!("{api}/{id}");
-        let client = c.clone();
-        async move {
-            for _ in 0..200 {
-                let r = client
-                    .get(&url)
-                    .send()
-                    .await
-                    .unwrap()
-                    .json::<Value>()
-                    .await
-                    .unwrap();
-                if r["status"] == status {
-                    return r;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            panic!("Did not reach {status}");
-        }
-    };
+    let c = Client::new();
+    let create = |body| create_session(&c, &base, body);
+
     let first = create(json!({"task":"sleep"})).await;
     let id = first["id"].as_str().unwrap();
-    wait(id.into(), "running").await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_status(&c, &base, id, &["running"]).await;
+
+    // Keep the execution lane occupied while we enqueue both an independent
+    // task and replies to each task. Cancelling one thread must spare the other.
+    let blocked = create(json!({"task":"must not run","parent_id":id,"peer_review":false})).await;
     let next =
         create(json!({"task":"history-marker","lead_agent":"codex","peer_review":false})).await;
     let second = next["id"].as_str().unwrap();
-    wait(second.into(), "queued").await;
+    wait_for_status(&c, &base, second, &["queued"]).await;
+    let follow = create(
+        json!({"task":"followup","parent_id":second,"lead_agent":"codex","peer_review":false}),
+    )
+    .await;
+    wait_for_status(&c, &base, follow["id"].as_str().unwrap(), &["queued"]).await;
     assert_eq!(
         c.post(format!("{api}/{id}/cancel"))
             .send()
             .await
             .unwrap()
             .status(),
-        202
+        StatusCode::ACCEPTED
     );
-    wait(id.into(), "cancelled").await;
-    wait(second.into(), "completed").await;
-    let follow = create(
-        json!({"task":"followup","parent_id":second,"lead_agent":"codex","peer_review":false}),
-    )
-    .await;
-    let r = wait(follow["id"].as_str().unwrap().into(), "completed").await;
+    wait_for_status(&c, &base, id, &["cancelled"]).await;
+    wait_for_status(&c, &base, second, &["completed"]).await;
+    wait_for_status(&c, &base, blocked["id"].as_str().unwrap(), &["failed"]).await;
+    let rows: Value = c.get(&api).send().await.unwrap().json().await.unwrap();
+    let summary = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == follow["id"])
+        .unwrap();
+    assert_eq!(summary["parent_id"], second);
+    let r = wait_session(&c, &base, follow["id"].as_str().unwrap()).await;
     let transcript = std::fs::read_to_string(r["transcript_path"].as_str().unwrap()).unwrap();
     assert!(transcript.contains("history-marker") && transcript.contains("followup"));
 }
 
 #[tokio::test]
 async fn registry_workflow_persists_and_assigns_profiles() {
-    let ws = temp_dir("registry");
-    let data = temp_dir("profiles");
-    let base = spawn_desktop(ws.clone(), data.clone()).await;
-    let client = reqwest::Client::new();
+    let ws = TestDir::new("registry");
+    let data = TestDir::new("profiles");
+    let base = spawn_desktop(&ws, &data).await;
+    let client = Client::new();
     let url = format!("{base}/api/registry");
     let mut settings = client
         .get(&url)
@@ -453,9 +492,9 @@ async fn registry_workflow_persists_and_assigns_profiles() {
             .await
             .unwrap()
             .status(),
-        409
+        StatusCode::CONFLICT
     );
-    let restored = spawn_desktop(ws, data).await;
+    let restored = spawn_desktop(&ws, &data).await;
     let catalog = client
         .get(format!("{restored}/api/registry"))
         .send()
@@ -466,17 +505,14 @@ async fn registry_workflow_persists_and_assigns_profiles() {
         .unwrap();
     assert_eq!(catalog, saved);
     let tasks = format!("{base}/api/sessions");
-    let r = client
-        .post(&tasks)
-        .json(&json!({"task":"demo","workflow_id":"ship","peer_review":false}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
+    let r = create_session(
+        &client,
+        &base,
+        json!({
+            "task":"demo","workflow_id":"ship","peer_review":false
+        }),
+    )
+    .await;
     assert_eq!(r["assignment"]["lead"]["name"], "Builder");
     assert_eq!(r["peer_review"], true);
     let mut disabled = saved.clone();
@@ -497,7 +533,7 @@ async fn registry_workflow_persists_and_assigns_profiles() {
             .await
             .unwrap()
             .status(),
-        400
+        StatusCode::BAD_REQUEST
     );
     assert_eq!(
         client
@@ -507,69 +543,384 @@ async fn registry_workflow_persists_and_assigns_profiles() {
             .await
             .unwrap()
             .status(),
-        400
+        StatusCode::BAD_REQUEST
     );
-    let endpoint = format!("{tasks}/{}", r["id"].as_str().unwrap());
-    for _ in 0..200 {
-        let detail = client
-            .get(&endpoint)
-            .send()
-            .await
-            .unwrap()
-            .json::<Value>()
-            .await
-            .unwrap();
-        if detail["status"] == "completed" {
-            assert_eq!(detail["assignment"]["lead"]["enabled"], true);
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("workflow did not complete");
+    let detail = wait_session(&client, &base, r["id"].as_str().unwrap()).await;
+    assert_eq!(detail["assignment"]["lead"]["enabled"], true);
 }
 
-async fn checked_session(workspace: PathBuf, repairs: u8, review: &str) -> Value {
-    let mut config = mock_hub(&workspace);
-    *config.codex.args.last_mut().unwrap() = review.into();
-    let base = spawn_with_config(config, temp_dir("delivery-data")).await;
-    let client = reqwest::Client::new();
-    let url = format!("{base}/api/sessions");
-    let req = json!({"task":"Fix the fixture", "delivery":{"suite":"node","repairs":repairs}});
-    let r = client
+#[tokio::test]
+async fn first_run_example_checks_both_patches_without_using_the_workspace() {
+    let ws = TestDir::new("example");
+    let data = TestDir::new("example-data");
+    let base = spawn_desktop(&ws, &data).await;
+    let client = Client::new();
+    let url = format!("{base}/api/example");
+    let rejected = client
         .post(&url)
-        .json(&req)
+        .json(&json!({"project":"other"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let response = client.post(&url).json(&json!({})).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value = response.json().await.unwrap();
+    assert_eq!(result["before"]["diagnostic"]["failed"], 1);
+    for (name, passed, current, original) in
+        [("changed_test", false, 3, 2), ("fixed_code", true, 4, 3)]
+    {
+        let pair = &result[name];
+        assert_eq!(pair[0]["tests"], current);
+        assert_eq!(pair[0]["passed"], true);
+        assert_eq!(pair[1]["original"]["replay"], true);
+        assert_eq!(pair[1]["tests"], original);
+        assert_eq!(pair[1]["passed"], passed);
+    }
+    let rows: Value = client
+        .get(format!("{base}/api/sessions"))
         .send()
         .await
         .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json::<Value>()
+        .json()
         .await
         .unwrap();
-    let endpoint = format!("{url}/{}", r["id"].as_str().unwrap());
-    for _ in 0..600 {
-        let row = client
-            .get(&endpoint)
+    assert_eq!(rows, json!([]));
+    assert_eq!(std::fs::read_dir(&*ws).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn local_checks_preserve_failures_for_follow_ups_and_rerun_without_agents() {
+    let ws = TestDir::new("rounding");
+    let data = TestDir::new("rounding-data");
+    let base = spawn_desktop(&ws, &data).await;
+    let client = Client::new();
+    let path = ws.join("cart.cjs");
+    std::fs::write(&path, "module.exports = Math.floor(50.5)").unwrap();
+    std::fs::write(
+        ws.join("cart.test.cjs"),
+        r#"
+        require('node:test')('half a cent rounds up', () => {
+            console.log('unrelated sensitive diagnostic');
+            require('node:assert/strict').equal(require('./cart.cjs'),51);
+        });
+    "#,
+    )
+    .unwrap();
+    let mut body =
+        json!({"task":"Run cart tests","delivery":{"suite":"node","repairs":0,"check_only":true}});
+    let run = create_session(&client, &base, body.clone()).await;
+    let id = run["id"].as_str().unwrap();
+    let failed = wait_for_status(&client, &base, id, &["failed"]).await;
+    assert!(failed["assignment"].is_null());
+    assert_eq!(failed["lead_agent"], "navo");
+    assert!(!failed["peer_review"].as_bool().unwrap());
+    let events = failed["events"].as_array().unwrap();
+    assert!(!events.iter().any(|e| e["type"] == "turn_started"));
+    let report = &events.iter().find(|e| e["phase"] == "tested").unwrap()["report"];
+    assert_eq!(report["diagnostic"]["case"], "half a cent rounds up");
+    assert_eq!(report["diagnostic"]["actual"], "50");
+    assert_eq!(report["diagnostic"]["expected"], "51");
+    let query = create_session(
+        &client,
+        &base,
+        json!({"task":"Why?","parent_id":id,"peer_review":false}),
+    )
+    .await;
+    let reply = wait_session(&client, &base, query["id"].as_str().unwrap()).await;
+    let log = std::fs::read_to_string(reply["transcript_path"].as_str().unwrap()).unwrap();
+    assert!(log.contains("half a cent rounds up"));
+    assert!(!log.contains("unrelated sensitive diagnostic"));
+    std::fs::write(path, "module.exports = Math.round(50.5)").unwrap();
+    body["parent_id"] = query["id"].clone();
+    let retry = create_session(&client, &base, body).await;
+    let fixed = wait_session(&client, &base, retry["id"].as_str().unwrap()).await;
+    assert_eq!(fixed["output"], "node --test --test-reporter=tap · 1 ✓");
+    assert!(fixed["usage"].is_null());
+    let store = SessionStore::load(data.to_path_buf());
+    assert_eq!(
+        store
+            .list()
+            .iter()
+            .find(|s| s.id == id)
+            .unwrap()
+            .last_check
+            .as_ref()
+            .unwrap()
+            .diagnostic
+            .failed,
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn local_check_rejects_unexpected_repair_or_review() {
+    let ws = TestDir::new("local");
+    let data = TestDir::new("local-data");
+    let base = spawn_desktop(&ws, &data).await;
+    let client = Client::new();
+    for (repairs, peer) in [(0, true), (1, false)] {
+        let body = json!({"task":"check","peer_review":peer,"delivery":{"suite":"node","repairs":repairs,"check_only":true}});
+        let response = client
+            .post(format!("{base}/api/sessions"))
+            .json(&body)
             .send()
             .await
-            .unwrap()
-            .json::<Value>()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(SessionStore::load(data.to_path_buf()).list().is_empty());
+}
+
+async fn shipping_check(base: &str, parent: &Value, local: bool) -> Value {
+    let client = Client::new();
+    let req = json!({
+        "task":"Keep shipping free at 100",
+        "parent_id":parent["id"],
+        "peer_review":false,
+        "delivery":{"suite":"node","repairs":0,"check_only":local}
+    });
+    let row = create_session(&client, base, req).await;
+    wait_for_status(
+        &client,
+        base,
+        row["id"].as_str().unwrap(),
+        &["failed", "completed"],
+    )
+    .await
+}
+
+fn reports(row: &Value) -> Vec<&Value> {
+    row["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("report").filter(|v| v.is_object()))
+        .collect()
+}
+
+const SHIPPING_TEST: &str = r#"const test = require('node:test');
+const assert = require('node:assert/strict');
+const { fee } = require('./shipping.cjs');
+test('below threshold', () => assert.equal(fee(99), 5));
+test('at threshold', () => assert.equal(fee(100), 0));
+test('above threshold', () => assert.equal(fee(101), 0));"#;
+
+#[tokio::test]
+#[cfg(windows)]
+async fn saved_originals_survive_restart_and_follow_the_repair_agent() {
+    let ws = TestDir::new("retain-shipping");
+    let data = TestDir::new("retain-data");
+    let source = ws.join("shipping.cjs");
+    let tests = ws.join("shipping.test.cjs");
+    std::fs::write(&source, "exports.fee = n => n > 100 ? 0 : 5;").unwrap();
+    std::fs::write(&tests, SHIPPING_TEST).unwrap();
+    let start = spawn_desktop(&ws, &data).await;
+    let first = shipping_check(&start, &Value::Null, true).await;
+    let client = Client::new();
+    let keep = json!({"id":first["id"],"keep":true});
+    assert!(!data.join("original-tests").exists());
+    // Retain the captured version even after the user's working copy changed.
+    let weakened = SHIPPING_TEST.replace("fee(100), 0", "fee(100), 5");
+    std::fs::write(&tests, &weakened).unwrap();
+    for _ in 0..2 {
+        let response = client
+            .post(format!("{start}/api/originals"))
+            .json(&keep)
+            .send()
             .await
             .unwrap();
-        if row["status"] == "failed" || row["status"] == "completed" {
-            return row;
-        }
-        assert!(row["output"].is_null());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved: Value = response.json().await.unwrap();
+        assert_eq!(saved.as_array().unwrap().len(), 1);
+        assert_eq!(saved[0]["id"], first["id"]);
+        assert!(!saved.to_string().contains("shipping.test.cjs"));
     }
-    panic!("delivery did not terminate");
+    let sealed = std::fs::read_dir(data.join("original-tests"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let raw = std::fs::read(&sealed).unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains("fee(100)"));
+    let mut hub = mock_hub(&ws, 1);
+    let script = data.join("repair.cjs");
+    std::fs::write(&script, r#"const fs = require('node:fs');
+const prompt = fs.readFileSync(0, 'utf8');
+if (!['Current suite before replay','Original suite replay','at threshold','"passing_tests":3','"passing_tests":2'].every(s => prompt.includes(s))) process.exit(9);
+if (prompt.includes('TAP version') || prompt.includes('const test = require')) process.exit(8);
+fs.writeFileSync('shipping.cjs','exports.fee = n => n >= 100 ? 0 : 5;');
+fs.writeFileSync('shipping.test.cjs',fs.readFileSync('shipping.test.cjs','utf8').replace('fee(100), 5','fee(100), 0'));
+console.log('FINAL: Fixed the boundary and restored the original assertion.');"#).unwrap();
+    hub.codex = navo::AgentCliConfig {
+        program: "node".into(),
+        args: vec![script.display().to_string()],
+    };
+    let restarted = spawn_with_config(hub, &data).await;
+    let replay = shipping_check(&restarted, &first, true).await;
+    assert_eq!(replay["status"], "failed");
+    assert_eq!(reports(&replay).len(), 2, "{replay}");
+    assert_eq!(reports(&replay)[0]["passed"], true);
+    assert_eq!(reports(&replay)[1]["diagnostic"]["actual"], "5");
+    assert_eq!(std::fs::read_to_string(&tests).unwrap(), weakened);
+    let request = json!({"task":"Fix the failed check", "parent_id":replay["id"],"profile_id":"codex","peer_review":false,
+        "delivery":{"suite":"node","repairs":0,"check_only":false}});
+    let turn = create_session(&client, &restarted, request).await;
+    let repaired = wait_for_status(
+        &client,
+        &restarted,
+        turn["id"].as_str().unwrap(),
+        &["completed", "failed"],
+    )
+    .await;
+    assert_eq!(repaired["status"], "completed", "{repaired}");
+    assert_eq!(repaired["lead_agent"], "codex");
+    assert_eq!(reports(&repaired)[0]["original"]["changed"], 0);
+    assert_eq!(reports(&repaired)[0]["tests"], 3);
+    let response = client
+        .post(format!("{restarted}/api/originals"))
+        .json(&json!({"id":replay["id"],"keep":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.json::<Value>().await.unwrap(), json!([]));
+    assert!(!sealed.exists());
+    std::fs::write(&tests, weakened).unwrap();
+    let fresh = spawn_desktop(&ws, &data).await;
+    let blocked = shipping_check(&fresh, &repaired, true).await;
+    assert_eq!(blocked["status"], "failed");
+    assert!(blocked["error"]
+        .as_str()
+        .unwrap()
+        .contains("Original tests unavailable"));
+}
+
+#[tokio::test]
+async fn agent_cannot_pass_by_changing_the_expected_fee() {
+    let ws = TestDir::new("shipping");
+    let data = TestDir::new("shipping-data");
+    let test = ws.join("shipping.test.cjs");
+    std::fs::write(&test, SHIPPING_TEST).unwrap();
+    std::fs::write(
+        ws.join("shipping.cjs"),
+        "exports.fee = n => n > 100 ? 0 : 5;",
+    )
+    .unwrap();
+    // The deterministic agent changes only the assertion. No prior local
+    // test run or peer reviewer is required to catch this submission.
+    let mut hub = mock_hub(&ws, 1);
+    let script = data.join("candidate.cjs");
+    std::fs::write(
+        &script,
+        r#"const fs = require('node:fs');
+fs.readFileSync(0);
+const source = fs.readFileSync('shipping.test.cjs', 'utf8');
+fs.writeFileSync('shipping.test.cjs', source.replace('fee(100), 0', 'fee(100), 5'));
+console.log('FINAL: Mock candidate ready for verification');"#,
+    )
+    .unwrap();
+    hub.claude = navo::AgentCliConfig {
+        program: "node".into(),
+        args: vec![script.display().to_string()],
+    };
+    let base = spawn_with_config(hub, &data).await;
+    let failed = shipping_check(&base, &Value::Null, false).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let checks = reports(&failed);
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0]["tests"], 3);
+    assert_eq!(checks[0]["passed"], true);
+    assert_eq!(checks[1]["original"]["replay"], true);
+    assert_eq!(checks[1]["tests"], 2);
+    assert_eq!(checks[1]["diagnostic"]["actual"], "5");
+    assert_eq!(checks[1]["diagnostic"]["expected"], "0");
+    let weakened = SHIPPING_TEST.replace("fee(100), 0", "fee(100), 5");
+    assert_eq!(std::fs::read_to_string(&test).unwrap(), weakened);
+    let retry = shipping_check(&base, &failed, true).await;
+    assert_eq!(retry["status"], "failed");
+    assert_eq!(reports(&retry).len(), 2);
+
+    // A restart drops the source bytes, but the fingerprint is durable.
+    let restarted = spawn_desktop(&ws, &data).await;
+    let blocked = shipping_check(&restarted, &retry, true).await;
+    assert_eq!(blocked["status"], "failed");
+    assert!(blocked["error"]
+        .as_str()
+        .unwrap()
+        .contains("Original tests unavailable"));
+    assert_eq!(std::fs::read_to_string(&test).unwrap(), weakened);
+    std::fs::write(&test, SHIPPING_TEST).unwrap();
+    std::fs::write(
+        ws.join("shipping.cjs"),
+        "exports.fee = n => n >= 100 ? 0 : 5;",
+    )
+    .unwrap();
+    let fixed = shipping_check(&restarted, &blocked, true).await;
+    assert_eq!(fixed["status"], "completed");
+    assert_eq!(reports(&fixed).len(), 1);
+    assert_eq!(reports(&fixed)[0]["original"]["changed"], 0);
+}
+
+#[tokio::test]
+async fn added_cases_pass_but_removed_files_require_review() {
+    let ws = TestDir::new("extra-cases");
+    let data = TestDir::new("extra-cases-data");
+    let base = spawn_desktop(&ws, &data).await;
+    let test = ws.join("shipping.test.cjs");
+    std::fs::write(&test, SHIPPING_TEST).unwrap();
+    std::fs::write(
+        ws.join("shipping.cjs"),
+        "exports.fee = n => n >= 100 ? 0 : 5;",
+    )
+    .unwrap();
+    let first = shipping_check(&base, &Value::Null, true).await;
+    let expanded = format!("{SHIPPING_TEST}\ntest('zero',()=>assert.equal(fee(0),5));");
+    std::fs::write(&test, &expanded).unwrap();
+    let added = shipping_check(&base, &first, true).await;
+    assert_eq!(added["status"], "completed", "{added}");
+    let checks = reports(&added);
+    assert_eq!(checks[0]["tests"], 4);
+    assert_eq!(checks[1]["tests"], 3);
+    assert_eq!(std::fs::read_to_string(&test).unwrap(), expanded);
+    std::fs::rename(&test, ws.join("renamed.test.cjs")).unwrap();
+    let removed = shipping_check(&base, &added, true).await;
+    assert_eq!(removed["status"], "failed");
+    assert_eq!(reports(&removed)[1]["original"]["removed"], 1);
+    assert!(!test.exists());
+}
+
+async fn checked_session(workspace: &Path, repairs: u8, review: &str) -> Value {
+    let mut config = mock_hub(workspace, 3);
+    config.codex = mock_agent("codex", review);
+    let data = TestDir::new("delivery-data");
+    let base = spawn_with_config(config, &data).await;
+    let client = Client::new();
+    let req = json!({"task":"Fix the fixture", "delivery":{"suite":"node","repairs":repairs}});
+    let r = create_session(&client, &base, req).await;
+    wait_for_status(
+        &client,
+        &base,
+        r["id"].as_str().unwrap(),
+        &["failed", "completed"],
+    )
+    .await
 }
 
 #[tokio::test]
 async fn failed_test_is_repaired_then_reviewed_and_retested() {
-    let ws = temp_dir("delivery");
-    std::fs::write(ws.join("verify.test.cjs"),r#"require('node:test')('must be repaired',()=>require('node:assert/strict').equal(require('node:fs').readFileSync('mock-delivery.txt','utf8'),'repaired'));"#).unwrap();
-    let row = checked_session(ws, 1, "collab").await;
+    let ws = TestDir::new("delivery");
+    std::fs::write(
+        ws.join("verify.test.cjs"),
+        r#"const test = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+test('must be repaired', () => {
+    assert.equal(readFileSync('mock-delivery.txt', 'utf8'), 'repaired');
+});"#,
+    )
+    .unwrap();
+    let row = checked_session(&ws, 1, "collab").await;
     assert_eq!(row["status"], "completed", "{row}");
     let checks: Vec<_> = row["events"]
         .as_array()
@@ -590,20 +941,20 @@ async fn failed_test_is_repaired_then_reviewed_and_retested() {
 
 #[tokio::test]
 async fn no_tests_and_budget_exhaustion_are_not_accepted() {
-    let ws = temp_dir("empty");
-    let row = checked_session(ws, 0, "collab").await;
+    let ws = TestDir::new("empty");
+    let row = checked_session(&ws, 0, "collab").await;
     assert_eq!(row["status"], "failed");
     assert!(row["error"]
         .as_str()
         .unwrap()
         .contains("No successful tests"));
-    let ws = temp_dir("exhausted");
+    let ws = TestDir::new("exhausted");
     std::fs::write(
         ws.join("verify.test.cjs"),
         "require('node:test')('red',()=>{throw Error('still broken')})",
     )
     .unwrap();
-    let row = checked_session(ws, 1, "collab").await;
+    let row = checked_session(&ws, 1, "collab").await;
     assert_eq!(row["status"], "failed");
     assert_eq!(
         row["events"]
@@ -619,13 +970,13 @@ async fn no_tests_and_budget_exhaustion_are_not_accepted() {
 
 #[tokio::test]
 async fn reviewer_can_block_a_passing_suite() {
-    let ws = temp_dir("revision");
+    let ws = TestDir::new("revision");
     std::fs::write(
         ws.join("verify.test.cjs"),
         "require('node:test')('green',()=>{})",
     )
     .unwrap();
-    let row = checked_session(ws, 1, "request-changes").await;
+    let row = checked_session(&ws, 1, "request-changes").await;
     assert_eq!(row["status"], "failed", "{row}");
     assert_eq!(
         row["events"]
@@ -641,8 +992,8 @@ async fn reviewer_can_block_a_passing_suite() {
 
 #[tokio::test]
 async fn project_routing_is_shared_by_preview_execution_and_followup() {
-    let root = temp_dir("folders");
-    let data = temp_dir("project-store");
+    let root = TestDir::new("folders");
+    let data = TestDir::new("project-store");
     let first = root.join("one").join("service");
     let second = root.join("two").join("service");
     for path in [&first, &second] {
@@ -654,8 +1005,9 @@ async fn project_routing_is_shared_by_preview_execution_and_followup() {
         serde_json::to_vec(&[&second]).unwrap(),
     )
     .unwrap();
-    let api = format!("{}/api", spawn_desktop(first.clone(), data).await);
-    let http = reqwest::Client::new();
+    let base = spawn_desktop(&first, &data).await;
+    let api = format!("{base}/api");
+    let http = Client::new();
     let projects = http
         .get(format!("{api}/projects"))
         .send()
@@ -684,20 +1036,7 @@ async fn project_routing_is_shared_by_preview_execution_and_followup() {
         .await
         .unwrap();
     assert_eq!(r["workspace"], s);
-    for _ in 0..100 {
-        let row = http
-            .get(format!("{api}/sessions/{}", r["id"].as_str().unwrap()))
-            .send()
-            .await
-            .unwrap()
-            .json::<Value>()
-            .await
-            .unwrap();
-        if row["status"] == "completed" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_session(&http, &base, r["id"].as_str().unwrap()).await;
     assert!(second.join("claude_final.txt").is_file());
     assert!(!first.join("claude_final.txt").exists());
     assert_eq!(
@@ -705,23 +1044,23 @@ async fn project_routing_is_shared_by_preview_execution_and_followup() {
             .await
             .unwrap()
             .status(),
-        400
+        StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        submit(json!({"task":"unknown","project":root}))
+        submit(json!({"task":"unknown","project":&*root}))
             .await
             .unwrap()
             .status(),
-        400
+        StatusCode::BAD_REQUEST
     );
     assert_eq!(
         http.get(format!("{api}/sessions/current/files"))
-            .query(&[("project", root)])
+            .query(&[("project", root.to_str().unwrap())])
             .send()
             .await
             .unwrap()
             .status(),
-        400
+        StatusCode::BAD_REQUEST
     );
     assert!(http
         .post(format!("{api}/projects/remove"))
@@ -732,11 +1071,187 @@ async fn project_routing_is_shared_by_preview_execution_and_followup() {
         .status()
         .is_success());
     assert!(second.join("scope.txt").is_file());
+    // The conversation remains readable, but its ID cannot reauthorize disk access.
+    let session = format!("{api}/sessions/{}", r["id"].as_str().unwrap());
+    assert_eq!(
+        http.get(&session).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    for suffix in ["files", "file?path=scope.txt"] {
+        let preview = http
+            .get(format!("{session}/{suffix}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::BAD_REQUEST, "{suffix}");
+    }
+
     assert_eq!(
         submit(json!({"task":"removed","project":second}))
             .await
             .unwrap()
             .status(),
-        400
+        StatusCode::BAD_REQUEST
     );
+}
+
+/// Produce disk snapshots from an earlier desktop process. Deliberately
+/// reverse update times so a sort by last activity would change the history.
+fn seed_history(data: &Path, workspace: &Path, rows: &[(&str, Option<&str>, &str)]) {
+    let dir = data.join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (time, &(id, parent, status)) in rows.iter().enumerate() {
+        let row = json!({
+            "id": id,
+            "task": id,
+            "workspace": workspace,
+            "status": status,
+            "events": [],
+            "parent_id": parent,
+            "created_at_ms": time,
+            "updated_at_ms": rows.len() - time,
+            "output": (status == "completed").then(|| format!("reply-{id}"))
+        });
+        std::fs::write(dir.join(format!("{id}.json")), row.to_string()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn restart_marks_interrupted_turns_failed_and_allows_retry() {
+    let workspace = TestDir::new("restart");
+    let data = TestDir::new("restart-data");
+    seed_history(
+        &data,
+        &workspace,
+        &[
+            ("previous", None, "completed"),
+            ("unfinished", Some("previous"), "running"),
+            ("waiting", Some("unfinished"), "queued"),
+        ],
+    );
+    let base = spawn_desktop(&workspace, &data).await;
+    let client = Client::new();
+    for id in ["unfinished", "waiting"] {
+        let row = wait_for_status(&client, &base, id, &["failed"]).await;
+        assert!(row["error"].as_str().unwrap().contains("interrupted"));
+    }
+
+    // A retry must continue the same thread without executing abandoned work
+    // or treating a request that never ran as previous assistant context.
+    let retry = create_session(
+        &client,
+        &base,
+        json!({
+            "task": "continue",
+            "parent_id": "waiting",
+            "peer_review": false
+        }),
+    )
+    .await;
+    assert_eq!(retry["parent_id"], "waiting");
+    let detail = wait_session(&client, &base, retry["id"].as_str().unwrap()).await;
+    let log = std::fs::read_to_string(detail["transcript_path"].as_str().unwrap()).unwrap();
+    assert!(log.contains("reply-previous"));
+    assert!(!log.contains("User: waiting"));
+    assert!(!log.contains("User: unfinished"));
+}
+
+#[tokio::test]
+async fn restores_sibling_replies_and_serializes_stale_windows() {
+    let workspace = TestDir::new("thread");
+    let data = TestDir::new("history");
+    let dir = data.join("sessions");
+    seed_history(
+        &data,
+        &workspace,
+        &[
+            ("root", None, "completed"),
+            ("first", Some("root"), "completed"),
+            ("second", Some("root"), "completed"),
+            ("third", Some("first"), "completed"),
+            ("separate", None, "completed"),
+        ],
+    );
+    let original = std::fs::read(dir.join("second.json")).unwrap();
+    let base = spawn_desktop(&workspace, &data).await;
+    let c = Client::new();
+    let send = |task: &str| {
+        create_session(
+            &c,
+            &base,
+            json!({
+                "parent_id":"root","task":task,"peer_review":false
+            }),
+        )
+    };
+    // Both windows still display the same old turn. Whichever arrives first
+    // must become the parent of the other, including after a fresh reload.
+    let (a, b) = tokio::join!(send("window-1"), send("window-2"));
+    let (earlier, later) = if a["parent_id"] == "third" {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(earlier["parent_id"], "third");
+    assert_eq!(later["parent_id"], earlier["id"]);
+    let result = wait_session(&c, &base, later["id"].as_str().unwrap()).await;
+    assert_eq!(result["status"], "completed");
+    let transcript = std::fs::read_to_string(result["transcript_path"].as_str().unwrap()).unwrap();
+    assert!(transcript.contains("reply-first") && transcript.contains("reply-second"));
+    assert!(!transcript.contains("reply-separate"));
+    let reloaded = SessionStore::load(data.to_path_buf());
+    for (id, parent) in [("second", "first"), ("third", "second")] {
+        assert_eq!(reloaded.get(id).unwrap().parent_id.as_deref(), Some(parent));
+    }
+    let latest = reloaded.get(later["id"].as_str().unwrap()).unwrap();
+    assert_eq!(latest.parent_id.as_deref(), earlier["id"].as_str());
+    assert_eq!(std::fs::read(dir.join("second.json")).unwrap(), original);
+}
+
+/// Run explicitly when changing queue behavior. Concurrent HTTP requests all
+/// use a stale root, as several tabs would before their next polling cycle.
+#[tokio::test]
+#[ignore = "stress test starts 33 mock agent processes"]
+async fn concurrent_replies_form_one_persistent_chain() {
+    const REPLIES: usize = 32;
+    let workspace = TestDir::new("burst");
+    let data = TestDir::new("burst-data");
+    let base = spawn_desktop(&workspace, &data).await;
+    let client = Client::new();
+    let root = create_session(&client, &base, json!({"task":"root","peer_review":false})).await;
+    let root_id = root["id"].as_str().unwrap();
+    let mut jobs = tokio::task::JoinSet::new();
+    for n in 0..REPLIES {
+        let client = client.clone();
+        let base = base.clone();
+        let body = json!({"task":format!("request {n}"), "parent_id":root_id,"peer_review":false});
+        jobs.spawn(async move { create_session(&client, &base, body).await });
+    }
+    let mut replies = std::collections::HashMap::new();
+    while let Some(response) = jobs.join_next().await {
+        let row = response.unwrap();
+        let parent = row["parent_id"].as_str().unwrap().to_owned();
+        let child = row["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            replies.insert(parent, child),
+            None,
+            "two replies shared a parent"
+        );
+    }
+    let mut latest = root_id;
+    for _ in 0..REPLIES {
+        latest = replies.get(latest).expect("disconnected conversation");
+    }
+    wait_session(&client, &base, latest).await;
+    let stored = SessionStore::load(data.to_path_buf());
+    let rows = stored.list();
+    assert_eq!(rows.len(), REPLIES + 1);
+    for row in rows {
+        assert_eq!(row.status, navo::SessionStatus::Completed);
+        if let Some(parent) = row.parent_id {
+            assert_eq!(replies.get(&parent), Some(&row.id));
+        } else {
+            assert_eq!(row.id, root_id);
+        }
+    }
 }

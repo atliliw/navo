@@ -3,7 +3,12 @@ name = "navo"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Local Codex-Desktop-like workbench that lets Claude Code and Codex collaborate on one task."
+description = "Local workbench for Claude Code and Codex projects, peer review, and test verification."
+
+[features]
+# The downloadable Windows build starts the workbench on double-click.
+desktop = []
+pilot = ["desktop"]
 
 [[bin]]
 name = "navo"
@@ -18,10 +23,13 @@ anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
-lc-a2a = { path = "../langchainrust/langchainrust/crates/lc-a2a", features = ["axum"] }
-lc-chains = { path = "../langchainrust/langchainrust/crates/lc-chains" }
+lc-a2a = { git = "https://github.com/atliliw/langchainrust.git", rev = "6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46", features = ["axum"] }
+lc-chains = { git = "https://github.com/atliliw/langchainrust.git", rev = "6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46" }
+lc-memory = { git = "https://github.com/atliliw/langchainrust.git", rev = "6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
 
@@ -29,5 +37,5 @@ uuid = { version = "1", features = ["v4"] }
 reqwest = { version = "0.12", features = ["json"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 windows = { version = "0.60.0", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }

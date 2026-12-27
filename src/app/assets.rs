@@ -1,0 +1,102 @@
+//! Compile the workbench into the executable so launching from any working
+//! directory serves the same scripts, styles, translations and icons.
+
+use super::DesktopState;
+use axum::{http::header, response::IntoResponse, routing::get, Router};
+
+const INDEX_HTML: &str = include_str!("../../web/index.html");
+// These are classic scripts sharing one scope. Bootstrap runs last so
+// event handlers and sidebar icons are ready before the first render.
+const APP_JS: &str = concat!(
+    "'use strict';\nconst zhCN=",
+    include_str!("../../web/locales/zh-CN.json"),
+    ";\n",
+    include_str!("../../web/threads.js"),
+    "\n",
+    include_str!("../../web/checks.js"),
+    "\n",
+    include_str!("../../web/pilot.js"),
+    "\n",
+    include_str!("../../web/app.js"),
+    "\n",
+    include_str!("../../web/chat.js"),
+    "\n",
+    include_str!("../../web/files.js"),
+    "\n",
+    include_str!("../../web/artwork.js"),
+    "\n",
+    include_str!("../../web/manager.js"),
+    "\n",
+    include_str!("../../web/welcome.js"),
+    "\n",
+    include_str!("../../web/editor.js"),
+    "\n",
+    include_str!("../../web/delivery.js"),
+    "\n",
+    include_str!("../../web/originals.js"),
+    "\n",
+    include_str!("../../web/projects.js"),
+    "\n",
+    include_str!("../../web/memory.js"),
+    "\ntranslate(); sync(); artwork();\n"
+);
+const STYLE_CSS: &str = concat!(
+    include_str!("../../web/style.css"),
+    "\n",
+    include_str!("../../web/manager.css"),
+    "\n",
+    include_str!("../../web/welcome.css"),
+    "\n",
+    include_str!("../../web/pilot.css"),
+    "\n",
+    include_str!("../../web/projects.css"),
+    "\n",
+    include_str!("../../web/memory.css")
+);
+
+fn asset(content_type: &'static str, bytes: &'static [u8]) -> impl IntoResponse {
+    // The executable may be rebuilt at the same URL between app launches.
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+}
+
+pub(super) fn routes() -> Router<DesktopState> {
+    let icon = || async { asset("image/x-icon", include_bytes!("../../web/navo.ico")) };
+    Router::new()
+        .route(
+            "/",
+            get(|| async { asset("text/html; charset=utf-8", INDEX_HTML.as_bytes()) }),
+        )
+        .route(
+            "/assets/app.js",
+            get(|| async { asset("application/javascript; charset=utf-8", APP_JS.as_bytes()) }),
+        )
+        .route(
+            "/assets/style.css",
+            get(|| async { asset("text/css; charset=utf-8", STYLE_CSS.as_bytes()) }),
+        )
+        .route("/favicon.ico", get(icon))
+        .route("/assets/navo.ico", get(icon))
+        .route(
+            "/assets/navo.svg",
+            get(|| async { asset("image/svg+xml", include_bytes!("../../web/navo.svg")) }),
+        )
+        .route(
+            "/assets/navo.png",
+            get(|| async { asset("image/png", include_bytes!("../../web/navo.png")) }),
+        )
+        .route(
+            "/manifest.webmanifest",
+            get(|| async {
+                asset(
+                    "application/manifest+json",
+                    include_bytes!("../../web/manifest.webmanifest"),
+                )
+            }),
+        )
+}

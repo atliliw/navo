@@ -1,0 +1,7 @@
+{
+  "singleQuote": true,
+  "htmlWhitespaceSensitivity": "ignore",
+  "printWidth": 100,
+  "tabWidth": 2,
+  "endOfLine": "lf"
+}

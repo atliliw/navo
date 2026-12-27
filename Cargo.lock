@@ -29,25 +29,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "navo"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "clap",
- "lc-a2a",
- "lc-chains",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
- "windows",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1147,6 +1128,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "lc-a2a"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "axum",
@@ -1171,6 +1153,7 @@ dependencies = [
 [[package]]
 name = "lc-agents"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1202,6 +1185,7 @@ dependencies = [
 [[package]]
 name = "lc-callbacks"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1219,6 +1203,7 @@ dependencies = [
 [[package]]
 name = "lc-chains"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1240,6 +1225,7 @@ dependencies = [
 [[package]]
 name = "lc-core"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1265,6 +1251,7 @@ dependencies = [
 [[package]]
 name = "lc-embeddings"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "fs4",
@@ -1282,6 +1269,7 @@ dependencies = [
 [[package]]
 name = "lc-langgraph"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1299,6 +1287,7 @@ dependencies = [
 [[package]]
 name = "lc-memory"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1321,6 +1310,7 @@ dependencies = [
 [[package]]
 name = "lc-prompts"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "lc-core",
@@ -1333,6 +1323,7 @@ dependencies = [
 [[package]]
 name = "lc-providers"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1355,6 +1346,7 @@ dependencies = [
 [[package]]
 name = "lc-rag"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "bincode",
@@ -1384,6 +1376,7 @@ dependencies = [
 [[package]]
 name = "lc-schema"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "base64 0.22.1",
  "lc-shared",
@@ -1394,6 +1387,7 @@ dependencies = [
 [[package]]
 name = "lc-shared"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "serde",
@@ -1404,6 +1398,7 @@ dependencies = [
 [[package]]
 name = "lc-tools"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1427,6 +1422,7 @@ dependencies = [
 [[package]]
 name = "lc-tools-derive"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1436,6 +1432,7 @@ dependencies = [
 [[package]]
 name = "lc-vector-stores"
 version = "0.36.0"
+source = "git+https://github.com/atliliw/langchainrust.git?rev=6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46#6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46"
 dependencies = [
  "async-trait",
  "bincode",
@@ -1612,6 +1609,28 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "tempfile",
+]
+
+[[package]]
+name = "navo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "clap",
+ "lc-a2a",
+ "lc-chains",
+ "lc-memory",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

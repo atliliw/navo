@@ -3,6 +3,37 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Probe paths without running a CLI, opening a sign-in prompt or reading credentials.
+pub(crate) fn locate(program: &str) -> Option<PathBuf> {
+    let file = std::path::Path::new(program);
+    let usable = |path: &std::path::Path| {
+        path.metadata().is_ok_and(|m| {
+            // Skip Windows Store execution aliases that only open the installer.
+            m.is_file() && !(cfg!(windows) && m.len() == 0)
+        })
+    };
+    if file.is_absolute() {
+        return usable(file).then(|| file.to_owned());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(file))
+        .find(|p| usable(p))
+}
+
+fn default_program(name: &str) -> String {
+    if !cfg!(windows) {
+        return name.into();
+    }
+    let shim = format!("{name}.cmd");
+    let native = format!("{name}.exe");
+    if locate(&shim).is_none() && locate(&native).is_some() {
+        native
+    } else {
+        shim
+    }
+}
+
 /// How one local CLI agent is invoked.
 #[derive(Debug, Clone)]
 pub struct AgentCliConfig {
@@ -20,13 +51,8 @@ impl AgentCliConfig {
     /// The prompt is written to stdin (`-p` reads stdin when no positional
     /// prompt is given), so options with variadic values stay unambiguous.
     pub fn claude_default() -> Self {
-        let program = if cfg!(windows) {
-            "claude.cmd"
-        } else {
-            "claude"
-        };
         Self {
-            program: program.to_string(),
+            program: default_program("claude"),
             args: vec![
                 "-p".into(),
                 "--output-format".into(),
@@ -53,9 +79,8 @@ impl AgentCliConfig {
     /// `--output-last-message` gives a clean final agent message even when
     /// Codex also prints progress to stdout.
     pub fn codex_default() -> Self {
-        let program = if cfg!(windows) { "codex.cmd" } else { "codex" };
         Self {
-            program: program.to_string(),
+            program: default_program("codex"),
             args: vec![
                 "exec".into(),
                 "--json".into(),

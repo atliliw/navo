@@ -1,13 +1,14 @@
 //! `navo` CLI: desktop workbench, optional A2A endpoint, and messaging helpers.
+#![cfg_attr(all(windows, feature = "desktop"), windows_subsystem = "windows")]
 
 use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use navo::{inbox_for, mock_agent, send_message, AgentCliConfig, HubConfig};
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use lc_a2a::{A2AClient, A2AMessage};
+use navo::{inbox_for, mock_agent, send_message, AgentCliConfig, HubConfig};
 
 #[derive(Parser)]
 #[command(
@@ -241,6 +242,12 @@ async fn run_task(args: TaskArgs) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(all(windows, feature = "desktop"))]
+    match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => return navo::app::desktop::launch(true).await,
+        [flag] if flag == "--no-open" => return navo::app::desktop::launch(false).await,
+        _ => {}
+    }
     let cli = Cli::parse();
     match cli.command {
         Commands::Serve(args) => {

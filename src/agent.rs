@@ -48,6 +48,19 @@ pub struct TurnResult {
 
 /// Render the prompt sent to an agent on stdin.
 pub fn build_prompt(input: &AgentTurnInput<'_>) -> String {
+    // A direct reply is already the CLI's final message. Repeating the run
+    // transcript here would also duplicate the conversation and the request.
+    if !input.peer_enabled {
+        return format!(
+            "Reply directly to the user's latest message in their language. \
+             Use earlier conversation only when relevant. For greetings and casual chat, \
+             respond naturally and briefly without inspecting files or reporting project status. \
+             For work requests, do the requested work in the current directory. \
+             Give the user your answer once, without a separate status summary. \
+             Do not expose secrets or credentials.\n\n{}",
+            input.task.trim()
+        );
+    }
     let mut prompt = String::new();
     prompt.push_str(&format!(
         "You are {agent} collaborating with peer {peer} on one shared task.\n\n",
@@ -60,35 +73,24 @@ pub fn build_prompt(input: &AgentTurnInput<'_>) -> String {
         input.workspace.display(),
         input.run_dir.display()
     ));
-    if input.peer_enabled {
-        prompt.push_str(&format!(
-            "You can message {} by running this command in the workspace:\n  \"{}\" say --run-dir \"{}\" --from {} --to {} --text \"<message>\"\n\n",
-            input.peer,
-            input.helper_command,
-            input.run_dir.display(),
-            input.agent,
-            input.peer
-        ));
-        prompt.push_str(
-            "Rules:\n\
+    prompt.push_str(&format!(
+        "You can message {} by running this command in the workspace:\n  \"{}\" say --run-dir \"{}\" --from {} --to {} --text \"<message>\"\n\n",
+        input.peer,
+        input.helper_command,
+        input.run_dir.display(),
+        input.agent,
+        input.peer
+    ));
+    prompt.push_str(
+        "Rules:\n\
 - Work on the task in the shared workspace. Files you write are visible to your peer.\n\
 - Use the say command to ask your peer for review, information, or to hand off work.\n\
 - Messages sent to you by your peer appear under \"Inbox messages\" on your next turn.\n\
 - If you need your peer's reply before finishing, end your response with a line: WAIT\n\
-- When the task is complete, end your response with a line: FINAL: <final answer>\n\
+- When finished, start the complete reply with FINAL: on its own line. Everything after it goes to the user. Do not append a separate summary.\n\
 - Do not put secret keys, tokens, or credentials in messages or files.\n\n",
-        );
-    } else {
-        prompt.push_str(
-            "Single-agent mode: no peer agent is participating in this run.\n\
-Rules:\n\
-- Work on the task directly in the shared workspace.\n\
-- Do not call the say helper and do not wait for another agent.\n\
-- When the task is complete, end your response with a line: FINAL: <final answer>\n\
-- Do not put secret keys, tokens, or credentials in messages or files.\n\n",
-        );
-    }
-    if !input.peer_enabled || input.inbox.is_empty() {
+    );
+    if input.inbox.is_empty() {
         prompt.push_str("Inbox messages: (none)\n");
     } else {
         prompt.push_str("Inbox messages since your last turn:\n");
@@ -135,6 +137,25 @@ pub async fn run_turn(
     helper_command: &str,
     input: &AgentTurnInput<'_>,
 ) -> Result<TurnResult> {
+    run_prompt(config, timeout, helper_command, input, &build_prompt(input)).await
+}
+
+/// Verification supplies its own phase-specific instructions and verdict format.
+pub(crate) async fn run_delivery_turn(
+    config: &AgentCliConfig,
+    timeout: Duration,
+    input: &AgentTurnInput<'_>,
+) -> Result<TurnResult> {
+    run_prompt(config, timeout, input.helper_command, input, input.task).await
+}
+
+async fn run_prompt(
+    config: &AgentCliConfig,
+    timeout: Duration,
+    helper_command: &str,
+    input: &AgentTurnInput<'_>,
+    prompt: &str,
+) -> Result<TurnResult> {
     let started = Instant::now();
     let last_message_path = input
         .run_dir
@@ -143,7 +164,6 @@ pub async fn run_turn(
     if last_message_enabled {
         let _ = std::fs::remove_file(&last_message_path);
     }
-    let prompt = build_prompt(input);
     let args: Vec<String> = config
         .args
         .iter()
@@ -161,6 +181,10 @@ pub async fn run_turn(
         .env("AGENT_HUB_WORKSPACE", input.workspace)
         .env("AGENT_HUB_AGENT", input.agent)
         .env("AGENT_HUB_PEER", input.peer)
+        .env(
+            "AGENT_HUB_PEER_ENABLED",
+            if input.peer_enabled { "1" } else { "0" },
+        )
         .env("AGENT_HUB_TASK", input.task)
         .env("AGENT_HUB_HELPER", helper_command)
         .stdin(Stdio::piped())
@@ -179,20 +203,20 @@ pub async fn run_turn(
         .context("Cannot supervise agent process tree")?;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
     let structured = args.iter().any(|s| s == "stream-json" || s == "--json");
     let capture = async {
-        use tokio::io::AsyncReadExt;
-        let mut errors = Vec::new();
+        // Drain both pipes while writing the prompt. A chatty CLI may fill
+        // either OS buffer before it finishes consuming stdin.
         let write = async move {
             stdin.write_all(prompt.as_bytes()).await?;
             drop(stdin);
             Ok::<_, std::io::Error>(())
         };
-        let (status, text, _, _) = tokio::try_join!(
+        let (status, text, errors, _) = tokio::try_join!(
             child.wait(),
             crate::runtime::read_output(stdout, structured),
-            stderr.read_to_end(&mut errors),
+            crate::runtime::capture_tail(stderr),
             write
         )?;
         Ok::<_, std::io::Error>((status, text, errors))
@@ -206,8 +230,7 @@ pub async fn run_turn(
             )
         })??;
     if !status.success() {
-        let stderr = String::from_utf8_lossy(&errors);
-        let tail: String = stderr
+        let tail: String = errors
             .chars()
             .rev()
             .take(2000)
@@ -227,9 +250,6 @@ pub async fn run_turn(
     }
 
     let stdout = stdout.trim().to_string();
-    if structured && stdout.is_empty() && !last_message_path.exists() {
-        bail!("No response from {}", input.agent);
-    }
     let raw_output = if last_message_enabled {
         match std::fs::read_to_string(&last_message_path) {
             Ok(text) if !text.trim().is_empty() => text.trim().to_string(),
@@ -239,8 +259,17 @@ pub async fn run_turn(
         stdout
     };
 
-    let final_text = parse_final(&raw_output);
-    let wait = parse_wait(&raw_output);
+    // A CLI can create an empty last-message file before failing to reply.
+    if structured && raw_output.is_empty() {
+        bail!("No response from {}", input.agent);
+    }
+    // Protocol words quoted in chat or code samples are ordinary text.
+    // Delivery validates its own explicit verdict against the raw message.
+    let final_text = input
+        .peer_enabled
+        .then(|| parse_final(&raw_output))
+        .flatten();
+    let wait = input.peer_enabled && parse_wait(&raw_output);
     Ok(TurnResult {
         raw_output,
         final_text,

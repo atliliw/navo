@@ -204,6 +204,12 @@ impl Assignment {
             if !mock && !p.model.is_empty() {
                 cli.args.extend(["--model".into(), p.model.clone()]);
             }
+            // Plain chats need no synthetic lead assignment. Keep any custom
+            // instructions and workflow briefs selected by the user.
+            if !hub.peer_review && p.instructions.trim().is_empty() && self.workflow.is_none() {
+                hub.roles.remove(&p.engine);
+                continue;
+            }
             let role = if p.id == self.lead.id {
                 "lead"
             } else {

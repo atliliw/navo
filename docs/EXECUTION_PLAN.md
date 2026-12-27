@@ -2,7 +2,7 @@
 
 ## Configuration and dependencies
 
-The original plan proposed a workspace crate for LangChainRust. The desktop application is a standalone package that uses path dependencies on lc-a2a with Axum and lc-chains. It also uses Clap derive, Tokio, Serde, serde_json, UUID, async-trait and anyhow. The Windows GNU toolchain is pinned in rust-toolchain.toml. The local Cargo configuration points to D:/rust-target. The launcher explicitly builds into target.
+The original plan proposed a workspace crate for LangChainRust. The desktop application is a standalone package that pins lc-a2a with Axum and lc-chains to one LangChainRust revision. It also uses Clap derive, Tokio, Serde, serde_json, UUID, async-trait and anyhow. The Windows GNU toolchain is pinned in rust-toolchain.toml. Cargo and the launcher both use the project-local `target` directory.
 
 In src/config.rs, AgentCliConfig stores a program and its arguments. Claude Code reads the prompt in print mode and receives the workspace as an allowed directory. Codex uses exec with workspace-write, the workspace as its working directory and an output file for the last message. Substitute workspace and output paths at runtime. HubConfig supplies both agents, workspace, round and timeout limits, authentication, bind address and port. Allow CLI overrides and direct configuration in tests.
 

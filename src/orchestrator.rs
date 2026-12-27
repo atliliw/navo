@@ -63,6 +63,8 @@ pub enum CollaborationEvent {
         /// True when the hub auto-relayed it rather than the agent calling `say`.
         auto: bool,
     },
+    /// The conversation's original tests, without storing their source.
+    TestBaseline { digest: String, files: usize },
     /// A checked delivery milestone and optional local test evidence.
     Delivery {
         attempt: u8,
@@ -180,7 +182,11 @@ impl CollaborativeChain {
             } else {
                 &self.config.codex
             };
-            let recent = tail_chars(&transcript, TRANSCRIPT_TAIL_CHARS);
+            let recent = if peer_review {
+                tail_chars(&transcript, TRANSCRIPT_TAIL_CHARS)
+            } else {
+                String::new()
+            };
             let assigned;
             let turn_task = if let Some(role) = self.config.roles.get(&current) {
                 assigned = format!("{role}\n\nUser task:\n{task}");
@@ -292,18 +298,15 @@ impl CollaborativeChain {
             let _ = std::fs::write(&transcript_path, &transcript);
 
             last_output = result.raw_output.clone();
+            if !peer_review {
+                // Direct chat has no handoff protocol. The CLI message is the reply.
+                break;
+            }
             let candidate_final = candidate_final(&result);
             let is_lead = current == lead;
             if is_lead {
                 if candidate_final.is_some() {
                     lead_final = candidate_final.clone();
-                }
-                if !peer_review {
-                    // Single-agent mode: no peer turn; return the lead answer.
-                    if lead_final.is_none() && !result.raw_output.trim().is_empty() {
-                        lead_final = Some(result.raw_output.trim().to_string());
-                    }
-                    break;
                 }
                 if outbound_from_current.is_empty() {
                     if peer_has_run && lead_final.is_some() {

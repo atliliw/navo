@@ -1,13 +1,29 @@
-//! Local web workbench (Codex-Desktop-like) for Navo.
+//! Navo desktop API, session persistence and task scheduling.
+//!
+//! Session records track individual runs. The history index determines the
+//! order of turns, while the workspace lane controls when a run may execute.
+
+mod assets;
+#[cfg(all(windows, feature = "desktop"))]
+pub mod desktop;
+mod example;
+mod files;
+mod history;
+#[cfg(windows)]
+mod originals;
+mod recall;
+pub use recall::{Excerpt, Selection};
+
+pub use files::FileEntry;
 
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -15,34 +31,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpListener;
 
+use self::history::History;
 use crate::config::HubConfig;
 use crate::orchestrator::{run_task_observed, CollaborationEvent, EventSink};
 use crate::registry::{Assignment, Registry};
 use crate::server::build_server;
 
-const INDEX_HTML: &str = include_str!("../web/index.html");
-const APP_JS: &str = concat!(
-    "'use strict';\nconst zhCN=",
-    include_str!("../web/locales/zh-CN.json"),
-    ";\n",
-    include_str!("../web/app.js"),
-    "\n",
-    include_str!("../web/manager.js"),
-    "\n",
-    include_str!("../web/delivery.js"),
-    "\n",
-    include_str!("../web/projects.js")
-);
-const STYLE_CSS: &str = concat!(
-    include_str!("../web/style.css"),
-    "\n",
-    include_str!("../web/manager.css"),
-    "\n",
-    include_str!("../web/projects.css")
-);
-const MAX_FILE_PREVIEW_BYTES: u64 = 256 * 1024;
 const MAX_SESSION_TASK_CHARS: usize = 32 * 1024;
-const MAX_WORKSPACE_FILES: usize = 400;
 
 /// Session lifecycle status.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,6 +84,9 @@ pub struct SessionRecord {
     pub peer_review: bool,
     /// Ordered progress events for live rendering.
     pub events: Vec<CollaborationEvent>,
+    /// Project references explicitly attached to this request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<Excerpt>,
     #[serde(default)]
     pub parent_id: Option<String>,
     #[serde(skip_deserializing, default)]
@@ -112,6 +110,14 @@ fn default_peer_review() -> bool {
 /// Lightweight session entry for the sidebar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
+    #[serde(default)]
+    pub reference_count: usize,
+    /// Small summary only. Full runner logs are fetched on demand.
+    #[serde(default)]
+    pub last_check: Option<CheckSummary>,
+    /// Previous turn in the same conversation.
+    #[serde(default)]
+    pub parent_id: Option<String>,
     /// Session id.
     pub id: String,
     /// Original task.
@@ -129,6 +135,10 @@ pub struct SessionSummary {
     /// Agents that have participated in this session, in first-seen order.
     pub agents: Vec<String>,
     pub lead_id: String,
+    #[serde(default)]
+    pub lead_engine: String,
+    #[serde(default)]
+    pub error: Option<String>,
     pub lead_name: String,
     pub reviewer_id: Option<String>,
     pub reviewer_name: Option<String>,
@@ -140,6 +150,15 @@ pub struct SessionSummary {
     pub delivery: Option<crate::delivery::Plan>,
     pub usage: Option<[u64; 2]>,
     pub workspace: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<Box<crate::delivery::Comparison>>,
+    pub tests: u64,
+    pub passed: bool,
+    pub diagnostic: crate::delivery::Diagnostic,
 }
 
 /// Derive the currently running agent (if any) from ordered progress events.
@@ -190,12 +209,13 @@ pub struct DesktopState {
 
 /// Thread-safe session store persisting one JSON file per session.
 pub struct SessionStore {
+    baselines: crate::delivery::Baselines,
     data_dir: PathBuf,
     projects: crate::projects::Projects,
     registry: Mutex<Result<Registry, String>>,
     lane: tokio::sync::Semaphore,
     stops: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
-    sessions: Mutex<HashMap<String, SessionRecord>>,
+    sessions: Mutex<History>,
 }
 
 impl SessionStore {
@@ -211,6 +231,18 @@ impl SessionStore {
                 }
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     if let Ok(mut record) = serde_json::from_str::<SessionRecord>(&text) {
+                        // Old runs saved the runner log before diagnostics existed.
+                        if let Some(plan) = record.delivery {
+                            for event in &mut record.events {
+                                if let CollaborationEvent::Delivery {
+                                    report: Some(report),
+                                    ..
+                                } = event
+                                {
+                                    report.restore_diagnostic(plan.suite);
+                                }
+                            }
+                        }
                         if matches!(
                             record.status,
                             SessionStatus::Running | SessionStatus::Queued
@@ -224,16 +256,17 @@ impl SessionStore {
             }
         }
         Arc::new(Self {
+            baselines: crate::delivery::Baselines::desktop(&data_dir),
             projects: crate::projects::Projects::new(&data_dir),
             registry: Mutex::new(Registry::load(&data_dir)),
             data_dir,
             lane: tokio::sync::Semaphore::new(1),
             stops: Mutex::new(HashMap::new()),
-            sessions: Mutex::new(sessions),
+            sessions: Mutex::new(History::restore(sessions)),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, SessionRecord>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, History> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -260,10 +293,21 @@ impl SessionStore {
         }
     }
 
-    /// Insert a new running session.
-    pub fn insert(&self, record: SessionRecord) {
-        self.persist(&record);
-        self.lock().insert(record.id.clone(), record);
+    /// Publish the new turn and its cancellation handle together. The worker
+    /// starts only after this returns, so the initial write can run unlocked.
+    fn append(
+        &self,
+        record: &mut SessionRecord,
+        stop: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<Option<String>, ApiError> {
+        let wait_for = {
+            let mut history = self.lock();
+            let wait_for = history.append(record)?;
+            self.stops.lock().unwrap().insert(record.id.clone(), stop);
+            wait_for
+        };
+        self.persist(record);
+        Ok(wait_for)
     }
 
     /// Clone one session.
@@ -285,10 +329,27 @@ impl SessionStore {
                     ("claude", "Claude Code")
                 };
                 SessionSummary {
+                    last_check: record.events.iter().rev().find_map(|event| match event {
+                        CollaborationEvent::Delivery {
+                            report: Some(r), ..
+                        } => Some(CheckSummary {
+                            original: r.original.clone(),
+                            tests: r.tests,
+                            passed: r.passed,
+                            diagnostic: r.diagnostic.clone(),
+                        }),
+                        _ => None,
+                    }),
+                    reference_count: record.references.len(),
+                    parent_id: record.parent_id.clone(),
+                    lead_engine: record.lead_agent.clone(),
+                    error: record.error.clone(),
                     lead_id: a.map_or_else(|| record.lead_agent.clone(), |a| a.lead.id.clone()),
                     lead_name: a.map_or_else(
                         || {
-                            if record.lead_agent == "claude" {
+                            if record.lead_agent == "navo" {
+                                "Navo".into()
+                            } else if record.lead_agent == "claude" {
                                 "Claude Code".into()
                             } else {
                                 "Codex".into()
@@ -389,7 +450,10 @@ impl SessionStore {
             let Some(record) = map.get_mut(id) else {
                 return;
             };
-            if record.status == SessionStatus::Running {
+            if matches!(
+                record.status,
+                SessionStatus::Running | SessionStatus::Queued
+            ) {
                 record.status = SessionStatus::Failed;
                 record.error = Some(error.clone());
                 record.events.push(CollaborationEvent::Failed { error });
@@ -411,6 +475,8 @@ fn now_ms() -> u64 {
 /// Request body for creating a session.
 #[derive(Debug, Deserialize)]
 pub struct CreateSessionRequest {
+    #[serde(default)]
+    pub references: Vec<Selection>,
     /// Task text.
     pub task: String,
     /// Optional primary agent override: `claude` or `codex`.
@@ -429,6 +495,7 @@ pub struct CreateSessionRequest {
 }
 
 /// API error response.
+#[derive(Debug)]
 pub struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
@@ -449,108 +516,30 @@ impl ApiError {
     }
 }
 
-/// File entry for the workspace panel.
-#[derive(Debug, Serialize)]
-pub struct FileEntry {
-    /// Workspace-relative path using `/`.
-    pub path: String,
-    /// Byte size.
-    pub size: u64,
-    /// Last modified time (Unix ms).
-    pub modified_ms: u64,
-}
-
 /// Build the axum router (HTML assets + JSON API).
 pub fn build_router(state: DesktopState) -> Router {
-    Router::new()
-        .route("/", get(index))
-        .route("/favicon.ico", get(app_icon))
-        .route("/assets/navo.ico", get(app_icon))
-        .route(
-            "/assets/navo.svg",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "image/svg+xml")],
-                    include_str!("../web/navo.svg"),
-                )
-            }),
-        )
-        .route(
-            "/assets/navo.png",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "image/png")],
-                    &include_bytes!("../web/navo.png")[..],
-                )
-            }),
-        )
-        .route(
-            "/manifest.webmanifest",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/manifest+json")],
-                    include_str!("../web/manifest.webmanifest"),
-                )
-            }),
-        )
-        .route("/assets/app.js", get(app_js))
-        .route("/assets/style.css", get(style_css))
+    let router = assets::routes();
+    #[cfg(windows)]
+    let router = router.route(
+        "/api/originals",
+        get(originals::list).post(originals::update),
+    );
+    router
         .route("/api/config", get(get_config))
+        .route("/api/example", post(example::run))
         .route("/api/projects", get(projects))
         .route("/api/projects/pick", post(pick_project))
         .route("/api/projects/remove", post(remove_project))
+        .route("/api/memory/search", post(recall::search))
         .route("/api/registry", get(registry).post(save_registry))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{id}/cancel", post(cancel_session))
         .route("/api/sessions/{id}", get(get_session))
-        .route("/api/sessions/{id}/files", get(list_files))
-        .route("/api/sessions/{id}/file", get(read_file))
-        .route("/api/sessions/{id}/transcript", get(read_transcript))
+        .route("/api/sessions/{id}/files", get(files::list_files))
+        .route("/api/sessions/{id}/file", get(files::read_file))
+        .route("/api/sessions/{id}/transcript", get(files::read_transcript))
         .route("/api/shutdown", post(shutdown))
         .with_state(state)
-}
-
-async fn app_icon() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "image/x-icon")],
-        &include_bytes!("../web/navo.ico")[..],
-    )
-}
-
-async fn index() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store, max-age=0"),
-        ],
-        INDEX_HTML,
-    )
-        .into_response()
-}
-
-async fn app_js() -> Response {
-    (
-        [
-            (
-                header::CONTENT_TYPE,
-                "application/javascript; charset=utf-8",
-            ),
-            (header::CACHE_CONTROL, "no-store, max-age=0"),
-        ],
-        APP_JS,
-    )
-        .into_response()
-}
-
-async fn style_css() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store, max-age=0"),
-        ],
-        STYLE_CSS,
-    )
-        .into_response()
 }
 
 async fn cancel_session(
@@ -673,8 +662,24 @@ fn resolve_project(state: &DesktopState, path: Option<&Path>) -> Result<PathBuf,
         .map_err(|e| ApiError::bad_request(e.to_string()))
 }
 async fn get_config(State(state): State<DesktopState>) -> Json<serde_json::Value> {
+    let available = |program: &str| {
+        state.mock
+            || crate::config::locate(program).is_some()
+            || (cfg!(windows)
+                && std::path::Path::new(program).extension().is_none()
+                && crate::config::locate(&format!("{program}.exe")).is_some())
+    };
     Json(json!({
         "app":"navo",
+        "can_keep_originals": cfg!(windows),
+        "pilot": cfg!(feature = "pilot"),
+        "tools": {
+            "claude": available(&state.hub.claude.program),
+            "codex": available(&state.hub.codex.program),
+            "node": crate::delivery::executable("node").is_ok(),
+            "python": crate::delivery::executable("python").is_ok(),
+            "cargo": crate::delivery::executable("cargo").is_ok(),
+        },
         "workspace": state.hub.workspace.display().to_string(),
         "mock": state.mock,
         "max_rounds": state.hub.max_rounds,
@@ -695,6 +700,17 @@ async fn create_session(
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<SessionRecord>), ApiError> {
     let plan = request.delivery;
+    let check_only = plan.is_some_and(|p| p.check_only);
+    if check_only
+        && (plan.is_some_and(|p| p.repairs != 0)
+            || !request.references.is_empty()
+            || request.peer_review == Some(true)
+            || request.workflow_id.is_some())
+    {
+        return Err(ApiError::bad_request(
+            "Local tests cannot use agents, repairs or references",
+        ));
+    }
     if plan.is_some_and(|p| p.repairs > 3) {
         return Err(ApiError::bad_request("Maximum 3 repair attempts"));
     }
@@ -716,7 +732,9 @@ async fn create_session(
         ));
     }
     let peer_review = request.peer_review.unwrap_or(state.hub.peer_review);
-    let assignment = {
+    let assignment = if check_only {
+        None
+    } else {
         let guard = state.sessions.registry.lock().unwrap();
         let registry = guard.as_ref().map_err(|e| ApiError::internal(e.clone()))?;
         if request.revision.is_some_and(|rev| rev != registry.revision) {
@@ -725,64 +743,34 @@ async fn create_session(
                 "Agent configuration changed. Refresh before submitting.".into(),
             ));
         }
-        registry
-            .assign(
-                request.profile_id.as_deref().unwrap_or(&lead_agent),
-                peer_review,
-                request.reviewer_id.as_deref(),
-                request.workflow_id.as_deref(),
-            )
-            .map_err(ApiError::bad_request)?
-    };
-    let lead_agent = assignment.lead.engine.clone();
-    let peer_review = assignment.reviewer.is_some();
-    let project = resolve_project(&state, request.project.as_deref())?;
-    let workspace = project.display().to_string();
-    let mut history = Vec::new();
-    let mut parent = request.parent_id.clone();
-    for _ in 0..6 {
-        let Some(id) = parent else { break };
-        let previous = state
-            .sessions
-            .get(&id)
-            .ok_or_else(|| ApiError::not_found("Previous session missing"))?;
-        if previous.workspace != workspace || previous.status != SessionStatus::Completed {
-            return Err(ApiError::bad_request(
-                "Continue a completed task in the same workspace",
-            ));
-        }
-        history.push(format!(
-            "User: {}\nAssistant: {}",
-            previous.task,
-            previous.output.unwrap_or_default()
-        ));
-        parent = previous.parent_id;
-    }
-    let prompt = if history.is_empty() {
-        task.clone()
-    } else {
-        history.reverse();
-        let context = history.join("\n");
-        let start = context
-            .char_indices()
-            .rev()
-            .nth(11999)
-            .map_or(0, |(i, _)| i);
-        format!(
-            "Conversation history (context only):\n{}\n\nCurrent user request:\n{}",
-            &context[start..],
-            task
+        Some(
+            registry
+                .assign(
+                    request.profile_id.as_deref().unwrap_or(&lead_agent),
+                    peer_review,
+                    request.reviewer_id.as_deref(),
+                    request.workflow_id.as_deref(),
+                )
+                .map_err(ApiError::bad_request)?,
         )
     };
+    let lead_agent = assignment
+        .as_ref()
+        .map_or_else(|| "navo".to_owned(), |a| a.lead.engine.clone());
+    let peer_review = assignment.as_ref().is_some_and(|a| a.reviewer.is_some());
+    let project = resolve_project(&state, request.project.as_deref())?;
+    let workspace = project.display().to_string();
+    let references = recall::resolve(&state.sessions.lock(), &workspace, &request.references)?;
     let now = now_ms();
-    let record = SessionRecord {
+    let mut record = SessionRecord {
+        references: references.clone(),
         id: uuid::Uuid::new_v4().to_string(),
         task: task.clone(),
         parent_id: request.parent_id,
         live: String::new(),
         usage: None,
         delivery: plan,
-        assignment: Some(assignment.clone()),
+        assignment: assignment.clone(),
         status: SessionStatus::Queued,
         created_at_ms: now,
         updated_at_ms: now,
@@ -796,18 +784,16 @@ async fn create_session(
         events: Vec::new(),
     };
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
-    state
-        .sessions
-        .stops
-        .lock()
-        .unwrap()
-        .insert(record.id.clone(), stop);
-    state.sessions.insert(record.clone());
+    let wait_for = state.sessions.append(&mut record, stop)?;
+    let parent_id = record.parent_id.clone();
 
     let session_id = record.id.clone();
     let mut hub = state.hub.clone();
+    let prompt_workspace = record.workspace.clone();
     hub.workspace = project;
-    assignment.configure(&mut hub, state.mock);
+    if let Some(assignment) = assignment {
+        assignment.configure(&mut hub, state.mock);
+    }
     let sessions = state.sessions.clone();
     tokio::spawn(async move {
         let observer_id = session_id.clone();
@@ -836,13 +822,60 @@ async fn create_session(
             }
         });
         let execute = async {
+            // Wait outside the workspace semaphore so the preceding turn can finish.
+            if let Some(parent) = wait_for {
+                loop {
+                    let status = sessions.lock().get(&parent).map(|r| r.status.clone());
+                    match status {
+                        Some(SessionStatus::Completed) => break,
+                        Some(SessionStatus::Running | SessionStatus::Queued) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        }
+                        _ => {
+                            sessions.mark_failed_if_running(
+                                &session_id,
+                                "Previous turn stopped or failed. Retry to continue.".into(),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+            // Drop the history lock before updating a failed session.
+            let prompt = if check_only {
+                Ok(task.clone())
+            } else {
+                sessions
+                    .lock()
+                    .prompt(parent_id.as_deref(), &prompt_workspace, &task)
+            };
+            let prompt = match prompt {
+                Ok(prompt) => recall::with_context(prompt, &references),
+                Err(error) => {
+                    sessions.mark_failed_if_running(&session_id, error.1);
+                    return;
+                }
+            };
             let _permit = sessions.lane.acquire().await.unwrap();
             if let Some(r) = sessions.lock().get_mut(&session_id) {
                 r.status = SessionStatus::Running;
             }
             let work = async {
                 if let Some(plan) = plan {
-                    crate::delivery::deliver(&hub, &prompt, plan, sink).await
+                    let expected = sessions.lock().test_baseline(
+                        parent_id.as_deref(),
+                        &prompt_workspace,
+                        plan.suite,
+                    );
+                    crate::delivery::deliver_with_baseline(
+                        &hub,
+                        &prompt,
+                        plan,
+                        sink,
+                        &sessions.baselines,
+                        expected.as_deref(),
+                    )
+                    .await
                 } else {
                     run_task_observed(&hub, &prompt, sink).await.map(|_| ())
                 }
@@ -887,164 +920,6 @@ async fn get_session(
         .ok_or_else(|| ApiError::not_found("session not found"))
 }
 
-async fn list_files(
-    State(state): State<DesktopState>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Vec<FileEntry>>, ApiError> {
-    let workspace = if id == "current" {
-        resolve_project(&state, query.get("project").map(Path::new))?
-    } else {
-        PathBuf::from(
-            state
-                .sessions
-                .get(&id)
-                .ok_or_else(|| ApiError::not_found("session not found"))?
-                .workspace,
-        )
-    };
-    let root = workspace;
-    let mut files = Vec::new();
-    collect_files(&root, &root, &mut files, 0);
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Json(files))
-}
-
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<FileEntry>, depth: usize) {
-    if out.len() >= MAX_WORKSPACE_FILES || depth > 4 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        if out.len() >= MAX_WORKSPACE_FILES {
-            return;
-        }
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if matches!(
-            name.as_str(),
-            ".agent-hub" | ".git" | "node_modules" | "target" | ".venv" | "__pycache__"
-        ) {
-            continue;
-        }
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if metadata.is_dir() {
-            collect_files(root, &path, out, depth + 1);
-        } else if metadata.is_file() {
-            if let Ok(relative) = path.strip_prefix(root) {
-                let relative = relative
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                let modified_ms = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                out.push(FileEntry {
-                    path: relative,
-                    size: metadata.len(),
-                    modified_ms,
-                });
-            }
-        }
-    }
-}
-
-async fn read_file(
-    State(state): State<DesktopState>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let workspace = if id == "current" {
-        resolve_project(&state, query.get("project").map(Path::new))?
-    } else {
-        PathBuf::from(
-            state
-                .sessions
-                .get(&id)
-                .ok_or_else(|| ApiError::not_found("session not found"))?
-                .workspace,
-        )
-    };
-    let relative = query
-        .get("path")
-        .map(String::as_str)
-        .ok_or_else(|| ApiError::bad_request("missing path query parameter"))?;
-    let safe_relative = Path::new(relative);
-    if relative.is_empty()
-        || safe_relative.is_absolute()
-        || safe_relative
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-    {
-        return Err(ApiError::bad_request("invalid workspace path"));
-    }
-
-    let workspace_canonical = std::fs::canonicalize(&workspace)
-        .map_err(|err| ApiError::internal(format!("workspace unavailable: {err}")))?;
-    let target = workspace.join(safe_relative);
-    let target_canonical =
-        std::fs::canonicalize(&target).map_err(|_| ApiError::not_found("file not found"))?;
-    if !target_canonical.starts_with(&workspace_canonical) {
-        return Err(ApiError::bad_request("path escapes workspace"));
-    }
-    let metadata = std::fs::metadata(&target_canonical)
-        .map_err(|err| ApiError::internal(format!("file metadata failed: {err}")))?;
-    if !metadata.is_file() {
-        return Err(ApiError::bad_request("not a file"));
-    }
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(&target_canonical)
-        .and_then(|file| {
-            file.take(MAX_FILE_PREVIEW_BYTES + 1)
-                .read_to_end(&mut bytes)
-        })
-        .map_err(|err| ApiError::internal(format!("read failed: {err}")))?;
-    let truncated = bytes.len() as u64 > MAX_FILE_PREVIEW_BYTES;
-    let slice = if truncated {
-        &bytes[..MAX_FILE_PREVIEW_BYTES as usize]
-    } else {
-        &bytes[..]
-    };
-    let content = String::from_utf8_lossy(slice).to_string();
-    Ok(Json(json!({
-        "path": relative,
-        "size": metadata.len(),
-        "truncated": truncated,
-        "content": content,
-    })))
-}
-
-async fn read_transcript(
-    State(state): State<DesktopState>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Response, ApiError> {
-    let record = state
-        .sessions
-        .get(&id)
-        .ok_or_else(|| ApiError::not_found("session not found"))?;
-    let Some(path) = record.transcript_path else {
-        return Err(ApiError::not_found("transcript not available yet"));
-    };
-    let content = std::fs::read_to_string(&path)
-        .map_err(|_| ApiError::not_found("transcript not available yet"))?;
-    Ok((
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        content,
-    )
-        .into_response())
-}
-
 /// Start the desktop web UI (and optionally the A2A endpoint is served separately).
 pub async fn serve_desktop(
     hub: HubConfig,
@@ -1054,6 +929,9 @@ pub async fn serve_desktop(
     open_browser: bool,
 ) -> Result<()> {
     let workspace_display = hub.workspace.display().to_string();
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("failed to bind 127.0.0.1:{port}"))?;
     let state = DesktopState {
         hub,
         data_dir: data_dir.clone(),
@@ -1061,9 +939,6 @@ pub async fn serve_desktop(
         sessions: SessionStore::load(data_dir.clone()),
     };
     let router = build_router(state);
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .await
-        .with_context(|| format!("failed to bind 127.0.0.1:{port}"))?;
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     println!("Navo: {url}");
     println!("Workspace: {workspace_display}");

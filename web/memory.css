@@ -1,0 +1,237 @@
+/* Keep the source trail visible without expanding long messages. */
+#memory,
+.sourceCount,
+.by .handoff {
+  color: #a9c8ff;
+  font-size: 12px;
+  gap: 6px;
+  white-space: nowrap;
+}
+#memory {
+  background: #759cff12;
+  padding: 6px 9px;
+}
+#memory:hover,
+.sourceCount:hover,
+.handoff:hover {
+  background: #729cff24;
+  color: #e0ecff;
+}
+.by .handoff + button {
+  margin-left: 0;
+}
+.sourceCount {
+  margin: -12px 0 12px auto;
+  padding: 3px 7px;
+}
+#references {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.sourceChip {
+  display: flex;
+  min-width: 0;
+  max-width: 55%;
+  border: 1px solid #80a8fa3b;
+  background: #202e48;
+  border-radius: 9px;
+}
+.sourceChip button {
+  font-size: 12px;
+  padding: 6px;
+  color: #b5ccff;
+}
+.sourceTitle {
+  min-width: 0;
+}
+.sourceTitle span,
+#recallProject {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#recall[open] {
+  display: flex;
+  flex-direction: column;
+  color: var(--fg);
+  width: min(660px, 94vw);
+  max-height: min(740px, 88dvh);
+  box-shadow: 0 25px 120px #0009;
+  background: linear-gradient(145deg, #171f31, #10141f 55%);
+}
+#recall header {
+  padding: 0 18px;
+  border-bottom: 0;
+  gap: 10px;
+}
+#recallTitle {
+  font-size: 16px;
+  flex: none;
+}
+#recallClose {
+  margin-left: auto;
+}
+.memoryMark {
+  display: grid;
+  place-items: center;
+  color: #a2c9ff;
+  background: #30497177;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  flex: none;
+}
+#recallSearch {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid #35415f;
+  background: #0b101d;
+  border-radius: 11px;
+  padding: 11px 14px;
+  margin: 0 18px;
+  color: var(--muted);
+}
+#recallSearch:focus-within {
+  border-color: #7298e3;
+  box-shadow: 0 0 0 2px #709eff20;
+}
+#recallQuery {
+  min-width: 0;
+  flex: 1;
+  color: var(--fg);
+}
+#recallStatus,
+#recallFooter {
+  font-size: 12px;
+  color: #aebad1;
+  padding: 12px 20px;
+}
+#recallStatus:empty,
+#recallFooter:empty {
+  display: none;
+}
+#recallList {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 18px;
+}
+.memoryCard {
+  background: #ffffff04;
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  padding: 10px 15px 13px;
+  margin-bottom: 12px;
+}
+.memoryCard:hover {
+  border-color: #50658b;
+}
+.memoryHead,
+.memoryHead span,
+#recallFooter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.memoryHead {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 7px;
+  flex-wrap: wrap;
+}
+.memoryHead span:first-child {
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.memoryHead button {
+  margin-left: auto;
+  color: #accfff;
+  background: #799bff16;
+  padding: 4px 11px;
+}
+.memoryHead button:hover {
+  background: #799bff34;
+}
+.memoryCard details {
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.memoryCard summary {
+  font-size: 14px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+  color: #e3ebff;
+}
+.memoryCard summary::marker {
+  color: #8ca5ce;
+}
+.memoryPreview,
+.memoryBody {
+  font-size: 13px;
+  line-height: 1.65;
+  margin: 7px 0 0;
+  color: #abb9d2;
+  overflow-wrap: anywhere;
+}
+.memoryPreview {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.memoryCard details[open] + p {
+  display: none;
+}
+.memoryBody {
+  white-space: pre-wrap;
+  color: #c7d3e7;
+  user-select: text;
+}
+#recallFooter {
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  padding: 14px 18px;
+}
+#recallFooter select {
+  appearance: auto;
+  background: #121a2a;
+  border: 1px solid #3a4662;
+  padding: 8px;
+  border-radius: 8px;
+  max-width: 55%;
+}
+.startHandoff {
+  background: #98bbff;
+  color: #0c1c39;
+  font-weight: 600;
+  padding: 9px 16px;
+  font-size: 13px;
+}
+.startHandoff:hover {
+  background: #b2cdff;
+  color: #0c1c39;
+}
+@media (max-width: 600px) {
+  #memory span {
+    display: none;
+  }
+  article .by {
+    flex-wrap: wrap;
+    gap: 4px;
+    font-size: 13px;
+  }
+  .by button {
+    padding: 5px;
+  }
+  #recall header {
+    padding: 0 12px;
+  }
+  #recallList {
+    padding: 0 10px;
+  }
+  .memoryCard {
+    padding: 10px;
+  }
+}

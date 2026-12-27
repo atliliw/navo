@@ -49,7 +49,7 @@ fn write_workspace_file(name: &str, content: &str) -> Result<()> {
 pub fn run_mock(role: &str, scenario: &str, prompt: &str) -> Result<()> {
     // The mock changes a real fixture on repair, never a test runner result.
     if scenario == "collab" {
-        match prompt.lines().nth(3) {
+        match prompt.lines().next() {
             Some("Verified delivery / implement") => {
                 write_workspace_file("mock-delivery.txt", "candidate")?;
                 println!("FINAL: Initial mock implementation");
@@ -68,6 +68,15 @@ pub fn run_mock(role: &str, scenario: &str, prompt: &str) -> Result<()> {
         }
     }
     match scenario {
+        "chat" => {
+            if prompt.contains("Inbox messages")
+                || prompt.contains("FINAL:")
+                || !prompt.ends_with("hello")
+            {
+                bail!("Unexpected chat prompt");
+            }
+            println!("Hello!\nThe literal protocol example is FINAL: text.\nWAIT");
+        }
         "request-changes" => {
             println!("FINAL: REVISE\nMissing edge case");
         }
@@ -75,12 +84,12 @@ pub fn run_mock(role: &str, scenario: &str, prompt: &str) -> Result<()> {
         "collab" => match role {
             "claude" => {
                 let lower = prompt.to_ascii_lowercase();
-                if lower.contains("single-agent mode") {
+                if std::env::var("AGENT_HUB_PEER_ENABLED").as_deref() == Ok("0") {
                     write_workspace_file(
                         "claude_final.txt",
                         "Claude Code finished the task in single-agent mode.\n",
                     )?;
-                    println!("FINAL: Claude Code completed the task alone");
+                    println!("Claude Code completed the task alone");
                 } else if lower.contains("approved: plan reviewed") {
                     write_workspace_file(
                         "claude_final.txt",
@@ -95,12 +104,12 @@ pub fn run_mock(role: &str, scenario: &str, prompt: &str) -> Result<()> {
             }
             "codex" => {
                 let lower = prompt.to_ascii_lowercase();
-                if lower.contains("single-agent mode") {
+                if std::env::var("AGENT_HUB_PEER_ENABLED").as_deref() == Ok("0") {
                     write_workspace_file(
                         "review.txt",
                         "codex completed the task in single-agent mode\n",
                     )?;
-                    println!("FINAL: Codex completed the task alone");
+                    println!("Codex completed the task alone");
                 } else if lower.contains("claude code completed") {
                     println!("FINAL: Codex summarized the task after Claude Code review");
                 } else {

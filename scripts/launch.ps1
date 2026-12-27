@@ -1,4 +1,29 @@
 $ErrorActionPreference = 'Stop'
+
+function Test-NavoBuildRequired {
+    param([string]$Root, [string]$Executable)
+
+    if (!(Test-Path -LiteralPath $Executable -PathType Leaf)) { return $true }
+    # Let Cargo check normal development builds. After cache cleanup, avoid
+    # restoring the entire dependency tree just to open an unchanged app.
+    if (Test-Path -LiteralPath (Join-Path $Root 'target\debug\deps')) { return $true }
+
+    $built = (Get-Item -LiteralPath $Executable).LastWriteTimeUtc
+    # The web UI is embedded in the binary. Directory times catch deletions.
+    foreach ($name in @('Cargo.toml', 'Cargo.lock', 'build.rs', 'rust-toolchain.toml', '.cargo', 'src', 'web')) {
+        $path = Join-Path $Root $name
+        if (!(Test-Path -LiteralPath $path)) { return $true }
+        $item = Get-Item -LiteralPath $path -Force
+        if ($item.LastWriteTimeUtc -gt $built) { return $true }
+        if ($item.PSIsContainer) {
+            foreach ($child in (Get-ChildItem -LiteralPath $path -Recurse -Force)) {
+                if ($child.LastWriteTimeUtc -gt $built) { return $true }
+            }
+        }
+    }
+    return $false
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 $ws = Join-Path $root 'workspace'
@@ -14,8 +39,10 @@ if ($listener) {
     $config = Invoke-RestMethod 'http://127.0.0.1:8090/api/config' -TimeoutSec 3
     if ($config.app -ne 'navo' -or $config.workspace -ne $ws -or $config.mock) { throw 'Another workspace or mode is running on port 8090.' }
 } else {
-    & cargo build --locked --target-dir target --quiet
-    if ($LASTEXITCODE -ne 0 -or !(Test-Path $exe)) { throw 'Navo build failed.' }
+    if (Test-NavoBuildRequired -Root $root -Executable $exe) {
+        & cargo build --locked --target-dir target --quiet
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path $exe)) { throw 'Navo build failed.' }
+    }
     $server = Start-Process -FilePath $exe -ArgumentList @('serve','--workspace',('"{0}"' -f $ws),'--port','8090','--no-open') -WorkingDirectory $root -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -PassThru
     $ready = $false
     for ($i = 0; $i -lt 120; $i++) {

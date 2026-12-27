@@ -30,7 +30,7 @@ The initial acceptance plan called for `cargo test -p lc-agent-hub`, a mock A2A 
 
 ## Desktop implementation
 
-The delivered project is a standalone application named `navo`. It uses path dependencies on LangChainRust. Run `cargo test` from the project root.
+The delivered project is a standalone application named `navo`. It uses a pinned Git revision of LangChainRust. Run `cargo test` from the project root.
 
 - `navo serve` starts a loopback-only desktop interface on port 8090 by default. Use `--port` to change the port or `--no-open` to suppress browser launch.
 - The sidebar groups conversations by project. The central timeline shows turns, messages, and results. The file drawer opens previews and transcripts.

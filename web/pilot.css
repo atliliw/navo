@@ -1,0 +1,80 @@
+#pilot {
+  margin-left: auto;
+  color: var(--sky);
+  font-size: 13px;
+  white-space: nowrap;
+}
+#pilot:not([hidden]) + #lang {
+  margin-left: 0;
+}
+#pilotDialog {
+  width: min(560px, 94vw);
+  max-height: 90dvh;
+  overflow: auto;
+  color: var(--fg);
+}
+#pilotClose {
+  margin-left: auto;
+}
+#pilotBody {
+  padding: 20px 24px 26px;
+}
+#pilotBody p {
+  color: #bdc7dc;
+  line-height: 1.6;
+  font-size: 13px;
+}
+#pilotBody label {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+#pilotBody select {
+  appearance: auto;
+  background: #192339;
+  border: 1px solid #354967;
+  border-radius: 9px;
+  padding: 9px;
+}
+#pilotBody summary {
+  color: var(--sky);
+  cursor: pointer;
+}
+#pilotBody pre {
+  font-size: 12px;
+  background: #090f1b;
+  border-radius: 10px;
+  padding: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.trialFacts,
+.trialActions {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.trialFacts > div {
+  flex: 1;
+  border-radius: 12px;
+  background: #1a243b;
+  padding: 14px;
+}
+.trialFacts small {
+  color: #adc4ea;
+}
+.trialFacts b {
+  display: block;
+  font-size: 19px;
+  margin-top: 4px;
+}
+#pilotBody button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+@media (max-width: 540px) {
+  #pilot {
+    padding: 3px;
+    font-size: 11px;
+  }
+}
