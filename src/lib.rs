@@ -9,11 +9,13 @@
 pub mod agent;
 pub mod app;
 pub mod config;
+pub mod connections;
 pub mod delivery;
 pub mod mailbox;
 pub mod mock_agent;
 pub mod orchestrator;
 mod projects;
+pub mod providers;
 pub mod registry;
 pub mod routing;
 mod runtime;

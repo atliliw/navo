@@ -77,6 +77,7 @@ function activateProject(path) {
   );
   picker.title = el('path').title = el('path').textContent = path;
   el('query').placeholder = t('Search projects and chats');
+  if (typeof ensureProjectPolicy === 'function') ensureProjectPolicy(path);
 }
 function expandFolder(path) {
   closed.delete('projects');

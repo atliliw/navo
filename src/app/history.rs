@@ -128,6 +128,12 @@ impl History {
     /// Resolve even a stale selection to the latest turn in constant time.
     /// The caller waits only for an unfinished predecessor. An explicit retry
     /// after a failure is allowed to proceed immediately.
+    ///
+    /// Handoff children (records with an explicit purpose) are stricter: their
+    /// preview is bound to one exact parent, so a stale parent must be rejected
+    /// atomically before any thread state changes. Otherwise a second diagnosis
+    /// or repair could attach to an old parent and lose the newer handoff's
+    /// budget accounting.
     pub(super) fn append(
         &mut self,
         record: &mut SessionRecord,
@@ -142,6 +148,11 @@ impl History {
             if latest.workspace != record.workspace {
                 return Err(ApiError::bad_request(
                     "Continue a task in the same workspace",
+                ));
+            }
+            if record.purpose.is_some() && latest.id.as_str() != id.as_str() {
+                return Err(ApiError::conflict(
+                    "Handoff parent is no longer the latest session. Generate a new preview.",
                 ));
             }
             if matches!(
@@ -345,6 +356,55 @@ mod tests {
         assert_eq!(history.prompt(Some("second"), "ws", "now").unwrap(),
             "Conversation history (context only):\nUser: first\nAssistant: reply-first\nUser: second\nAssistant: reply-second\n\nCurrent user request:\nnow");
         assert!(history.prompt(Some("second"), "other", "now").is_err());
+    }
+
+    fn handoff(id: &str, parent: &str, purpose: &str) -> SessionRecord {
+        let mut record = turn(id, Some(parent), "ws");
+        record.purpose = Some(purpose.into());
+        record
+    }
+
+    #[test]
+    fn stale_explicit_handoffs_are_rejected_without_mutating_thread_state() {
+        let mut history = History::default();
+        history.append(&mut turn("failed", None, "ws")).unwrap();
+        let mut diagnosis = handoff("diagnosis", "failed", "diagnose");
+        history.append(&mut diagnosis).unwrap();
+        assert_eq!(diagnosis.parent_id.as_deref(), Some("failed"));
+
+        // A second diagnosis or a repair bound to the old failed session is
+        // stale now that the diagnosis is the current tail.
+        let mut stale = handoff("repeat", "failed", "diagnose");
+        let original_parent = stale.parent_id.clone();
+        let error = history.append(&mut stale).unwrap_err();
+        assert_eq!(error.0, axum::http::StatusCode::CONFLICT);
+        assert!(history.get("repeat").is_none());
+        assert_eq!(stale.parent_id, original_parent);
+        let mut stale_repair = handoff("stale-repair", "failed", "repair");
+        let error = history.append(&mut stale_repair).unwrap_err();
+        assert_eq!(error.0, axum::http::StatusCode::CONFLICT);
+        assert!(history.get("stale-repair").is_none());
+
+        // The tail is still the diagnosis child, so only an append pointing at
+        // it succeeds and no rejected record remains in the thread.
+        let mut repair = handoff("repair", "diagnosis", "repair");
+        history.append(&mut repair).unwrap();
+        assert_eq!(repair.parent_id.as_deref(), Some("diagnosis"));
+        let mut follow_up = turn("follow-up", Some("repair"), "ws");
+        history.append(&mut follow_up).unwrap();
+        assert_eq!(follow_up.parent_id.as_deref(), Some("repair"));
+    }
+
+    #[test]
+    fn ordinary_chat_still_resolves_a_stale_parent_to_the_current_tail() {
+        let mut history = History::default();
+        history.append(&mut turn("first", None, "ws")).unwrap();
+        history
+            .append(&mut turn("second", Some("first"), "ws"))
+            .unwrap();
+        let mut stale_chat = turn("chat", Some("first"), "ws");
+        history.append(&mut stale_chat).unwrap();
+        assert_eq!(stale_chat.parent_id.as_deref(), Some("second"));
     }
 
     #[test]

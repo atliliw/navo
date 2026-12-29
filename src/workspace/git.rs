@@ -636,6 +636,107 @@ pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
+/// True only for an ordinary absolute Windows drive path such as `C:\repo`.
+///
+/// UNC paths (`\\server\share`), device namespaces (`\\?\Volume{...}`,
+/// `\\?\GLOBALROOT\...`, `\\.\...`) and drive-relative paths are rejected so
+/// caller-supplied paths never trigger a network or device lookup.
+#[cfg(windows)]
+fn is_ordinary_disk_path(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.len() >= 3
+        && matches!(wide[0], 0x41..=0x5A | 0x61..=0x7A) // A-Z or a-z
+        && wide[1] == b':' as u16
+        && (wide[2] == b'\\' as u16 || wide[2] == b'/' as u16)
+}
+
+/// Normalize a path to a stable identity without following symbolic links or
+/// directory junctions and without probing unregistered paths.
+///
+/// On Windows the verbatim `\\?\` prefix is removed. Only ordinary absolute
+/// drive paths are checked with `GetLongPathNameW` to expand 8.3 short
+/// components; UNC and device paths are kept lexically so comparison never
+/// contacts a network share or device. Missing paths keep their recorded text
+/// so history for removed projects is preserved and never merged with a
+/// different directory. Other platforms compare paths lexically so project
+/// authorization never resolves symlinks or probes the filesystem.
+pub(crate) fn stable_path_identity(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let stripped = strip_verbatim_prefix(path.to_path_buf());
+        if !is_ordinary_disk_path(&stripped) {
+            return stripped;
+        }
+        windows_long_path(&stripped).unwrap_or(stripped)
+    }
+    #[cfg(not(windows))]
+    {
+        strip_verbatim_prefix(path.to_path_buf())
+    }
+}
+
+#[cfg(windows)]
+fn windows_long_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+
+    let mut input: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| {
+            if unit == b'/' as u16 {
+                b'\\' as u16
+            } else {
+                unit
+            }
+        })
+        .collect();
+    if input.is_empty() || input.contains(&0) {
+        return None;
+    }
+    input.push(0);
+    let mut capacity = input.len().saturating_add(260).max(512);
+    loop {
+        let mut buffer = vec![0u16; capacity];
+        // SAFETY: `input` is NUL-terminated and `buffer` is writable for
+        // `capacity` UTF-16 units.
+        let written =
+            unsafe { GetLongPathNameW(input.as_ptr(), buffer.as_mut_ptr(), capacity as u32) };
+        if written == 0 {
+            return None;
+        }
+        let written = written as usize;
+        if written < capacity {
+            buffer.truncate(written);
+            let resolved = PathBuf::from(OsString::from_wide(&buffer));
+            return Some(strip_verbatim_prefix(resolved));
+        }
+        capacity = written.saturating_add(1);
+        if capacity > 32_768 {
+            return None;
+        }
+    }
+}
+
+/// Compare paths using [`stable_path_identity`] without resolving symbolic
+/// links or directory junctions. Windows comparisons ignore case and
+/// separator differences.
+pub(crate) fn same_stable_path(left: &Path, right: &Path) -> bool {
+    let left = stable_path_identity(left);
+    let right = stable_path_identity(right);
+    #[cfg(windows)]
+    {
+        windows_path_key(&left) == windows_path_key(&right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 fn path_exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
@@ -905,5 +1006,95 @@ mod tests {
         assert!(remove_worktree(&info.root, &execution_arg).unwrap());
         assert!(!worktree_registered(&info.root, &execution).unwrap());
         assert!(!execution.exists());
+    }
+
+    #[cfg(windows)]
+    fn short_path(path: &Path) -> Option<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let mut input: Vec<u16> = path.as_os_str().encode_wide().collect();
+        input.push(0);
+        let mut buffer = vec![0u16; 32_768];
+        // SAFETY: `input` is NUL-terminated and `buffer` is writable.
+        let written =
+            unsafe { GetShortPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+        if written == 0 || written as usize >= buffer.len() {
+            return None;
+        }
+        buffer.truncate(written as usize);
+        Some(PathBuf::from(OsString::from_wide(&buffer)))
+    }
+
+    #[test]
+    fn stable_identity_expands_aliases_and_preserves_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = stable_path_identity(dir.path());
+        let project = root.join("Navo Long Project Folder");
+        let other = root.join("Navo Long Project Folder Other");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let identity = stable_path_identity(&project);
+        assert_eq!(stable_path_identity(&identity), identity);
+        assert!(!identity.to_string_lossy().starts_with(r"\\?\"));
+        assert!(same_stable_path(&project, &identity));
+        assert_ne!(identity, stable_path_identity(&other));
+        #[cfg(windows)]
+        let short = short_path(&project);
+        #[cfg(windows)]
+        if let Some(short) = short {
+            if short != project {
+                assert_eq!(stable_path_identity(&short), identity);
+                assert!(same_stable_path(&short, &project));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let slashes = PathBuf::from(project.display().to_string().replace('\\', "/"));
+            assert_eq!(stable_path_identity(&slashes), identity);
+            let verbatim = verbatim_path(&project);
+            assert_eq!(stable_path_identity(&verbatim), identity);
+        }
+        // Missing directories keep their recorded text (minus any verbatim
+        // prefix) instead of being collapsed into another path.
+        let missing = root.join("removed project");
+        assert_eq!(stable_path_identity(&missing), missing);
+        #[cfg(windows)]
+        assert_eq!(stable_path_identity(&verbatim_path(&missing)), missing);
+    }
+
+    #[test]
+    fn stable_identity_keeps_unc_device_and_non_windows_paths_lexical() {
+        #[cfg(windows)]
+        {
+            let unc = PathBuf::from(r"\\server\share\Project");
+            assert_eq!(stable_path_identity(&unc), unc);
+            assert!(same_stable_path(
+                Path::new(r"\\Server\Share\Project"),
+                Path::new(r"\\server\share\project")
+            ));
+            assert_eq!(
+                stable_path_identity(Path::new(r"\\?\UNC\server\share\Project")),
+                unc
+            );
+            let volume = PathBuf::from(r"\\?\Volume{abc}\Project");
+            assert_eq!(stable_path_identity(&volume), volume);
+            let global = PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolume1\Project");
+            assert_eq!(stable_path_identity(&global), global);
+            let dot_device = PathBuf::from(r"\\.\C:\Project");
+            assert_eq!(stable_path_identity(&dot_device), dot_device);
+        }
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("real project");
+            let link = dir.path().join("linked project");
+            fs::create_dir_all(&real).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(stable_path_identity(&link), PathBuf::from(&link));
+            assert_eq!(stable_path_identity(&real), PathBuf::from(&real));
+            assert!(!same_stable_path(&link, &real));
+        }
     }
 }

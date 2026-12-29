@@ -22,6 +22,8 @@ const icons = {
   file: 'M5 2h9l5 5v15H5zM14 2v6h5',
   claude: 'M12 1v22M1 12h22M4 4l16 16M4 20L20 4M8 2l8 20M2 8l20 8M2 16l20-8M8 22l8-20',
   codex: 'M12 2l10 6v9l-10 5-10-5V8zM7 10l3 3-3 3m6-1h4',
+  api: 'M8 3v4M16 3v4M8 17v4M16 17v4M3 8h4M3 16h4M17 8h4M17 16h4M7 7h10v10H7z',
+  connections: 'M8 3v4M16 3v4M8 17v4M16 17v4M3 8h4M3 16h4M17 8h4M17 16h4M7 7h10v10H7z',
 };
 const icon = (name, size = 17) =>
   '<svg aria-hidden="true" width="' +
@@ -66,7 +68,19 @@ const label = (s) =>
     }[s],
   );
 const active = (r) => r && ['queued', 'running'].includes(r.status);
-const agent = (a) => (a === 'claude' ? 'Claude Code' : 'Codex');
+const agent = (a) => {
+  const name =
+    typeof profileEngineName === 'function'
+      ? profileEngineName(a)
+      : a === 'claude'
+        ? 'Claude Code'
+        : a === 'codex'
+          ? 'Codex'
+          : a === 'api'
+            ? 'Custom API'
+            : a || '';
+  return a === 'api' ? t(name) : name;
+};
 function node(tag, text, cls, parent) {
   const n = document.createElement(tag);
   n.textContent = text || '';
@@ -80,16 +94,17 @@ function warn(e) {
   clearTimeout(timer);
   timer = setTimeout(() => (el('toast').hidden = true), 4200);
 }
-async function api(path, body) {
+async function api(path, body, method) {
+  const verb = method || (body !== undefined ? 'POST' : 'GET');
   const r = await fetch(
     '/api/' + path,
-    body
-      ? {
-          method: 'POST',
+    verb === 'GET'
+      ? { cache: 'no-store' }
+      : {
+          method: verb,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        }
-      : { cache: 'no-store' },
+          body: JSON.stringify(body ?? {}),
+        },
   );
   if (r.status === 202) return;
   const data = await r.json();
@@ -109,8 +124,9 @@ function connection(ok) {
     : t('Disconnected');
 }
 function preferences() {
-  const engine = profile(lead.value)?.engine || 'claude',
-    a = profile(lead.value)?.name || agent(engine),
+  const leadProfile = profile(lead.value),
+    engine = leadProfile?.engine || 'claude',
+    a = leadProfile?.name || agent(engine),
     b = profile(reviewer.value)?.name || '—';
   el('leadIcon').innerHTML = icon(engine);
   el('leadIcon').className = engine;
@@ -118,22 +134,39 @@ function preferences() {
     peer.checked ? '{lead} leads · {peer} reviews' : '{lead} works independently',
     { lead: a, peer: b },
   );
+  if (
+    peer.checked &&
+    typeof sameModelReview === 'function' &&
+    sameModelReview(leadProfile, profile(reviewer.value), apiConnections)
+  ) {
+    el('sub').textContent +=
+      ' · ' + t('Same connection and model: not an independent model check.');
+  }
   const issue = teamIssue();
   if (issue) el('sub').textContent = issue;
   const planProblem = typeof planIssue === 'function' ? planIssue() : '';
   el('send').disabled = busy || !config || !!issue || !!planProblem;
+  if (typeof renderApiNotice === 'function') renderApiNotice();
   if (typeof renderPlan === 'function') renderPlan();
 }
 function teamIssue() {
+  if (!config) return '';
   const required = [lead.value, peer.checked && reviewer.value].filter(Boolean);
-  const missing = required
-    .map((id) => profile(id)?.engine)
-    .find((key) => config?.tools?.[key] === false);
-  return missing
-    ? format('{name} CLI not found. Install it on PATH and restart Navo, or switch agents.', {
-        name: agent(missing),
-      })
-    : '';
+  for (const id of required) {
+    const person = profile(id);
+    if (!person || !person.enabled) return t('Enable matching agents first');
+    if (isApiProfile(person)) {
+      const issue = apiProfileIssue(person);
+      if (issue) return t(apiProfileIssueMessage(issue));
+      continue;
+    }
+    if (config.tools?.[person.engine] === false)
+      return format(
+        '{name} CLI not found. Install it on PATH and restart Navo, or choose a custom API agent.',
+        { name: agent(person.engine) },
+      );
+  }
+  return '';
 }
 function translate() {
   renderReferences();
@@ -185,6 +218,7 @@ function translate() {
   paint(true);
   if (typeof updateOrdinaryWarning === 'function') updateOrdinaryWarning();
   if (typeof renderPlan === 'function') renderPlan();
+  if (typeof renderPolicyBar === 'function') renderPolicyBar();
   if (typeof renderChangesDialog === 'function' && el('changesDialog')?.open) renderChangesDialog();
 }
 // Navigation and submission advance this token before waiting on the server.
@@ -207,6 +241,7 @@ function saveDraft() {
       limits: typeof planLimitValues === 'function' ? planLimitValues() : null,
       baselineReset: !!el('baselineReset')?.checked,
       handoff: typeof pendingHandoff !== 'undefined' ? pendingHandoff : null,
+      apiFiles: typeof apiFilesDraft === 'function' ? apiFilesDraft() : null,
     });
   else drafts.delete(key);
 }
@@ -225,10 +260,14 @@ function restoreDraft(next = null) {
     (!draft.workflow || catalog.workflows.some((f) => f.id === draft.workflow && usable(f)))
   ) {
     peer.checked = draft.review;
+    // A restored draft is an explicit choice for this task; project defaults
+    // must not silently replace it.
+    if (typeof noteTeamManual === 'function') noteTeamManual();
     selectors(draft.lead, draft.reviewer, draft.workflow);
     el('suite').value = draft.suite;
     el('repairs').value = draft.repairs;
     if (typeof restorePlanDraft === 'function') restorePlanDraft(draft);
+    if (typeof restoreApiFiles === 'function') restoreApiFiles(draft.apiFiles);
   } else {
     if (draft && !active(next))
       warn(t('Previous configuration unavailable. Check the team before sending.'));
@@ -238,6 +277,9 @@ function restoreDraft(next = null) {
 }
 
 function configureSession(next) {
+  // Existing sessions keep their recorded assignment. Only a fresh task may
+  // inherit the project default team.
+  if (typeof notePolicySession === 'function') notePolicySession(next);
   const assignment = next?.assignment;
   if (assignment) {
     const { lead, reviewer, workflow } = assignment;
@@ -254,12 +296,18 @@ function configureSession(next) {
   el('suite').value = '';
   el('repairs').value = 1;
   if (typeof resetPlanControls === 'function') resetPlanControls();
-  const available = enabled().filter((p) => config.tools?.[p.engine] !== false);
+  if (typeof resetApiFiles === 'function') resetApiFiles();
+  const available = enabled().filter((p) =>
+    isApiProfile(p) ? !apiProfileIssue(p) : config.tools?.[p.engine] !== false,
+  );
   const preferred = available.find((p) => p.id === config.lead_agent) || available[0];
+  const pairAvailable = available.some(
+    (p) => p.id !== preferred?.id && profilesCanPair(preferred, p),
+  );
   peer.checked =
     next?.peer_review ??
-    (localStorage.getItem('agentHub.peerReview') ??
-      String(config.peer_review && new Set(available.map((p) => p.engine)).size > 1)) === 'true';
+    (localStorage.getItem('agentHub.peerReview') ?? String(config.peer_review && pairAvailable)) ===
+      'true';
   selectors(
     assignment?.lead.id ||
       (!next?.delivery?.check_only && next?.lead_agent) ||
@@ -269,6 +317,7 @@ function configureSession(next) {
     assignment?.reviewer?.id,
     assignment?.workflow?.id,
   );
+  if (typeof applyProjectPolicyDefault === 'function') applyProjectPolicyDefault();
 }
 
 async function openSession(requested, { record = null, background = false, folder = null } = {}) {
@@ -315,9 +364,10 @@ async function initializeWorkbench(ticket) {
     api('registry'),
     api('projects'),
     api('sessions'),
+    api('connections'),
   ]);
   if (ticket !== epoch || busy) return;
-  const [settings, registry, paths, rows] = snapshot;
+  const [settings, registry, paths, rows, connections] = snapshot;
   config = settings;
   el('pilot').hidden = !config.pilot;
   if (config.pilot) {
@@ -325,6 +375,7 @@ async function initializeWorkbench(ticket) {
     el('pilotClose').onclick = () => el('pilotDialog').close();
   }
   catalog = registry;
+  setApiConnections(connections);
   folders = paths;
   const previous = localStorage.getItem('hub.folder.' + folders[0]);
   if (folders.includes(previous)) config.workspace = previous;
@@ -355,9 +406,10 @@ async function sync() {
       await initializeWorkbench(ticket);
       return;
     }
-    const rows = await api('sessions');
+    const [rows, connections] = await Promise.all([api('sessions'), api('connections')]);
     if (ticket !== epoch || busy) return;
     connection(true);
+    setApiConnections(connections);
     indexSessions(rows);
     const latest = conversation(selected).at(-1);
     if (latest && latest.id !== selected) {
@@ -418,6 +470,19 @@ function sessionRequest(text) {
       }),
     );
   }
+  const leadProfile = profile(lead.value);
+  const reviewerProfile = peer.checked ? profile(reviewer.value) : null;
+  Object.assign(
+    request,
+    apiSessionExtras({
+      leadProfile,
+      reviewerProfile,
+      connections: apiConnections,
+      suite,
+      checkOnly: false,
+      apiFiles: typeof apiFilesPayloadCurrent === 'function' ? apiFilesPayloadCurrent() : [],
+    }),
+  );
   return request;
 }
 
@@ -435,6 +500,7 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
   ++epoch;
   busy = true;
   render();
+  let submittedRequest = null;
   try {
     let request;
     if (checkSuite) {
@@ -450,28 +516,62 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
       const suite = el('suite').value;
       if (suite && typeof ensurePreflight === 'function') await ensurePreflight();
       request = sessionRequest(text);
+      let handoffConfirmation = '';
       if (request.resume_candidate && pendingHandoff) {
         const target = profile(lead.value) || profile(pendingHandoff.targetId);
+        const targetKey = profileProviderKey(target);
         const handoff = {
           ...pendingHandoff,
           targetId: target?.id || pendingHandoff.targetId,
           targetName: target?.name || pendingHandoff.targetName,
+          targetEngine: targetKey,
           switchesProvider: !!(
-            target?.engine &&
+            targetKey &&
             pendingHandoff.previousEngine &&
-            target.engine !== pendingHandoff.previousEngine
+            targetKey !== pendingHandoff.previousEngine
           ),
         };
         const name = target?.name || pendingHandoff.targetName || agent(lead.value);
-        if (!confirm(format(t(handoffConfirmKey(handoff)), { name }))) return;
+        handoffConfirmation = format(t(handoffConfirmKey(handoff)), { name });
+      }
+      const filesConfirmation =
+        Array.isArray(request.api_files) &&
+        request.api_files.length &&
+        typeof apiFilesSendConfirmation === 'function'
+          ? apiFilesSendConfirmation()
+          : '';
+      const leadProfile = profile(lead.value);
+      const reviewerProfile = peer.checked ? profile(reviewer.value) : null;
+      const consent =
+        typeof apiConsentModel === 'function'
+          ? apiConsentModel({
+              request,
+              leadProfile,
+              reviewerProfile,
+              connections: apiConnections,
+              handoff: request.resume_candidate ? pendingHandoff : null,
+            })
+          : { required: false };
+      if (consent.required) {
+        // Combine privacy, handoff and approved-file confirmations into one
+        // dialog so the user is not asked three times for the same submission.
+        const parts = [consent.entries.map((entry) => format(entry.key, entry.values)).join('\n')];
+        if (handoffConfirmation) parts.push(handoffConfirmation);
+        if (filesConfirmation) parts.push(filesConfirmation);
+        if (!confirm(parts.join('\n\n'))) return;
+      } else {
+        if (handoffConfirmation && !confirm(handoffConfirmation)) return;
+        if (filesConfirmation && !confirm(filesConfirmation)) return;
       }
     }
+    submittedRequest = request;
     const record = await api('sessions', request);
     if (!checkSuite) {
       task.value = '';
       references = [];
       renderReferences();
       if (typeof pendingHandoff !== 'undefined') pendingHandoff = null;
+      if (typeof resetApiFiles === 'function') resetApiFiles();
       if (typeof renderPlan === 'function') renderPlan();
     }
     // A second window may have appended a turn since our last poll.
@@ -485,6 +585,27 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
     if (!threadIndex.byTurn.has(record.id)) indexSessions([record, ...allSessions]);
     await openSession(record.id, { record });
   } catch (e) {
+    if (
+      !checkSuite &&
+      Array.isArray(submittedRequest?.api_files) &&
+      submittedRequest.api_files.length &&
+      typeof invalidateApiPreview === 'function'
+    ) {
+      invalidateApiPreview(
+        'Files or connection changed. Preview the payload again before sending.',
+      );
+    }
+    if (
+      isApiProfile(profile(lead.value)) &&
+      /connection|revision|configuration/i.test(String(e.message || ''))
+    ) {
+      try {
+        await fetchConnections();
+        refreshConnectionViews();
+      } catch {
+        // Keep the original submission error visible.
+      }
+    }
     warn(e);
   } finally {
     busy = false;

@@ -67,6 +67,34 @@ impl RunLimits {
     }
 }
 
+/// One physical agent CLI call recorded in the per-session call ledger.
+/// Prompt text is never stored; only its UTF-8 byte count is kept.
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallRecord {
+    #[serde(default)]
+    pub call_id: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub prompt_bytes: u64,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub missing_usage: bool,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+}
+
 /// Usage attributed to one execution phase (for example `implement`, `test`
 /// or `review`). `missing_usage` counts agent calls that ended without a
 /// reported usage event.
@@ -81,6 +109,12 @@ pub struct PhaseReport {
     pub reported_tokens: u64,
     #[serde(default)]
     pub missing_usage: u32,
+    #[serde(default)]
+    pub prompt_bytes: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
 }
 
 /// Snapshot of budget consumption for persistence and the desktop API.
@@ -96,6 +130,18 @@ pub struct BudgetReport {
     pub reported_tokens: u64,
     #[serde(default)]
     pub missing_usage: u32,
+    #[serde(default)]
+    pub prompt_bytes: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    /// Per-call ledger, including calls inherited from a handoff parent.
+    #[serde(default)]
+    pub ledger: Vec<CallRecord>,
+    /// Leading ledger entries inherited from the handoff parent report.
+    #[serde(default)]
+    pub inherited_calls: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
     #[serde(default)]
@@ -121,6 +167,17 @@ struct Inner {
     phase: String,
     phase_started: Instant,
     phases: Vec<PhaseReport>,
+    prompt_bytes: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    /// Per-call ledger entries, inherited entries first.
+    ledger: Vec<CallRecord>,
+    /// Number of leading ledger entries copied from a handoff parent.
+    inherited_calls: u32,
+    /// Indexes into `ledger` for calls whose guard is still alive.
+    active_calls: Vec<usize>,
+    lead_id: String,
+    reviewer_id: Option<String>,
     stop_reason: Option<String>,
 }
 
@@ -175,16 +232,38 @@ impl Inner {
         }
         self.flush_phase(now);
         let name = self.phase.clone();
+        self.phase_entry_mut(&name)
+    }
+
+    fn phase_entry_mut(&mut self, name: &str) -> &mut PhaseReport {
         if let Some(index) = self.phases.iter().position(|p| p.phase == name) {
             &mut self.phases[index]
         } else {
             let index = self.phases.len();
             self.phases.push(PhaseReport {
-                phase: name,
+                phase: name.to_string(),
                 ..PhaseReport::default()
             });
             &mut self.phases[index]
         }
+    }
+
+    /// Resolve the profile ID that owns a phase. Reviewer phases use the
+    /// configured reviewer when present; orchestrator turns alternate lead
+    /// and reviewer starting with the lead.
+    fn profile_for_phase(&self, phase: &str) -> String {
+        let reviewer = self.reviewer_id.as_deref().filter(|id| !id.is_empty());
+        let review_phase = matches!(phase, "diagnose" | "review")
+            || phase
+                .strip_prefix("turn-")
+                .and_then(|turn| turn.parse::<u32>().ok())
+                .is_some_and(|turn| turn % 2 == 0);
+        if review_phase {
+            if let Some(id) = reviewer {
+                return id.to_string();
+            }
+        }
+        self.lead_id.clone()
     }
 }
 
@@ -213,6 +292,14 @@ impl Budget {
             phase: String::new(),
             phase_started: now,
             phases: Vec::new(),
+            prompt_bytes: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            ledger: Vec::new(),
+            inherited_calls: 0,
+            active_calls: Vec::new(),
+            lead_id: String::new(),
+            reviewer_id: None,
             stop_reason: None,
         };
         if let Some(prior) = prior {
@@ -221,6 +308,11 @@ impl Budget {
             inner.reported_tokens = prior.reported_tokens;
             inner.missing_usage = prior.missing_usage;
             inner.phases = prior.phases;
+            inner.prompt_bytes = prior.prompt_bytes;
+            inner.cache_read_tokens = prior.cache_read_tokens;
+            inner.cache_write_tokens = prior.cache_write_tokens;
+            inner.ledger = prior.ledger;
+            inner.inherited_calls = inner.ledger.len() as u32;
         }
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -301,6 +393,13 @@ impl Budget {
             .await
     }
 
+    /// Bind the lead and reviewer profile IDs used by subsequent ledger calls.
+    pub fn set_profiles(&self, lead_id: &str, reviewer_id: Option<&str>) {
+        let mut inner = self.lock();
+        inner.lead_id = lead_id.to_string();
+        inner.reviewer_id = reviewer_id.map(str::to_string);
+    }
+
     /// Current consumption snapshot. Safe to call while the scope is running.
     pub fn report(&self) -> BudgetReport {
         let mut inner = self.lock();
@@ -313,6 +412,11 @@ impl Budget {
             calls: inner.calls,
             reported_tokens: inner.reported_tokens,
             missing_usage: inner.missing_usage,
+            prompt_bytes: inner.prompt_bytes,
+            cache_read_tokens: inner.cache_read_tokens,
+            cache_write_tokens: inner.cache_write_tokens,
+            ledger: inner.ledger.clone(),
+            inherited_calls: inner.inherited_calls,
             stop_reason: inner.stop_reason.clone(),
             phases: inner.phases.clone(),
         }
@@ -346,6 +450,18 @@ impl Budget {
         if inner.stop_reason.is_none() {
             inner.stop_reason = Some(reason.to_string());
         }
+        let effective = inner
+            .stop_reason
+            .clone()
+            .unwrap_or_else(|| reason.to_string());
+        // A call dropped by an outer timeout or cancellation finalizes before
+        // the scope records its stop reason; attach that reason to calls that
+        // only had the missing-usage fallback.
+        for call in &mut inner.ledger {
+            if call.missing_usage && call.stop_reason.as_deref() == Some(STOP_MISSING_USAGE) {
+                call.stop_reason = Some(effective.clone());
+            }
+        }
     }
 
     pub(crate) fn set_phase(&self, name: &str) {
@@ -368,35 +484,156 @@ impl Budget {
         call_gate(&mut inner)?;
         inner.calls = inner.calls.saturating_add(1);
         let usage_before = inner.usage_events;
+        if inner.phase.is_empty() {
+            inner.phase = "run".to_string();
+        }
+        let phase = inner.phase.clone();
+        let profile_id = inner.profile_for_phase(&phase);
+        let index = inner.ledger.len();
+        inner.ledger.push(CallRecord {
+            call_id: uuid::Uuid::new_v4().to_string(),
+            phase,
+            profile_id,
+            ..CallRecord::default()
+        });
+        inner.active_calls.push(index);
         let entry = inner.current_phase_mut();
         entry.calls = entry.calls.saturating_add(1);
         Ok(CallGuard {
             budget: self.clone(),
             usage_before,
             started: false,
+            started_at: None,
+            index,
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn record_tokens(&self, input: u64, output: u64) {
+        self.record_usage(input, output, 0, 0, None);
+    }
+
+    /// Record one terminal usage event for the active call, including cache
+    /// counters and an optional CLI stop reason.
+    pub(crate) fn record_usage(
+        &self,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        stop_reason: Option<&str>,
+    ) {
         let total = input.saturating_add(output);
         let mut inner = self.lock();
         // Count the terminal event even when the token total is zero so a
         // reported zero is not confused with missing usage.
         inner.usage_events = inner.usage_events.saturating_add(1);
         inner.reported_tokens = inner.reported_tokens.saturating_add(total);
-        let entry = inner.current_phase_mut();
-        entry.reported_tokens = entry.reported_tokens.saturating_add(total);
+        inner.cache_read_tokens = inner.cache_read_tokens.saturating_add(cache_read);
+        inner.cache_write_tokens = inner.cache_write_tokens.saturating_add(cache_write);
+        {
+            let entry = inner.current_phase_mut();
+            entry.reported_tokens = entry.reported_tokens.saturating_add(total);
+            entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(cache_read);
+            entry.cache_write_tokens = entry.cache_write_tokens.saturating_add(cache_write);
+        }
+        if let Some(index) = inner.active_calls.last().copied() {
+            if let Some(call) = inner.ledger.get_mut(index) {
+                call.input_tokens = call.input_tokens.saturating_add(input);
+                call.output_tokens = call.output_tokens.saturating_add(output);
+                call.cache_read_tokens = call.cache_read_tokens.saturating_add(cache_read);
+                call.cache_write_tokens = call.cache_write_tokens.saturating_add(cache_write);
+                if let Some(reason) = stop_reason {
+                    call.stop_reason = Some(reason.to_string());
+                }
+            }
+        }
+    }
+
+    /// Capture cache counters or a CLI stop reason from an event that does
+    /// not contain usable input/output counts. This does not mark usage as
+    /// reported; the call still becomes missing usage if no terminal counts
+    /// arrive before the guard drops.
+    pub(crate) fn record_usage_details(
+        &self,
+        cache_read: u64,
+        cache_write: u64,
+        stop_reason: Option<&str>,
+    ) {
+        if cache_read == 0 && cache_write == 0 && stop_reason.is_none() {
+            return;
+        }
+        let mut inner = self.lock();
+        inner.cache_read_tokens = inner.cache_read_tokens.saturating_add(cache_read);
+        inner.cache_write_tokens = inner.cache_write_tokens.saturating_add(cache_write);
+        {
+            let entry = inner.current_phase_mut();
+            entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(cache_read);
+            entry.cache_write_tokens = entry.cache_write_tokens.saturating_add(cache_write);
+        }
+        if let Some(index) = inner.active_calls.last().copied() {
+            if let Some(call) = inner.ledger.get_mut(index) {
+                call.cache_read_tokens = call.cache_read_tokens.saturating_add(cache_read);
+                call.cache_write_tokens = call.cache_write_tokens.saturating_add(cache_write);
+                if let Some(reason) = stop_reason {
+                    call.stop_reason = Some(reason.to_string());
+                }
+            }
+        }
+    }
+
+    fn set_call_prompt_bytes(&self, index: usize, bytes: u64) {
+        let mut inner = self.lock();
+        let (phase, previous) = match inner.ledger.get_mut(index) {
+            Some(call) => {
+                let previous = call.prompt_bytes;
+                call.prompt_bytes = bytes;
+                (call.phase.clone(), previous)
+            }
+            None => return,
+        };
+        let delta = bytes.saturating_sub(previous);
+        if delta > 0 {
+            inner.prompt_bytes = inner.prompt_bytes.saturating_add(delta);
+            let entry = inner.phase_entry_mut(&phase);
+            entry.prompt_bytes = entry.prompt_bytes.saturating_add(delta);
+        }
+    }
+
+    fn finish_call(&self, index: usize, started: bool, reported: bool, elapsed_ms: u64) {
+        let mut inner = self.lock();
+        inner.active_calls.retain(|active| *active != index);
+        let phase = inner.ledger.get(index).map(|call| call.phase.clone());
+        if started && !reported {
+            inner.missing_usage = inner.missing_usage.saturating_add(1);
+            let name = phase.unwrap_or_else(|| {
+                if inner.phase.is_empty() {
+                    "run".to_string()
+                } else {
+                    inner.phase.clone()
+                }
+            });
+            let entry = inner.phase_entry_mut(&name);
+            entry.missing_usage = entry.missing_usage.saturating_add(1);
+        }
+        let budget_stop = inner.stop_reason.clone();
+        if let Some(call) = inner.ledger.get_mut(index) {
+            call.elapsed_ms = elapsed_ms;
+            if started && !reported {
+                call.missing_usage = true;
+            }
+            if call.stop_reason.is_none() {
+                if budget_stop.is_some() {
+                    call.stop_reason = budget_stop;
+                } else if started && !reported {
+                    call.stop_reason = Some(STOP_MISSING_USAGE.to_string());
+                }
+            }
+        }
     }
 
     fn has_usage_event_since(&self, baseline: u64) -> bool {
         self.lock().usage_events > baseline
-    }
-
-    fn record_missing_usage(&self) {
-        let mut inner = self.lock();
-        inner.missing_usage = inner.missing_usage.saturating_add(1);
-        let entry = inner.current_phase_mut();
-        entry.missing_usage = entry.missing_usage.saturating_add(1);
     }
 
     /// Stop a run whose reported usage exceeded a configured token limit.
@@ -469,19 +706,34 @@ pub(crate) struct CallGuard {
     /// Usage-event count when the call was reserved.
     usage_before: u64,
     started: bool,
+    started_at: Option<Instant>,
+    /// Index of this call in the budget ledger.
+    index: usize,
 }
 
 impl CallGuard {
     pub(crate) fn mark_started(&mut self) {
         self.started = true;
+        if self.started_at.is_none() {
+            self.started_at = Some(Instant::now());
+        }
+    }
+
+    /// Record the UTF-8 byte count of the prompt written to stdin.
+    pub(crate) fn mark_prompt_bytes(&mut self, bytes: u64) {
+        self.budget.set_call_prompt_bytes(self.index, bytes);
     }
 }
 
 impl Drop for CallGuard {
     fn drop(&mut self) {
-        if self.started && !self.budget.has_usage_event_since(self.usage_before) {
-            self.budget.record_missing_usage();
-        }
+        let elapsed_ms = self
+            .started_at
+            .map(|started| started.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let reported = self.budget.has_usage_event_since(self.usage_before);
+        self.budget
+            .finish_call(self.index, self.started, reported, elapsed_ms);
     }
 }
 
@@ -640,7 +892,9 @@ mod tests {
                 calls: 1,
                 reported_tokens: 34,
                 missing_usage: 0,
+                ..PhaseReport::default()
             }],
+            ..BudgetReport::default()
         };
         let json = serde_json::to_string(&report).unwrap();
         let restored: BudgetReport = serde_json::from_str(&json).unwrap();
@@ -778,7 +1032,9 @@ mod tests {
                 calls: 1,
                 reported_tokens: 40,
                 missing_usage: 0,
+                ..PhaseReport::default()
             }],
+            ..BudgetReport::default()
         };
         let budget = Budget::new(
             RunLimits {
@@ -952,5 +1208,176 @@ mod tests {
         .await;
         assert!(cancelled.is_err());
         assert_eq!(budget.report().stop_reason.as_deref(), Some(STOP_CANCELLED));
+    }
+
+    #[tokio::test]
+    async fn ledger_tracks_profiles_prompt_bytes_cache_and_missing_usage() {
+        let budget = Budget::new(RunLimits::default(), None).unwrap();
+        budget.set_profiles("lead-profile", Some("review-profile"));
+        budget
+            .scope(async {
+                set_phase("implement");
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    call.mark_prompt_bytes(12);
+                    current()
+                        .unwrap()
+                        .record_usage(5, 8, 3, 2, Some("end_turn"));
+                }
+                set_phase("diagnose");
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    call.mark_prompt_bytes(4);
+                }
+                set_phase("turn-2");
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    current()
+                        .unwrap()
+                        .record_usage_details(7, 0, Some("max_turns"));
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let report = budget.report();
+        assert_eq!(report.calls, 3);
+        // The second call reported no usage at all, and the third only sent
+        // cache details without terminal input/output counts. Both count as
+        // missing usage even though the third kept its CLI stop reason.
+        assert_eq!(report.missing_usage, 2);
+        assert_eq!(report.prompt_bytes, 16);
+        assert_eq!(report.cache_read_tokens, 10);
+        assert_eq!(report.cache_write_tokens, 2);
+        assert_eq!(report.reported_tokens, 13);
+        assert_eq!(report.ledger.len(), 3);
+        let first = &report.ledger[0];
+        assert_eq!(first.phase, "implement");
+        assert_eq!(first.profile_id, "lead-profile");
+        assert_eq!(first.prompt_bytes, 12);
+        assert_eq!((first.input_tokens, first.output_tokens), (5, 8));
+        assert_eq!((first.cache_read_tokens, first.cache_write_tokens), (3, 2));
+        assert!(!first.missing_usage);
+        assert_eq!(first.stop_reason.as_deref(), Some("end_turn"));
+        let second = &report.ledger[1];
+        assert_eq!(second.phase, "diagnose");
+        assert_eq!(second.profile_id, "review-profile");
+        assert_eq!(second.prompt_bytes, 4);
+        assert!(second.missing_usage);
+        assert_eq!(second.stop_reason.as_deref(), Some(STOP_MISSING_USAGE));
+        let third = &report.ledger[2];
+        assert_eq!(third.profile_id, "review-profile");
+        assert!(third.missing_usage);
+        assert_eq!(third.cache_read_tokens, 7);
+        assert_eq!(third.stop_reason.as_deref(), Some("max_turns"));
+        let ids: std::collections::HashSet<_> = report
+            .ledger
+            .iter()
+            .map(|call| call.call_id.clone())
+            .collect();
+        assert_eq!(ids.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn inherited_ledger_is_kept_and_marked_for_incremental_usage() {
+        let parent = Budget::new(RunLimits::default(), None).unwrap();
+        parent
+            .scope(async {
+                set_phase("implement");
+                let mut call = reserve_call()?.expect("budget context");
+                call.mark_started();
+                current().unwrap().record_tokens(2, 3);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let prior = parent.report();
+        let parent_id = prior.ledger[0].call_id.clone();
+
+        let child = Budget::new(
+            RunLimits {
+                max_agent_calls: Some(4),
+                ..Default::default()
+            },
+            Some(prior),
+        )
+        .unwrap();
+        child
+            .scope(async {
+                set_phase("repair");
+                let mut call = reserve_call()?.expect("budget context");
+                call.mark_started();
+                call.mark_prompt_bytes(9);
+                current().unwrap().record_usage(4, 6, 1, 0, None);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let report = child.report();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.ledger.len(), 2);
+        assert_eq!(report.inherited_calls, 1);
+        assert_eq!(report.ledger[0].call_id, parent_id);
+        assert_ne!(report.ledger[1].call_id, parent_id);
+        assert_eq!(report.reported_tokens, 15);
+        assert_eq!(report.prompt_bytes, 9);
+    }
+
+    #[tokio::test]
+    async fn legacy_prior_report_starts_a_fresh_ledger_for_new_calls() {
+        let prior = BudgetReport {
+            calls: 3,
+            reported_tokens: 100,
+            ..BudgetReport::default()
+        };
+        let child = Budget::new(RunLimits::default(), Some(prior)).unwrap();
+        child
+            .scope(async {
+                set_phase("repair");
+                let mut call = reserve_call()?.expect("budget context");
+                call.mark_started();
+                current().unwrap().record_tokens(1, 2);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let report = child.report();
+        assert_eq!(report.calls, 4);
+        assert_eq!(report.reported_tokens, 103);
+        assert_eq!(report.ledger.len(), 1);
+        assert_eq!(report.inherited_calls, 0);
+        assert_eq!(report.ledger[0].phase, "repair");
+    }
+
+    #[tokio::test]
+    async fn timed_out_call_records_the_budget_stop_reason() {
+        let budget = Budget::new(
+            RunLimits {
+                max_seconds: Some(1),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let result: Result<()> = budget
+            .scope(async {
+                let mut call = reserve_call()?.expect("budget context");
+                call.mark_started();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(())
+            })
+            .await;
+        assert!(result.is_err());
+        let report = budget.report();
+        assert_eq!(report.stop_reason.as_deref(), Some(STOP_MAX_SECONDS));
+        assert_eq!(report.ledger.len(), 1);
+        assert!(report.ledger[0].missing_usage);
+        assert_eq!(
+            report.ledger[0].stop_reason.as_deref(),
+            Some(STOP_MAX_SECONDS)
+        );
     }
 }

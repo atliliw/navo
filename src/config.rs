@@ -1,5 +1,6 @@
 //! Configuration for the local Navo.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -101,15 +102,17 @@ impl AgentCliConfig {
 /// Top-level hub configuration.
 #[derive(Debug, Clone)]
 pub struct HubConfig {
-    pub roles: std::collections::HashMap<String, String>,
+    pub roles: HashMap<String, String>,
     /// Shared workspace given to both agents as their working directory.
     pub workspace: PathBuf,
     /// Claude Code CLI configuration.
     pub claude: AgentCliConfig,
     /// Codex CLI configuration.
     pub codex: AgentCliConfig,
-    /// Primary (lead) agent: `claude` or `codex`.
+    /// Primary (lead) agent runtime id: `claude`, `codex` or an API profile id.
     pub lead_agent: String,
+    /// Runtime id of the reviewer when peer review is enabled.
+    pub reviewer_agent: Option<String>,
     /// Whether the other agent gets a review turn (false = single-agent mode).
     pub peer_review: bool,
     /// Maximum lead/peer rounds before returning the best available answer.
@@ -125,6 +128,14 @@ pub struct HubConfig {
     /// Absolute path to the `navo` executable injected into agent prompts
     /// so they can call the `say` helper.
     pub helper_command: String,
+    /// HTTP API profiles active for this run, keyed by runtime id (profile id).
+    pub api_profiles: HashMap<String, crate::registry::Profile>,
+    /// Application data directory used to load HTTP connections and secrets.
+    pub data_dir: PathBuf,
+    /// Approved files an API implementer may patch during this run.
+    pub api_files: Vec<crate::delivery::api_patch::ApprovedFile>,
+    /// Pinned connection revisions validated for this run, keyed by connection id.
+    pub connection_revisions: HashMap<String, u64>,
 }
 
 impl HubConfig {
@@ -133,15 +144,18 @@ impl HubConfig {
         let helper_command = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "navo".to_string());
+        let workspace = {
+            let path = workspace.into();
+            std::path::absolute(&path).unwrap_or(path)
+        };
+        let data_dir = workspace.join(".agent-hub");
         Self {
             roles: Default::default(),
-            workspace: {
-                let path = workspace.into();
-                std::path::absolute(&path).unwrap_or(path)
-            },
+            workspace,
             claude: AgentCliConfig::claude_default(),
             codex: AgentCliConfig::codex_default(),
             lead_agent: "claude".to_string(),
+            reviewer_agent: None,
             peer_review: true,
             max_rounds: 4,
             turn_timeout: Duration::from_secs(900),
@@ -149,6 +163,10 @@ impl HubConfig {
             bind: "127.0.0.1".to_string(),
             port: 8080,
             helper_command,
+            api_profiles: HashMap::new(),
+            data_dir,
+            api_files: Vec::new(),
+            connection_revisions: HashMap::new(),
         }
     }
 }

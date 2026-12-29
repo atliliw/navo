@@ -3,6 +3,8 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::workspace::git::{same_stable_path, stable_path_identity};
+
 pub(crate) struct Projects {
     file: PathBuf,
     lock: Mutex<()>,
@@ -25,52 +27,76 @@ impl Projects {
         }
     }
     pub fn list(&self, base: &Path) -> Result<Vec<PathBuf>> {
-        let mut paths = vec![base.to_path_buf()];
+        let base = stable_path_identity(base);
+        let mut paths = vec![base];
         for path in self.saved()? {
-            if path.is_absolute() && !paths.contains(&path) {
-                paths.push(path);
+            if !path.is_absolute() {
+                continue;
+            }
+            let identity = stable_path_identity(&path);
+            if !paths
+                .iter()
+                .any(|existing| same_stable_path(existing, &identity))
+            {
+                paths.push(identity);
             }
         }
         Ok(paths)
     }
     pub fn resolve(&self, base: &Path, requested: Option<&Path>) -> Result<PathBuf> {
+        let base_identity = stable_path_identity(base);
         let path = requested.unwrap_or(base);
-        if path == base {
-            return Ok(base.to_path_buf());
+        if same_stable_path(&base_identity, path) {
+            return Ok(base_identity);
         }
-        anyhow::ensure!(
-            path.is_absolute() && self.saved()?.iter().any(|p| p == path),
-            "Project is not registered"
-        );
-        anyhow::ensure!(path.is_dir(), "Project directory is unavailable");
-        Ok(path.to_path_buf())
+        let identity = stable_path_identity(path);
+        let registered = self.saved()?.into_iter().find_map(|saved| {
+            if !saved.is_absolute() {
+                return None;
+            }
+            let candidate = stable_path_identity(&saved);
+            same_stable_path(&candidate, &identity).then_some(candidate)
+        });
+        let Some(registered) = registered else {
+            anyhow::bail!("Project is not registered");
+        };
+        anyhow::ensure!(registered.is_dir(), "Project directory is unavailable");
+        Ok(registered)
     }
     pub fn update(&self, base: &Path, path: &Path, remove: bool) -> Result<PathBuf> {
         let _guard = self.lock.lock().unwrap();
+        let base_identity = stable_path_identity(base);
+        let path_identity = stable_path_identity(path);
         let mut saved = self.saved()?;
-        if remove {
-            anyhow::ensure!(path != base, "Cannot remove startup workspace");
-            saved.retain(|p| p != path);
+        let result = if remove {
+            anyhow::ensure!(
+                !same_stable_path(&path_identity, &base_identity),
+                "Cannot remove startup workspace"
+            );
+            saved.retain(|p| !same_stable_path(p, &path_identity));
+            path_identity
         } else {
             anyhow::ensure!(
                 path.is_absolute() && path.is_dir(),
                 "Select an existing directory"
             );
-            let target = path.canonicalize()?;
-            for p in std::iter::once(base).chain(saved.iter().map(PathBuf::as_path)) {
-                if p == path || p.canonicalize().ok().as_ref() == Some(&target) {
-                    return Ok(p.to_owned());
-                }
+            let existing = std::iter::once(base_identity.as_path())
+                .chain(saved.iter().map(PathBuf::as_path))
+                .map(stable_path_identity)
+                .find(|p| same_stable_path(p, &path_identity));
+            if let Some(existing) = existing {
+                return Ok(existing);
             }
-            saved.push(path.to_path_buf());
-        }
+            saved.push(path_identity.clone());
+            path_identity
+        };
         std::fs::create_dir_all(self.file.parent().unwrap())?;
         let tmp = self
             .file
             .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
         std::fs::write(&tmp, serde_json::to_vec_pretty(&saved)?)?;
         std::fs::rename(tmp, &self.file)?;
-        Ok(path.to_path_buf())
+        Ok(result)
     }
 }
 
@@ -216,9 +242,145 @@ mod tests {
         projects.update(&dir, &project, false).unwrap();
         let loaded = Projects::new(&dir);
         assert_eq!(loaded.list(&dir).unwrap().len(), 2);
-        assert_eq!(loaded.resolve(&dir, Some(&project)).unwrap(), project);
+        assert_eq!(
+            loaded.resolve(&dir, Some(&project)).unwrap(),
+            stable_path_identity(&project)
+        );
         loaded.update(&dir, &project, true).unwrap();
         assert!(project.is_dir());
         assert!(loaded.resolve(&dir, Some(&project)).is_err());
+    }
+
+    #[cfg(windows)]
+    fn short_path(path: &Path) -> Option<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let mut input: Vec<u16> = path.as_os_str().encode_wide().collect();
+        input.push(0);
+        let mut buffer = vec![0u16; 32_768];
+        // SAFETY: `input` is NUL-terminated and `buffer` is writable.
+        let written =
+            unsafe { GetShortPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+        if written == 0 || written as usize >= buffer.len() {
+            return None;
+        }
+        buffer.truncate(written as usize);
+        Some(PathBuf::from(OsString::from_wide(&buffer)))
+    }
+
+    #[test]
+    fn resolves_legacy_project_aliases_without_trusting_unregistered_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("Project One");
+        let sibling = dir.path().join("Project One Other");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let projects = Projects::new(dir.path());
+        projects.update(dir.path(), &project, false).unwrap();
+        let identity = stable_path_identity(&project);
+        assert_eq!(
+            projects.resolve(dir.path(), Some(&project)).unwrap(),
+            identity
+        );
+        assert_eq!(
+            projects.resolve(dir.path(), None).unwrap(),
+            stable_path_identity(dir.path())
+        );
+        assert!(projects.resolve(dir.path(), Some(&sibling)).is_err());
+        assert_ne!(
+            stable_path_identity(&project),
+            stable_path_identity(&sibling)
+        );
+        #[cfg(windows)]
+        {
+            let slashes = PathBuf::from(project.display().to_string().replace('\\', "/"));
+            assert_eq!(
+                projects.resolve(dir.path(), Some(&slashes)).unwrap(),
+                identity
+            );
+            let verbatim = PathBuf::from(format!(r"\\?\{}", project.display()));
+            assert_eq!(
+                projects.resolve(dir.path(), Some(&verbatim)).unwrap(),
+                identity
+            );
+            if let Some(short) = short_path(&project) {
+                if short != project {
+                    assert_eq!(
+                        projects.resolve(dir.path(), Some(&short)).unwrap(),
+                        identity
+                    );
+                }
+            }
+        }
+        // A stored alias of the startup workspace is not listed twice.
+        #[cfg(windows)]
+        {
+            let base_alias = PathBuf::from(dir.path().display().to_string().replace('\\', "/"));
+            std::fs::write(
+                dir.path().join("projects.json"),
+                serde_json::to_vec(&[&project, &base_alias]).unwrap(),
+            )
+            .unwrap();
+            let loaded = Projects::new(dir.path());
+            assert_eq!(loaded.list(dir.path()).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn preserves_missing_project_history_without_registering_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("removed project");
+        std::fs::write(
+            dir.path().join("projects.json"),
+            serde_json::to_vec(&[&missing]).unwrap(),
+        )
+        .unwrap();
+        let projects = Projects::new(dir.path());
+        let listed = projects.list(dir.path()).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[1], stable_path_identity(&missing));
+        assert!(projects.resolve(dir.path(), Some(&missing)).is_err());
+        assert!(listed[1].is_absolute());
+        // Listing never deletes recorded project history.
+        assert_eq!(projects.list(dir.path()).unwrap().len(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn does_not_expand_trust_through_directory_junctions() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Real Project");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("Linked Project");
+        let created = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !created.is_ok_and(|status| status.success()) || !link.is_dir() {
+            return;
+        }
+        let projects = Projects::new(dir.path());
+        projects.update(dir.path(), &real, false).unwrap();
+        assert!(projects.resolve(dir.path(), Some(&link)).is_err());
+        assert_ne!(stable_path_identity(&link), stable_path_identity(&real));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_unix_project_authorization_lexical_without_following_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real project");
+        let link = dir.path().join("linked project");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let projects = Projects::new(dir.path());
+        projects.update(dir.path(), &real, false).unwrap();
+        assert!(projects.resolve(dir.path(), Some(&link)).is_err());
+        assert_ne!(stable_path_identity(&link), stable_path_identity(&real));
     }
 }

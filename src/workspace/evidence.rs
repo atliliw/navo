@@ -37,14 +37,13 @@ pub fn baseline_identity_root(project: &Path, execution: &Path) -> PathBuf {
     }
 }
 
-/// Canonicalize the project path when possible so worktrees share one identity.
-/// On Windows the verbatim prefix is removed so the identity and any persisted
-/// paths use ordinary drive or UNC form.
+/// Normalize a project path so worktrees, history and baselines share one
+/// identity. On Windows ordinary drive paths expand 8.3 short names and all
+/// paths drop the verbatim prefix without following symbolic links or
+/// junctions; missing paths keep their recorded text so removed-project
+/// history is preserved.
 pub fn stable_project_identity(project: &Path) -> PathBuf {
-    match std::fs::canonicalize(project) {
-        Ok(canonical) => git::strip_verbatim_prefix(canonical),
-        Err(_) => git::strip_verbatim_prefix(project.to_path_buf()),
-    }
+    git::stable_path_identity(project)
 }
 
 /// One uncommitted change to a protected test file before isolation.

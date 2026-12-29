@@ -1,5 +1,7 @@
 // Profiles and workflows share one versioned registry. Edit a copy so a
 // failed or conflicting save leaves the current composer configuration intact.
+// Agents can be local CLI profiles or custom API profiles bound to a
+// connection; connection fields and keys live in their own section.
 function edit(type, existing) {
   const dialog = el('editor'),
     form = el('editForm'),
@@ -27,21 +29,58 @@ function edit(type, existing) {
   const name = field('Name', 'input', existing?.name);
   name.required = true;
   name.maxLength = 40;
-  let engine, model, instructions, on, primary, secondary, brief, rounds;
+  let apiState = null;
+  let cliModel = null;
+  let engine = '';
+  let engineSelect = null;
+  let engineSection = null;
+  let instructions, on, primary, secondary, brief, rounds;
+
   if (isAgent) {
-    engine = field('Engine', 'select');
+    const initialEngine = existing?.engine || 'api';
+    const engineField = node('label', t('Agent type'), '', form);
+    engineSelect = node('select', '', '', engineField);
     options(
-      engine,
-      ['claude', 'codex'].map((id) => ({ id, name: agent(id) })),
-      existing?.engine,
+      engineSelect,
+      [
+        { id: 'api', name: t('Custom API') },
+        { id: 'claude', name: agent('claude') },
+        { id: 'codex', name: agent('codex') },
+      ],
+      initialEngine,
     );
-    engine.disabled = builtin;
-    model = field('Model ID (optional)', 'input', existing?.model);
-    model.maxLength = 100;
-    instructions = field('Role and instructions', 'textarea', existing?.instructions);
+    engineSelect.disabled = builtin;
+    if (builtin) engineSelect.title = t('Built-in CLI agents keep their engine.');
+
+    function buildEngineSection() {
+      engineSection?.remove();
+      engineSection = node('div', '', 'agentEngineSection', form);
+      // Insert directly after the agent type field so the model/connection
+      // controls stay close to the choice that determines them.
+      engineField.after(engineSection);
+      engine = engineSelect.value;
+      apiState = null;
+      cliModel = null;
+      if (engine === 'api') {
+        apiState = buildApiAgentSection(engineSection, {
+          existing: existing?.engine === 'api' ? existing : null,
+          profiles: catalog.profiles,
+        });
+      } else {
+        const modelField = node('label', t('Model ID (optional)'), '', engineSection);
+        cliModel = node('input', '', '', modelField);
+        cliModel.maxLength = 100;
+        cliModel.value = existing?.engine === engine ? existing.model || '' : '';
+        cliModel.placeholder = t('Leave blank to use the CLI default.');
+      }
+    }
+    buildEngineSection();
+    engineSelect.onchange = buildEngineSection;
+    instructions = node('textarea', '', '', node('label', t('Role and instructions'), '', form));
+    instructions.value = existing?.instructions || '';
     instructions.placeholder = t('Describe responsibilities and checks.');
     instructions.maxLength = 4000;
-    on = field('Enabled', 'input');
+    on = node('input', '', '', node('label', t('Enabled'), '', form));
     on.type = 'checkbox';
     on.checked = existing?.enabled ?? true;
   } else {
@@ -53,17 +92,18 @@ function edit(type, existing) {
     );
     primary.required = true;
     secondary = field('Reviewer', 'select');
-    const update = (id) =>
+    const update = (id) => {
       options(
         secondary,
         [
           { id: '', name: t('No review') },
           ...catalog.profiles.filter(
-            (p) => p.engine !== profile(primary.value)?.engine && (p.enabled || p.id === id),
+            (p) => profilesCanPair(profile(primary.value), p) && (p.enabled || p.id === id),
           ),
         ],
         id,
       );
+    };
     update(existing?.reviewer);
     primary.onchange = () => update('');
     rounds = field('Maximum review rounds (2–12)', 'input', existing?.rounds || 4);
@@ -75,37 +115,76 @@ function edit(type, existing) {
     brief.maxLength = 4000;
     brief.placeholder = t('Describe the steps and acceptance criteria.');
   }
+  // A workflow can be saved as the project default team. This is a separate
+  // explicit action: saving the workflow itself does not change the policy.
+  if (!isAgent && typeof mountWorkflowPolicyEditor === 'function') {
+    const policySection = node('details', '', 'workflowPolicy', form);
+    mountWorkflowPolicyEditor(policySection, () => ({
+      implementer_id: primary.value,
+      diagnostician_id: secondary.value || '',
+      repair_target: 'original',
+      suggest_on_failure: true,
+    }));
+  }
   const err = node('div', '', 'error', form);
+  err.setAttribute('role', 'alert');
   const actions = node('div', '', 'actions', form);
-  async function save(value) {
-    const next = structuredClone(catalog);
-    const items = next[type],
+
+  function teamPairIssue(items) {
+    for (const workflow of items.workflows) {
+      if (!workflow.reviewer) continue;
+      const lead = items.profiles.find((p) => p.id === workflow.lead);
+      const reviewer = items.profiles.find((p) => p.id === workflow.reviewer);
+      if (!lead || !reviewer) continue;
+      if (lead.id === reviewer.id) {
+        return 'A workflow cannot use the same agent twice.';
+      }
+      if (!profilesCanPair(lead, reviewer)) {
+        return 'A workflow would use the same engine twice';
+      }
+    }
+    return '';
+  }
+
+  function nextRegistry(value) {
+    const next = structuredClone(catalog),
+      items = next[type],
       pos = items.findIndex((p) => p.id === id);
     if (!value) items.splice(pos, 1);
     else if (pos < 0) items.push(value);
     else items[pos] = value;
+    return { next, items };
+  }
+
+  function checkRegistry(value, next, items) {
+    if (!value && isAgent && next.workflows.some((f) => [f.lead, f.reviewer].includes(id)))
+      throw Error(t('Remove workflow references first.'));
+    if (
+      value &&
+      items.some((p) => p.id !== id && p.name.toLowerCase() === value.name.toLowerCase())
+    )
+      throw Error(t('Duplicate name'));
+    if (!next.profiles.some((p) => p.enabled)) throw Error(t('Keep one agent enabled'));
+    if (isAgent) {
+      const issue = teamPairIssue(next);
+      if (issue) throw Error(t(issue));
+    }
+  }
+
+  async function save(value, prepare) {
     try {
-      if (!value && isAgent && next.workflows.some((f) => [f.lead, f.reviewer].includes(id)))
-        throw Error(t('Remove workflow references first.'));
-      if (
-        value &&
-        items.some((p) => p.id !== id && p.name.toLowerCase() === value.name.toLowerCase())
-      )
-        throw Error(t('Duplicate name'));
-      if (!next.profiles.some((p) => p.enabled)) throw Error(t('Keep one agent enabled'));
-      if (
-        isAgent &&
-        next.workflows.some(
-          (f) =>
-            f.reviewer &&
-            items.find((p) => p.id === f.lead)?.engine ===
-              items.find((p) => p.id === f.reviewer)?.engine,
-        )
-      )
-        throw Error(t('A workflow would use the same engine twice'));
       submit.disabled = true;
-      catalog = await api('registry', next);
+      let { next, items } = nextRegistry(value);
+      checkRegistry(value, next, items);
+      if (prepare) {
+        await prepare();
+        ({ next, items } = nextRegistry(value));
+        checkRegistry(value, next, items);
+      }
+      const saved = await api('registry', next);
+      catalog = saved;
       dialog.close();
+      refreshConnectionViews();
       selectors(lead.value, reviewer.value, flow.value);
       paint(true);
       warn(t('Settings saved'));
@@ -114,6 +193,7 @@ function edit(type, existing) {
       submit.disabled = false;
     }
   }
+
   if (existing && !builtin)
     action(
       actions,
@@ -123,32 +203,63 @@ function edit(type, existing) {
       },
       'danger',
     );
+
   const submit = node('button', t('Save'), 'primary', actions);
   submit.type = 'submit';
   form.onsubmit = (e) => {
     e.preventDefault();
+    if (submit.disabled) return;
+    err.textContent = '';
     const base = { name: name.value.trim(), id };
     if (!base.name) {
       name.focus();
+      err.textContent = t('Enter a name.');
       return;
     }
-    save(
-      isAgent
-        ? {
-            ...base,
-            engine: engine.value,
-            model: model.value.trim(),
-            instructions: instructions.value.trim(),
-            enabled: on.checked,
-          }
-        : {
-            ...base,
-            lead: primary.value,
-            reviewer: secondary.value || null,
-            rounds: Number(rounds.value),
-            brief: brief.value.trim(),
-          },
-    );
+    if (isAgent) {
+      const nextEngine = engineSelect.value;
+      if (nextEngine === 'api') {
+        if (!apiState) return;
+        const check = apiState.validate();
+        if (!check.valid) {
+          err.textContent = t(check.errorKey);
+          return;
+        }
+        const read = apiState.read();
+        const value = {
+          ...base,
+          engine: 'api',
+          model: read.model,
+          instructions: instructions.value.trim(),
+          enabled: on.checked,
+          connection_id: read.connection_id,
+          allow_edits: read.allow_edits,
+        };
+        // An inline new connection is created first; the returned id is
+        // written into the same value before the registry is saved.
+        save(value, async () => {
+          value.connection_id = await apiState.prepare();
+        });
+        return;
+      }
+      save({
+        ...base,
+        engine: nextEngine,
+        model: (cliModel?.value || '').trim(),
+        instructions: instructions.value.trim(),
+        enabled: on.checked,
+        connection_id: '',
+        allow_edits: false,
+      });
+    } else {
+      save({
+        ...base,
+        lead: primary.value,
+        reviewer: secondary.value || null,
+        rounds: Number(rounds.value),
+        brief: brief.value.trim(),
+      });
+    }
   };
   dialog.showModal();
   name.focus();

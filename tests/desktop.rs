@@ -10,6 +10,49 @@ use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use support::{mock_agent, mock_hub, TestDir};
 
+/// Return a Windows 8.3 short path when the volume supports one.
+#[cfg(windows)]
+fn short_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let mut input: Vec<u16> = path.as_os_str().encode_wide().collect();
+    input.push(0);
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: `input` is NUL-terminated and `buffer` is writable for its length.
+    let written =
+        unsafe { GetShortPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    if written == 0 || written as usize >= buffer.len() {
+        return None;
+    }
+    buffer.truncate(written as usize);
+    Some(PathBuf::from(OsString::from_wide(&buffer)))
+}
+
+/// Return a legacy path alias that differs from the canonical long form when
+/// possible. The alias emulates sessions and startup settings recorded through
+/// a Windows short path or verbatim prefix.
+fn legacy_path_alias(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(short) = short_path(path) {
+            if short != path {
+                return short;
+            }
+        }
+        let text = path.display().to_string();
+        if text.starts_with(r"\\?\") {
+            return PathBuf::from(text);
+        }
+        PathBuf::from(format!(r"\\?\{text}"))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
 async fn spawn_desktop(workspace: &Path, data_dir: &Path) -> String {
     spawn_with_config(mock_hub(workspace, 3), data_dir).await
 }
@@ -2053,6 +2096,179 @@ test('must be repaired', () => {
         std::fs::read_to_string(repo.join("mock-delivery.txt")).unwrap(),
         "candidate"
     );
+}
+
+#[tokio::test]
+async fn restart_with_workspace_path_alias_keeps_history_and_allows_undo() {
+    let repo = TestDir::new("workspace-alias");
+    let original = "exports.fee = n => n > 100 ? 0 : 5;\n";
+    std::fs::write(repo.join("shipping.cjs"), original).unwrap();
+    std::fs::write(repo.join("shipping.test.cjs"), SHIPPING_TEST).unwrap();
+    init_repo(&repo);
+    let data = TestDir::new("workspace-alias-data");
+    let expected = navo::workspace::stable_project_identity(&repo);
+    let id = "alias-undo";
+
+    // Simulate an applied candidate recorded by an earlier process using the
+    // long project path.
+    let isolated = navo::workspace::WorkspaceManager::create(
+        &data,
+        navo::workspace::CreateRequest {
+            session_id: id.into(),
+            project: expected.clone(),
+            suite: navo::delivery::Suite::Node,
+            parent_session_id: None,
+            resume_candidate: false,
+        },
+    )
+    .unwrap();
+    std::fs::write(
+        isolated.workspace.execution.join("shipping.cjs"),
+        FIXED_SHIPPING_SOURCE,
+    )
+    .unwrap();
+    navo::workspace::WorkspaceManager::finish_run(
+        &data,
+        id,
+        true,
+        navo::workspace::AcceptanceInput {
+            current_tests_passed: true,
+            original_tests_passed: None,
+            original_replay_required: false,
+            original_test_digest: Some("digest".into()),
+        },
+    )
+    .unwrap();
+    let changes = navo::workspace::WorkspaceManager::changes(&expected, id)
+        .unwrap()
+        .unwrap();
+    let fingerprint = changes.fingerprint.clone();
+    navo::workspace::WorkspaceManager::apply(
+        &expected,
+        navo::workspace::ApplyRequest {
+            session_id: id.into(),
+            candidate_id: Some(isolated.workspace.candidate_id),
+            reviewed_fingerprint: fingerprint.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shipping.cjs")).unwrap(),
+        FIXED_SHIPPING_SOURCE
+    );
+
+    let sessions = data.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let stored = json!({
+        "id": id,
+        "task": "Fix shipping",
+        "workspace": expected.display().to_string(),
+        "status": "completed",
+        "isolate": true,
+        "delivery": {"suite": "node", "repairs": 0, "check_only": false},
+        "created_at_ms": 1,
+        "updated_at_ms": 1,
+        "events": []
+    });
+    std::fs::write(sessions.join(format!("{id}.json")), stored.to_string()).unwrap();
+    let alias = legacy_path_alias(&repo);
+    let legacy = alias.display().to_string();
+    let missing = data.join("removed-project").display().to_string();
+    for (session_id, workspace) in [
+        ("legacy-alias", legacy.as_str()),
+        ("missing-project", missing.as_str()),
+    ] {
+        let row = json!({
+            "id": session_id,
+            "task": session_id,
+            "workspace": workspace,
+            "status": "completed",
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+            "events": []
+        });
+        std::fs::write(sessions.join(format!("{session_id}.json")), row.to_string()).unwrap();
+    }
+
+    // Restart the desktop with the same project expressed through a Windows
+    // short/legacy alias.
+    let mut hub = mock_hub(&repo, 3);
+    hub.workspace = alias;
+    let base = spawn_with_config(hub, &data).await;
+    let client = Client::new();
+    let expected_text = expected.display().to_string();
+
+    let config: Value = client
+        .get(format!("{base}/api/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(config["workspace"], expected_text.as_str());
+    let projects: Vec<PathBuf> = client
+        .get(format!("{base}/api/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(projects, vec![expected]);
+
+    let rows: Vec<Value> = client
+        .get(format!("{base}/api/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let workspace_of = |session_id: &str| {
+        rows.iter().find(|row| row["id"] == session_id).unwrap()["workspace"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(workspace_of(id), expected_text);
+    assert_eq!(workspace_of("legacy-alias"), expected_text);
+    let missing_session: Value = client
+        .get(format!("{base}/api/sessions/missing-project"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(missing_session["workspace"], missing.as_str());
+
+    let review: Value = client
+        .get(format!("{base}/api/sessions/{id}/changes"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(review["status"], "applied", "{review}");
+    assert_eq!(review["fingerprint"], fingerprint.as_str(), "{review}");
+    let undo = client
+        .post(format!("{base}/api/sessions/{id}/undo"))
+        .json(&json!({"fingerprint": fingerprint}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undo.status(), StatusCode::OK);
+    let undone: Value = undo.json().await.unwrap();
+    assert_eq!(undone["status"], "reverted", "{undone}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shipping.cjs")).unwrap(),
+        original
+    );
+    assert!(sessions.join("missing-project.json").is_file());
 }
 
 /// Run explicitly when changing queue behavior. Concurrent HTTP requests all

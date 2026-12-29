@@ -64,11 +64,15 @@ function renderHistoryTurn(turn) {
   row.dataset.turn = turn.id;
   node('div', turn.task, 'question content', row);
   showSources(turn, row);
-  const engine = turn.lead_engine || turn.lead_agent || turn.lead_id;
-  const name = turn.lead_name || turn.assignment?.lead?.name || agent(engine);
+  const leadProfile = turn.assignment?.lead || null;
+  const engine = leadProfile?.engine || turn.lead_engine || turn.lead_agent || turn.lead_id;
+  const name = turn.lead_name || leadProfile?.name || agent(engine);
   const head = node(
     'div',
-    name + (turn.status === 'completed' && !turn.delivery ? '' : ' · ' + runLabel(turn)),
+    name +
+      (turn.status === 'completed' && !turn.delivery && !turn.purpose
+        ? ''
+        : ' · ' + runLabel(turn)),
     'by ' + engine,
     row,
   );
@@ -115,18 +119,18 @@ function renderAssignment(details, r) {
   const d = node('details', '', 'audit', details);
   node('summary', t('Run configuration'), '', d);
   for (const p of [a.lead, a.reviewer].filter(Boolean)) {
-    node(
-      'div',
-      p.name +
-        ' · ' +
-        agent(p.engine) +
-        ' · ' +
-        (p.model || t('Default model')) +
-        '\n' +
-        p.instructions,
-      'content',
-      d,
-    );
+    const dest = isApiProfile(p)
+      ? apiDestination(p, typeof apiConnections !== 'undefined' ? apiConnections : [])
+      : null;
+    const summary = isApiProfile(p)
+      ? [
+          p.name,
+          t(p.allow_edits ? 'Can edit approved files' : 'Read-only'),
+          p.model || t('Model missing'),
+          dest?.endpoint || t('Connection missing'),
+        ].join(' · ')
+      : p.name + ' · ' + agent(p.engine) + ' · ' + (p.model || t('Default model'));
+    node('div', summary + '\n' + p.instructions, 'content', d);
   }
   if (a.workflow)
     node(
@@ -175,13 +179,29 @@ function renderRunDetails(r, assigned) {
 
 function renderLatestTurn(r) {
   const running = active(r);
-  const assigned = (engine) =>
-    [r.assignment?.lead, r.assignment?.reviewer].find((p) => p?.engine === engine)?.name ||
-    agent(engine);
+  const assigned = (key) => {
+    const people = [r.assignment?.lead, r.assignment?.reviewer].filter(Boolean);
+    const found = people.find((p) => p.id === key || p.engine === key);
+    if (found) return found.name;
+    const listed =
+      typeof profile === 'function' && typeof catalog !== 'undefined'
+        ? catalog.profiles.find((p) => p.id === key)
+        : null;
+    return listed?.name || agent(key);
+  };
+  const roleProfile =
+    typeof profile === 'function' && typeof catalog !== 'undefined'
+      ? catalog.profiles.find((p) => p.id === r.lead_id || p.id === r.lead_agent) ||
+        [r.assignment?.lead, r.assignment?.reviewer].find(
+          (p) => p && (p.id === r.lead_agent || p.engine === r.lead_agent),
+        ) ||
+        null
+      : null;
+  const roleIcon = roleProfile?.engine || (Object.hasOwn(icons, r.lead_agent) ? r.lead_agent : '');
   node('div', r.task, 'question content', article);
   showSources(r, article);
   const runningAgent = renderRunDetails(r, assigned);
-  if (r.delivery) evidence(r, article);
+  if (r.delivery || r.purpose) evidence(r, article);
   const role = r.delivery && running && !runningAgent ? 'navo' : runningAgent || r.lead_agent;
   const local = r.delivery?.check_only;
   const failedCheck = r.status === 'failed' && latestReport(r)?.passed === false;
@@ -194,11 +214,14 @@ function renderLatestTurn(r) {
   const by = node(
     'div',
     (r.delivery && running && !runningAgent ? 'Navo' : assigned(role)) +
-      (r.status === 'completed' && !r.delivery ? '' : ' · ' + runLabel(r)),
-    'by ' + role,
+      (r.status === 'completed' && !r.delivery && !r.purpose ? '' : ' · ' + runLabel(r)),
+    'by ' + (roleIcon || role),
     article,
   );
-  by.insertAdjacentHTML('afterbegin', icon(role, 21));
+  const iconKey =
+    role === 'navo' ? 'navo' : Object.hasOwn(icons, role) ? role : roleProfile?.engine || roleIcon;
+  if (iconKey && Object.hasOwn(icons, iconKey))
+    by.insertAdjacentHTML('afterbegin', icon(iconKey, 21));
   if (running) node('i', '', r.status, by);
   if (r.output) handoffButton(r, by);
   if (r.output)
@@ -243,6 +266,9 @@ function render() {
     r?.live,
     r?.budget,
     r?.isolate,
+    r?.purpose,
+    r?.candidate_id,
+    r?.implementer_id,
     busy,
     history.map((x) => [x.id, x.status, x.updated_at_ms]),
     liveParent?.live,

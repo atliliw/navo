@@ -45,6 +45,13 @@ fn write_workspace_file(name: &str, content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deterministic advisory answer for the diagnostic scenario. It must not read
+/// or write files and must not invoke the mailbox helper.
+fn diagnosis_advisory() -> &'static str {
+    "FINAL: Diagnosis advisory (mock): inspect the supplied failure evidence \
+     and candidate diff; no tools were used."
+}
+
 /// Run the mock agent behaviour for `role`/`scenario`.
 pub fn run_mock(role: &str, scenario: &str, prompt: &str) -> Result<()> {
     // The mock changes a real fixture on repair, never a test runner result.
@@ -68,6 +75,9 @@ pub fn run_mock(role: &str, scenario: &str, prompt: &str) -> Result<()> {
         }
     }
     match scenario {
+        "diagnose" => {
+            println!("{}", diagnosis_advisory());
+        }
         "chat" => {
             if prompt.contains("Inbox messages")
                 || prompt.contains("FINAL:")
@@ -149,5 +159,16 @@ mod tests {
     #[test]
     fn unknown_scenario_is_rejected() {
         assert!(run_mock("claude", "nope", "prompt").is_err());
+    }
+
+    #[test]
+    fn diagnostic_scenario_returns_deterministic_advisory_without_side_effects() {
+        let advisory = diagnosis_advisory();
+        assert!(advisory.contains("Diagnosis advisory"));
+        assert_eq!(advisory, diagnosis_advisory());
+        // No run directory or workspace is configured here. Returning Ok proves
+        // the diagnostic scenario does not call the mailbox or write files.
+        assert!(run_mock("claude", "diagnose", "inline evidence").is_ok());
+        assert!(run_mock("codex", "diagnose", "inline evidence").is_ok());
     }
 }

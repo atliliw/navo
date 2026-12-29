@@ -1,6 +1,14 @@
 const runners = verificationCommands;
 const phaseName = (p) => t(deliveryPhaseKey(p));
 function runLabel(r) {
+  if (r.purpose === 'diagnose') {
+    if (r.status === 'queued') return label('queued');
+    if (r.status === 'running') return t('Diagnosing');
+    if (r.status === 'completed') return t('Diagnosis ready');
+    if (r.status === 'failed') return t('Diagnosis failed');
+    if (r.status === 'cancelled') return label('cancelled');
+  }
+  if (r.purpose === 'repair' && r.status === 'running' && !r.phase) return t('Repairing');
   if (!r.delivery || ['cancelled', 'queued'].includes(r.status)) return label(r.status);
   const report = r.last_check || latestReport(r);
   const phase = r.phase || r.events?.findLast((e) => e.type === 'delivery')?.phase;
@@ -124,14 +132,21 @@ function restoreVerification(r) {
   checkNotice();
 }
 
+function deliveryProfileUnavailable(person) {
+  if (!person || !person.enabled) return true;
+  if (isApiProfile(person)) return person.allow_edits !== true || !!apiProfileIssue(person);
+  return config?.tools?.[person.engine] === false;
+}
+
 function repairDraft(r, next = null) {
   if (busy || active(current)) return;
   if (task.value.trim() || references.length) return warn(t('Finish or clear your draft first.'));
   if (current?.id !== r.id || config.workspace !== r.workspace) return;
   if (next) {
-    if (!profile(next)?.enabled || config.tools?.[profile(next).engine] === false)
+    if (deliveryProfileUnavailable(profile(next)))
       return warn(t('Previous configuration unavailable. Check the team before sending.'));
     peer.checked = false;
+    if (typeof resetApiFiles === 'function') resetApiFiles();
     selectors(next, '', '');
   }
   restoreVerification(r);
@@ -262,7 +277,11 @@ function evidence(r, parent, readOnly = false) {
     },
     'subtle',
   );
-  if (r.delivery.check_only) {
+  if (!r.delivery) {
+    if (r.purpose === 'diagnose') node('div', t('Read-only diagnosis'), 'meta purposeNote', box);
+    else if (r.purpose === 'repair')
+      node('div', t('Repair handoff · same candidate and original tests'), 'meta purposeNote', box);
+  } else if (r.delivery.check_only) {
     node('div', runners[r.delivery.suite] + ' · ' + t('Local tests only'), 'meta', box);
   } else
     node(
@@ -283,9 +302,34 @@ function evidence(r, parent, readOnly = false) {
       'baselineNote',
       box,
     );
+  if (r.delivery && r.purpose === 'diagnose')
+    node('div', t('Read-only diagnosis'), 'baselineNote purposeNote', box);
+  else if (r.delivery && r.purpose === 'repair')
+    node(
+      'div',
+      t('Repair handoff · same candidate and original tests'),
+      'baselineNote purposeNote',
+      box,
+    );
+  if (r.candidate_id)
+    node(
+      'div',
+      format('Candidate · {value}', { value: String(r.candidate_id).slice(0, 12) }),
+      'baselineNote',
+      box,
+    );
   const report = latestReport(r);
   renderComparison(r, reports, box);
   renderBudget(r, box);
+  const diagnosis = r.purpose === 'diagnose';
+  if (
+    !active(r) &&
+    typeof renderUsagePanel === 'function' &&
+    (r.delivery || r.purpose || r.usage || r.budget)
+  ) {
+    const slot = node('div', '', 'usageSlot', box);
+    renderUsagePanel(r.id, slot);
+  }
   const changes = typeof reviewLastChanges === 'function' ? reviewLastChanges(r.id) : null;
   const outcome = deliveryOutcome(r, changes, { tools: config?.tools || {} });
   if (outcome.kind !== 'ordinary') {
@@ -293,6 +337,27 @@ function evidence(r, parent, readOnly = false) {
     node('strong', t(outcome.title), '', callout);
     if (outcome.detail) node('div', t(outcome.detail), 'outcomeDetail', callout);
     if (outcome.next) node('div', t(outcome.next), 'outcomeNext', callout);
+  }
+  if (
+    !diagnosis &&
+    r.delivery &&
+    !r.delivery.check_only &&
+    r.status === 'failed' &&
+    !active(r) &&
+    config?.tools?.[r.delivery.suite] !== false &&
+    typeof diagnoseTargetFor === 'function'
+  ) {
+    const target = diagnoseTargetFor(r);
+    if (target?.suggest && !target.issue)
+      node(
+        'div',
+        format(
+          'Suggested by project default: ask {name} to diagnose the failure before repairing.',
+          { name: target.name },
+        ),
+        'handoffSuggestion',
+        box,
+      );
   }
   if (!active(r)) keepOriginals(r, box);
   if (r.status === 'failed') {
@@ -302,7 +367,7 @@ function evidence(r, parent, readOnly = false) {
     if (note) {
       const details = node('details', '', 'agentNote', box);
       const author = [r.assignment?.lead, r.assignment?.reviewer].find(
-        (p) => p?.engine === note.agent,
+        (p) => p?.engine === note.agent || p?.id === note.agent,
       );
       node('summary', (author?.name || agent(note.agent)) + ' · ' + t('Agent notes'), '', details);
       node('div', note.final_text, 'content', details);
@@ -316,15 +381,25 @@ function evidence(r, parent, readOnly = false) {
     r.status === 'failed' &&
     !active(r) &&
     (failedReport || !report || report.exit_code === null || !!r.budget?.stop_reason);
-  if (canRepair) {
+  if (canRepair && !diagnosis) {
     action(actions, 'Prepare fix', () => repairDraft(r), 'repairAction');
     if (!r.delivery.check_only) {
-      // Stay in this conversation so the new engine inherits the same
+      // Stay in this conversation so the next agent inherits the same
       // original tests. A click creates an editable draft, never a model call.
-      const previous = r.assignment?.lead?.engine || profile(lead.value)?.engine;
-      const next = enabled().find(
-        (p) => p.engine !== previous && config.tools?.[p.engine] !== false,
+      const previousProfile = r.assignment?.lead || profile(lead.value) || null;
+      const previousKey =
+        typeof profileProviderKey === 'function'
+          ? profileProviderKey(previousProfile)
+          : previousProfile?.engine;
+      const candidates = enabled().filter(
+        (p) => p.id !== previousProfile?.id && !deliveryProfileUnavailable(p),
       );
+      const next =
+        candidates.find(
+          (p) =>
+            (typeof profileProviderKey === 'function' ? profileProviderKey(p) : p.engine) !==
+            previousKey,
+        ) || candidates[0];
       if (next) {
         const button = action(actions, '', () => repairDraft(r, next.id));
         button.textContent = format('Hand off to {name}', { name: next.name });
@@ -334,22 +409,98 @@ function evidence(r, parent, readOnly = false) {
       }
     }
   }
-  if (r.delivery && !r.delivery.check_only && !active(r) && typeof openChanges === 'function') {
+  if (
+    r.delivery &&
+    !r.delivery.check_only &&
+    !diagnosis &&
+    !active(r) &&
+    typeof openChanges === 'function'
+  ) {
     action(actions, 'Review changes', () => openChanges(r)).title = t(
       'Inspect the candidate patch, apply it, undo an applied patch, or discard it.',
     );
   }
-  if (r.delivery && !r.delivery.check_only && r.status === 'failed' && !active(r)) {
+  if (r.delivery && !r.delivery.check_only && !diagnosis && r.status === 'failed' && !active(r)) {
     action(actions, 'Run local check', () => submitRun(r.delivery.suite, r.id)).title = t(
       'Runs tests in the project folder without calling an agent.',
     );
   }
-  if (!active(r) && report) {
+  if (
+    !diagnosis &&
+    r.delivery &&
+    !r.delivery.check_only &&
+    r.status === 'failed' &&
+    !active(r) &&
+    config?.tools?.[r.delivery.suite] !== false &&
+    typeof diagnoseTargetFor === 'function'
+  ) {
+    const target = diagnoseTargetFor(r);
+    if (target) {
+      const button = action(
+        actions,
+        '',
+        () => openHandoffPreview(r, 'diagnose', target.id),
+        'diagnoseAction',
+      );
+      button.textContent = target.name
+        ? format('Ask {name} to diagnose', { name: target.name })
+        : t('Ask for diagnosis');
+      button.disabled = !!target.issue;
+      button.title = target.issue
+        ? t(policyIssueText(target.issue))
+        : t('Preview the exact handoff text and read-only diagnosis access before any model call.');
+      if (target.issue && typeof openPolicyDialog === 'function')
+        action(actions, 'Fix team', () => openPolicyDialog(), 'subtle').title = t(
+          policyIssueText(target.issue),
+        );
+    }
+  }
+  if (diagnosis && !active(r)) {
+    if (r.status === 'completed' && typeof returnTargetFor === 'function') {
+      const target = returnTargetFor(r);
+      if (target) {
+        const button = action(
+          actions,
+          '',
+          () => openHandoffPreview(r, 'repair', target.id),
+          'repairAction',
+        );
+        button.textContent = format('Return to {name} to repair', { name: target.name });
+        button.disabled = !!target.issue;
+        button.title = target.issue
+          ? t(policyIssueText(target.issue))
+          : t(
+              'Preview a repair handoff for the same candidate, original tests and remaining budget.',
+            );
+        if (target.issue && typeof openPolicyDialog === 'function')
+          action(actions, 'Fix team', () => openPolicyDialog(), 'subtle').title = t(
+            policyIssueText(target.issue),
+          );
+      }
+    }
+    if (
+      (r.status === 'failed' || r.status === 'cancelled') &&
+      typeof diagnoseTargetFor === 'function'
+    ) {
+      const target = diagnoseTargetFor(r);
+      if (target) {
+        const button = action(
+          actions,
+          'Try diagnosis again',
+          () => openHandoffPreview(r, 'diagnose', target.id),
+          'subtle',
+        );
+        button.disabled = !!target.issue;
+        if (target.issue) button.title = t(policyIssueText(target.issue));
+      }
+    }
+  }
+  if (!active(r) && report && r.delivery && !diagnosis) {
     action(actions, 'Run tests again', () => submitRun(r.delivery.suite, r.id)).title =
       runners[r.delivery.suite];
   }
   if (report) action(actions, 'View test report', () => openReport(r));
-  if (!active(r) && report) {
+  if (!active(r) && report && r.delivery) {
     action(actions, 'Copy summary', async () => {
       try {
         await navigator.clipboard.writeText(verificationSummary(r, t));

@@ -56,6 +56,7 @@
           <div id="composer">
             <div id="references" hidden></div>
             <textarea id="task" rows="3" maxlength="32768"></textarea>
+            <div id="policyBar" hidden></div>
             <div id="route">
               <select id="flow" data-label="Workflow" aria-label="Workflow"></select>
               <button id="memory" data-icon="memory" data-label="Project memory">
@@ -80,6 +81,7 @@
                 </select>
               </label>
             </div>
+            <div id="apiNotice" hidden></div>
             <div id="ordinaryWarning" hidden></div>
             <div id="checkNotice" hidden></div>
             <div id="plan" hidden>
@@ -133,6 +135,7 @@
                   <span data-t="Reset baseline to current test files"></span>
                 </label>
               </div>
+              <div id="apiFiles" hidden></div>
               <div id="planNote" class="planNote"></div>
               <div id="planRecommendation"></div>
               <div id="planHandoff" hidden></div>
@@ -209,6 +212,28 @@
         <button id="changesClose" data-icon="close" data-label="Close"></button>
       </header>
       <div id="changesBody"></div>
+    </dialog>
+    <dialog id="policyDialog" aria-labelledby="policyTitle">
+      <header>
+        <strong id="policyTitle" data-t="Project default team"></strong>
+        <button id="policyClose" data-icon="close" data-label="Close"></button>
+      </header>
+      <form id="policyForm"></form>
+    </dialog>
+    <dialog id="handoffDialog" aria-labelledby="handoffTitle">
+      <header>
+        <strong id="handoffTitle" data-t="Handoff preview"></strong>
+        <span id="handoffPurpose" class="badge"></span>
+        <button id="handoffClose" data-icon="close" data-label="Close"></button>
+      </header>
+      <div id="handoffBody"></div>
+    </dialog>
+    <dialog id="connectionDialog" aria-labelledby="connectionTitle">
+      <header>
+        <strong id="connectionTitle"></strong>
+        <button id="connectionClose" data-icon="close" data-label="Close"></button>
+      </header>
+      <div id="connectionBody"></div>
     </dialog>
     <dialog id="pilotDialog" aria-labelledby="pilotTitle">
       <header>

@@ -26,6 +26,9 @@ const phaseKeys = {
   implement: 'Implement',
   test: 'Testing',
   repair: 'Repair',
+  diagnose: 'Diagnosis',
+  diagnosis: 'Diagnosis',
+  verify: 'Verifying',
   review: 'Review',
   revision: 'Changes requested',
   retest: 'Retesting',
@@ -214,6 +217,92 @@ function deliveryPhaseKey(phase) {
   return phaseKeys[phase] || 'Preparing';
 }
 
+// Purpose labels come from session records. Older records have no purpose.
+function purposeLabel(purpose) {
+  if (purpose === 'diagnose') return 'Diagnosis';
+  if (purpose === 'repair') return 'Repair';
+  return '';
+}
+
+// One usage record per physical call. A call ID may appear in several
+// handoff views, so deduplicate by call_id before summing anything.
+function usageModel(data) {
+  if (!data || typeof data !== 'object') return null;
+  const seen = new Set();
+  const calls = [];
+  for (const raw of Array.isArray(data.calls) ? data.calls : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const id = typeof raw.call_id === 'string' ? raw.call_id : '';
+    if (id) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+    }
+    calls.push({
+      call_id: id,
+      phase: typeof raw.phase === 'string' ? raw.phase : '',
+      profile_id: typeof raw.profile_id === 'string' ? raw.profile_id : '',
+      prompt_bytes: nonNegative(raw.prompt_bytes),
+      elapsed_ms: nonNegative(raw.elapsed_ms),
+      input_tokens: nonNegative(raw.input_tokens),
+      output_tokens: nonNegative(raw.output_tokens),
+      missing_usage: raw.missing_usage === true,
+      cache_read_tokens: nonNegative(raw.cache_read_tokens),
+      cache_write_tokens: nonNegative(raw.cache_write_tokens),
+      stop_reason: typeof raw.stop_reason === 'string' && raw.stop_reason ? raw.stop_reason : null,
+      endpoint: typeof raw.endpoint === 'string' ? raw.endpoint : '',
+      model: typeof raw.model === 'string' ? raw.model : '',
+      protocol: typeof raw.protocol === 'string' ? raw.protocol : '',
+    });
+  }
+  const legacy = data.legacy === true;
+  const reportedMissing = nonNegative(data.missing_usage);
+  const flaggedMissing = calls.filter((call) => call.missing_usage).length;
+  const missing_usage = calls.length ? Math.max(reportedMissing, flaggedMissing) : reportedMissing;
+  const computedTokens = calls.reduce(
+    (sum, call) => sum + (call.missing_usage ? 0 : call.input_tokens + call.output_tokens),
+    0,
+  );
+  const rawTotal = Number(data.total_tokens);
+  const total_tokens = Number.isFinite(rawTotal) && rawTotal >= 0 ? rawTotal : computedTokens;
+  const rawPrompt = Number(data.prompt_bytes);
+  const prompt_bytes =
+    Number.isFinite(rawPrompt) && rawPrompt >= 0
+      ? rawPrompt
+      : calls.reduce((sum, call) => sum + call.prompt_bytes, 0);
+  const phases = [];
+  const byPhase = new Map();
+  for (const call of calls) {
+    const key = call.phase || '';
+    if (!byPhase.has(key)) {
+      const phase = {
+        phase: key,
+        calls: 0,
+        elapsed_ms: 0,
+        prompt_bytes: 0,
+        reported_tokens: 0,
+        missing_usage: 0,
+      };
+      byPhase.set(key, phase);
+      phases.push(phase);
+    }
+    const phase = byPhase.get(key);
+    phase.calls += 1;
+    phase.elapsed_ms += call.elapsed_ms;
+    phase.prompt_bytes += call.prompt_bytes;
+    if (call.missing_usage) phase.missing_usage += 1;
+    else phase.reported_tokens += call.input_tokens + call.output_tokens;
+  }
+  return {
+    calls,
+    phases,
+    total_tokens,
+    missing_usage,
+    prompt_bytes,
+    legacy,
+    complete: missing_usage === 0,
+  };
+}
+
 // Backend recommendation reasons are English sentences with positional
 // values. Convert known templates so the UI can localize them with format().
 function recommendationReasonModel(reason) {
@@ -304,9 +393,14 @@ function recommendationModel(recommendation, profiles = [], leadId = '', tools =
   const current = list.find((profile) => profile.id === leadId) || null;
   const samples = nonNegative(recommendation.samples);
   const engine = target?.engine || agent;
-  const name = target?.name || { claude: 'Claude Code', codex: 'Codex' }[agent] || agent || '';
+  const name =
+    target?.name ||
+    { claude: 'Claude Code', codex: 'Codex', api: 'Custom API' }[agent] ||
+    agent ||
+    '';
   const reason = typeof recommendation.reason === 'string' ? recommendation.reason : '';
   const reasonModel = recommendationReasonModel(reason);
+  const apiIssue = target && typeof apiProfileIssue === 'function' ? apiProfileIssue(target) : '';
   return {
     agent: target?.id || agent,
     engine,
@@ -317,7 +411,8 @@ function recommendationModel(recommendation, profiles = [], leadId = '', tools =
     samples,
     insufficient: samples < 5,
     profile: target,
-    available: !!target?.enabled && (!engine || tools?.[engine] !== false),
+    available:
+      !!target?.enabled && !apiIssue && (!engine || engine === 'api' || tools?.[engine] !== false),
     matches: !!target && target.id === leadId,
     manual: !!leadId && target?.id !== leadId,
     currentName: current?.name || leadId || '',
@@ -566,23 +661,111 @@ function outcomeFormat(key, values) {
 function deliveryOutcome(run, changes = null, options = {}) {
   const tools = options.tools || {};
   const delivery = run?.delivery;
-  if (!delivery)
-    return {
-      kind: 'ordinary',
-      tone: 'info',
-      title: 'Ordinary chat',
-      detail: 'Ordinary chat works directly in the project folder and can change files.',
-      next: 'Choose Verify to run an agent in an isolated copy and require review before applying.',
-    };
-  const suite = delivery.suite;
   const phase = latestDeliveryPhase(run);
   const report = latestReportOf(run);
+  const status = run?.status;
+  const changeStatus = changes?.status || '';
+  const activeStatus = ['queued', 'running'].includes(status);
+  // Serialized session records carry the lead/reviewer engine inside the
+  // assignment; summaries may expose lead_engine/reviewer_engine directly.
+  const leadIsApi =
+    run?.lead_engine === 'api' ||
+    run?.lead_agent === 'api' ||
+    run?.assignment?.lead?.engine === 'api';
+  const apiRun =
+    leadIsApi || run?.reviewer_engine === 'api' || run?.assignment?.reviewer?.engine === 'api';
+  // A read-only diagnosis is advice for the implementer. It never counts as
+  // acceptance and never unlocks a patch, even when the diagnosis finished.
+  if (run?.purpose === 'diagnose') {
+    if (activeStatus)
+      return {
+        kind: status === 'queued' ? 'queued' : 'diagnosis_running',
+        tone: 'pending',
+        title: status === 'queued' ? 'Queued' : 'Diagnosing',
+        detail:
+          phase && status === 'running'
+            ? outcomeFormat('Current phase: {phase}', {
+                phase: outcomeTranslate(deliveryPhaseKey(phase)),
+              })
+            : outcomeTranslate('Diagnosis in progress. The candidate is unchanged.'),
+        next: 'Wait for the diagnosis to finish or stop the task.',
+      };
+    if (status === 'completed')
+      return {
+        kind: 'diagnosis',
+        tone: 'info',
+        title: 'Diagnosis ready',
+        detail:
+          'Diagnosis findings are advice only. The candidate is unchanged and acceptance still requires the original tests.',
+        next: 'Return the diagnosis to the implementer to repair the candidate, or review the findings.',
+      };
+    if (status === 'cancelled')
+      return {
+        kind: 'diagnosis_stopped',
+        tone: 'info',
+        title: 'Diagnosis stopped',
+        detail: 'The diagnosis was stopped. The candidate is unchanged.',
+        next: 'Try the diagnosis again or continue repairing the candidate.',
+      };
+    return {
+      kind: 'diagnosis_failed',
+      tone: 'fail',
+      title: 'Diagnosis did not finish',
+      detail: run.error || 'No diagnosis was produced. The candidate is unchanged.',
+      next: 'Try the diagnosis again or continue repairing the candidate.',
+    };
+  }
+  if (!delivery) {
+    // Only an API lead makes ordinary chat read-only. A CLI lead paired with an
+    // API reviewer still works directly in the project folder.
+    if (!leadIsApi)
+      return {
+        kind: 'ordinary',
+        tone: 'info',
+        title: 'Ordinary chat',
+        detail: 'Ordinary chat works directly in the project folder and can change files.',
+        next: 'Choose Verify to run an agent in an isolated copy and require review before applying.',
+      };
+    // Plain API chat has no delivery plan and never writes project files
+    // automatically, so keep its outcome read-only and separate from CLI chat.
+    const budget = budgetModel(run.budget);
+    if (activeStatus)
+      return {
+        kind: status === 'queued' ? 'queued' : 'running',
+        tone: 'pending',
+        title:
+          status === 'queued' ? 'Queued' : phase === 'blocked' ? 'Check incomplete' : 'Running',
+        detail: phase
+          ? outcomeFormat('Current phase: {phase}', {
+              phase: outcomeTranslate(deliveryPhaseKey(phase)),
+            })
+          : outcomeTranslate('Preparing the run.'),
+        next: 'Wait for the current check to finish or stop the task.',
+      };
+    if (status === 'failed')
+      return {
+        kind: budget?.stop_reason ? 'budget_stopped' : 'cli_failed',
+        tone: 'fail',
+        title: budget?.stop_reason ? 'Execution stopped' : 'Agent request failed',
+        detail:
+          stopReasonKey(budget?.stop_reason) || run.error || 'No verified patch was produced.',
+        next: budget?.stop_reason
+          ? budgetStopNextKey(budget.stop_reason)
+          : 'Review the provider error, then hand off to another agent or run a local check.',
+      };
+    return {
+      kind: 'api_ordinary',
+      tone: 'info',
+      title: 'Ordinary chat',
+      detail:
+        "Plain API chat may send this agent's role instructions, your messages, conversation history and selected references. It does not access project files automatically; choose Verify to approve files for a candidate patch.",
+      next: 'Choose Verify to run an agent in an isolated copy and require review before applying.',
+    };
+  }
+  const suite = delivery.suite;
   const baseline = Array.isArray(run.events)
     ? run.events.find((event) => event?.type === 'test_baseline')
     : null;
-  const status = run.status;
-  const changeStatus = changes?.status || '';
-  const activeStatus = ['queued', 'running'].includes(status);
   if (tools[suite] === false)
     return {
       kind: 'runner_missing',
@@ -625,11 +808,17 @@ function deliveryOutcome(run, changes = null, options = {}) {
     return {
       kind: budget?.stop_reason ? 'budget_stopped' : 'cli_failed',
       tone: 'fail',
-      title: budget?.stop_reason ? 'Execution stopped' : 'Agent CLI failed',
+      title: budget?.stop_reason
+        ? 'Execution stopped'
+        : apiRun
+          ? 'Agent request failed'
+          : 'Agent CLI failed',
       detail: stopReasonKey(budget?.stop_reason) || run.error || 'No verified patch was produced.',
       next: budget?.stop_reason
         ? budgetStopNextKey(budget.stop_reason)
-        : 'Review the failure, then hand off to another agent or run a local check.',
+        : apiRun
+          ? 'Review the provider error, then hand off to another agent or run a local check.'
+          : 'Review the failure, then hand off to another agent or run a local check.',
     };
   }
   if (status === 'failed' || status === 'cancelled') {
@@ -789,9 +978,13 @@ function deliveryOutcome(run, changes = null, options = {}) {
 
 function handoffModel(run, targetProfile = null, profiles = []) {
   if (!run) return null;
+  const providerKey = (profile) => {
+    if (!profile) return '';
+    return profile.engine === 'api' ? 'api:' + (profile.connection_id || '') : profile.engine || '';
+  };
   const lead = run.assignment?.lead || null;
-  const previousEngine = lead?.engine || run.lead_engine || run.lead_agent || '';
-  const targetEngine = targetProfile?.engine || '';
+  const previousEngine = providerKey(lead) || run.lead_engine || run.lead_agent || '';
+  const targetEngine = providerKey(targetProfile);
   const budget = budgetModel(run.budget);
   const baseline = Array.isArray(run.events)
     ? run.events.find((event) => event?.type === 'test_baseline')
@@ -844,6 +1037,8 @@ if (typeof module !== 'undefined')
     stopReasonKeys,
     phaseKeys,
     deliveryPhaseKey,
+    purposeLabel,
+    usageModel,
     recommendationReasonModel,
     parseLimitsInput,
     limitsFromBudget,

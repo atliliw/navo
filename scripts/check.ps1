@@ -1,9 +1,11 @@
 # Run from any directory. Use -Stress to include the concurrent HTTP queue test.
+# Use -TargetDir to override the Cargo target directory (defaults to ./target).
 [CmdletBinding()]
 param(
     [switch]$Stress,
     [ValidateRange(1, 100)]
-    [int]$Repeat = 1
+    [int]$Repeat = 1,
+    [string]$TargetDir = 'target'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,11 +20,12 @@ function Invoke-NavoCheck {
     }
 }
 
-Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
+$root = Split-Path -Parent $PSScriptRoot
+Push-Location -LiteralPath $root
 try {
     # Use the same artifacts as the desktop launcher even if another project
     # sets a global CARGO_TARGET_DIR.
-    $build = @('--locked', '--target-dir', 'target')
+    $build = @('--locked', '--target-dir', $TargetDir)
     Invoke-NavoCheck cargo @('fmt', '--package', 'navo', '--', '--check')
     Invoke-NavoCheck npm.cmd @('exec', '--yes', '--package=prettier@3.6.2', '--',
         'prettier', '--check', 'web/*.{js,css,html}', 'tests/*.cjs')
@@ -30,7 +33,11 @@ try {
 
     for ($run = 1; $run -le $Repeat; $run++) {
         Write-Host "Test pass $run of $Repeat"
-        Invoke-NavoCheck node @('--test', 'tests/threads.test.cjs', 'tests/checks.test.cjs', 'tests/pilot.test.cjs', 'tests/review.test.cjs', 'tests/ui.test.cjs')
+        # Discover every Node test file so new frontend regressions run automatically.
+        $nodeTests = @(Get-ChildItem -LiteralPath (Join-Path $root 'tests') -Filter '*.test.cjs' -File |
+            Sort-Object -Property Name |
+            ForEach-Object { "tests/$($_.Name)" })
+        Invoke-NavoCheck node (@('--test') + $nodeTests)
         Invoke-NavoCheck cargo (@('test') + $build)
         if ($Stress) {
             Invoke-NavoCheck cargo (@('test') + $build + @('--test', 'desktop',

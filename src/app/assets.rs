@@ -25,6 +25,16 @@ const APP_JS: &str = concat!(
     "\n",
     include_str!("../../web/artwork.js"),
     "\n",
+    include_str!("../../web/connections.js"),
+    "\n",
+    include_str!("../../web/api.js"),
+    "\n",
+    include_str!("../../web/connection-ui.js"),
+    "\n",
+    include_str!("../../web/api-files.js"),
+    "\n",
+    include_str!("../../web/api-agent.js"),
+    "\n",
     include_str!("../../web/manager.js"),
     "\n",
     include_str!("../../web/welcome.js"),
@@ -41,7 +51,13 @@ const APP_JS: &str = concat!(
     "\n",
     include_str!("../../web/memory.js"),
     "\n",
+    include_str!("../../web/policy.js"),
+    "\n",
     include_str!("../../web/preflight.js"),
+    "\n",
+    include_str!("../../web/handoff.js"),
+    "\n",
+    include_str!("../../web/usage.js"),
     "\n",
     include_str!("../../web/changes.js"),
     "\ntranslate(); sync(); artwork();\n"
@@ -59,7 +75,11 @@ const STYLE_CSS: &str = concat!(
     "\n",
     include_str!("../../web/memory.css"),
     "\n",
-    include_str!("../../web/changes.css")
+    include_str!("../../web/changes.css"),
+    "\n",
+    include_str!("../../web/handoff.css"),
+    "\n",
+    include_str!("../../web/connections.css")
 );
 
 fn asset(content_type: &'static str, bytes: &'static [u8]) -> impl IntoResponse {

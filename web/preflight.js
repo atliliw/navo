@@ -156,6 +156,10 @@ function planIssue() {
     return t(
       'Uncommitted test changes need a baseline choice. Reset the baseline or stop before starting.',
     );
+  if (typeof apiFilesIssueText === 'function') {
+    const apiProblem = apiFilesIssueText();
+    if (apiProblem) return apiProblem;
+  }
   return '';
 }
 
@@ -172,6 +176,27 @@ function renderPlanFacts(facts, model, state) {
   const projectLine = node('div', '', 'planLine', facts);
   node('strong', t('Project'), '', projectLine);
   node('span', workspace, 'planPath', projectLine);
+  const leadProfile = typeof profile === 'function' && lead ? profile(lead.value) : null;
+  if (isApiProfile(leadProfile)) {
+    const dest = apiDestination(
+      leadProfile,
+      typeof apiConnections !== 'undefined' ? apiConnections : [],
+    );
+    const targetLine = node('div', '', 'planLine', facts);
+    node('strong', t('Target address'), '', targetLine);
+    node('code', dest?.endpoint || t('Connection missing'), '', targetLine);
+    const modelLine = node('div', '', 'planLine', facts);
+    node('strong', t('Model'), '', modelLine);
+    node('span', dest?.model || t('Model missing'), '', modelLine);
+    const accessLine = node('div', '', 'planLine', facts);
+    node('strong', t('Permissions'), '', accessLine);
+    node(
+      'span',
+      t(leadProfile.allow_edits ? 'Can edit approved files' : 'Read-only'),
+      'apiPlanAccess',
+      accessLine,
+    );
+  }
   const commandLine = node('div', '', 'planLine', facts);
   node('strong', t('Command'), '', commandLine);
   node('code', model.command, '', commandLine);
@@ -329,12 +354,7 @@ function renderPlanRecommendation(box, recommendation, locked) {
   if (recommendation.insufficient)
     node('div', t('Limited evidence (fewer than five comparable runs).'), 'planNote', box);
   if (!recommendation.available)
-    node(
-      'div',
-      t('The recommended agent is disabled or its CLI is not available.'),
-      'planWarning',
-      box,
-    );
+    node('div', t('The recommended agent is disabled or not available.'), 'planWarning', box);
   if (recommendation.manual) {
     const manualLine = node('div', '', 'planRecManual', box);
     node(
@@ -358,7 +378,15 @@ function renderPlanRecommendation(box, recommendation, locked) {
         'Use recommendation',
         () => {
           const id = recommendation.agent;
-          if (!id || !profile(id)?.enabled || config?.tools?.[profile(id).engine] === false) return;
+          const target = profile(id);
+          if (
+            !id ||
+            !target?.enabled ||
+            (isApiProfile(target)
+              ? !!apiProfileIssue(target)
+              : config?.tools?.[target.engine] === false)
+          )
+            return;
           localStorage.setItem('agentHub.lead', id);
           selectors(id, reviewer.value, '');
           preferences();
@@ -516,6 +544,7 @@ function renderPlan() {
     recommendation.replaceChildren();
   }
   renderPlanHandoff(handoff);
+  if (typeof renderApiFilesPanel === 'function') renderApiFilesPanel();
   refreshSendButton();
 }
 
@@ -524,8 +553,15 @@ function updateOrdinaryWarning() {
   if (!box) return;
   const suite = el('suite')?.value || '';
   box.hidden = !!suite;
-  box.textContent = suite
-    ? ''
+  if (suite) {
+    box.textContent = '';
+    return;
+  }
+  const leadProfile = typeof profile === 'function' && lead ? profile(lead.value) : null;
+  box.textContent = isApiProfile(leadProfile)
+    ? t(
+        "Plain API chat may send this agent's role instructions, your messages, conversation history and selected references. It does not access project files automatically; choose Verify to approve files for a candidate patch.",
+      )
     : t(
         'Ordinary chat works directly in the project folder and can read or change files. Choose Verify to run an agent in an isolated copy and review changes before applying.',
       );

@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::agent::{run_turn, AgentTurnInput, TurnResult};
 use crate::config::HubConfig;
 use crate::mailbox::{list_messages, send_message, AgentMessage};
+use crate::runtime::api;
 
 const TRANSCRIPT_TAIL_CHARS: usize = 6000;
 
@@ -144,6 +145,42 @@ impl CollaborativeChain {
         if task.is_empty() {
             return Err(anyhow!("task must not be empty"));
         }
+        // Resolve the lead runtime without ever falling back to a CLI when an
+        // API profile was configured but is missing or misnamed.
+        let raw_lead = self.config.lead_agent.as_str();
+        let lead = if api::is_api(&self.config, raw_lead) {
+            raw_lead.to_string()
+        } else if raw_lead.eq_ignore_ascii_case("codex") {
+            "codex".to_string()
+        } else if raw_lead.eq_ignore_ascii_case("claude") {
+            "claude".to_string()
+        } else {
+            return Err(anyhow!("Unknown agent runtime: {raw_lead}"));
+        };
+        let peer_agent = self
+            .config
+            .reviewer_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| match lead.as_str() {
+                "claude" => "codex".to_string(),
+                "codex" => "claude".to_string(),
+                _ => String::new(),
+            });
+        let peer_review = self.config.peer_review;
+        if peer_review {
+            if peer_agent.is_empty() {
+                return Err(anyhow!("No reviewer is configured for this run"));
+            }
+            if peer_agent.as_str() == lead.as_str() {
+                return Err(anyhow!("Reviewer must be a different profile"));
+            }
+            if !api::is_known_runtime(&self.config, &peer_agent) {
+                return Err(anyhow!("Unknown reviewer runtime: {peer_agent}"));
+            }
+        }
         let workspace = self.config.workspace.clone();
         std::fs::create_dir_all(&workspace)
             .with_context(|| format!("create workspace {}", workspace.display()))?;
@@ -152,13 +189,6 @@ impl CollaborativeChain {
         std::fs::create_dir_all(run_dir.join("messages"))
             .with_context(|| format!("create run dir {}", run_dir.display()))?;
         let transcript_path = run_dir.join("transcript.md");
-        let lead = if self.config.lead_agent.eq_ignore_ascii_case("codex") {
-            "codex"
-        } else {
-            "claude"
-        };
-        let peer_agent = if lead == "claude" { "codex" } else { "claude" };
-        let peer_review = self.config.peer_review;
         let mut transcript = String::new();
         transcript.push_str("# Navo run\n\n");
         transcript.push_str(&format!("- run_id: `{run_id}`\n"));
@@ -213,11 +243,10 @@ impl CollaborativeChain {
                 delivered.insert(message.id.clone());
             }
 
-            let other = if current == lead { peer_agent } else { lead };
-            let cli = if current == "claude" {
-                &self.config.claude
+            let other = if current.as_str() == lead.as_str() {
+                peer_agent.as_str()
             } else {
-                &self.config.codex
+                lead.as_str()
             };
             let recent = if peer_review {
                 tail_chars(&transcript, TRANSCRIPT_TAIL_CHARS)
@@ -233,35 +262,61 @@ impl CollaborativeChain {
                     inbox: inbox.clone(),
                 },
             );
-            // `run_turn` snapshots the input into an owned future, so the
-            // borrowed turn input is released before the await point.
-            let turn_future = {
-                let assigned;
-                let turn_task = if let Some(role) = self.config.roles.get(&current) {
-                    assigned = format!("{role}\n\nUser task:\n{task}");
-                    assigned.as_str()
-                } else {
-                    task.as_str()
-                };
-                let turn_input = AgentTurnInput {
-                    agent: &current,
-                    peer: other,
-                    task: turn_task,
-                    run_dir: &run_dir,
-                    workspace: &workspace,
-                    helper_command: &self.config.helper_command,
-                    inbox: &inbox,
-                    recent_transcript: &recent,
-                    peer_enabled: peer_review,
-                };
-                run_turn(
-                    cli,
-                    self.config.turn_timeout,
-                    &self.config.helper_command,
-                    &turn_input,
-                )
+            // Include the role instructions for the runtime key in every turn.
+            // `run_turn` snapshots the input into an owned future, while API
+            // calls use the same prompt text through `providers::invoke`.
+            let turn_task = if let Some(role) = self.config.roles.get(&current) {
+                format!("{role}\n\nUser task:\n{task}")
+            } else {
+                task.clone()
             };
-            let result = match turn_future.await {
+            let turn_result: Result<TurnResult> = if api::is_api(&self.config, &current) {
+                let prompt = if peer_review {
+                    // HTTP providers receive the peer context without local
+                    // workspace paths or CLI helper plumbing.
+                    let recent = api::scrub_workspace(&recent, &workspace);
+                    api::peer_prompt(&current, other, &turn_task, &inbox, &recent)
+                } else {
+                    api::direct_prompt(&turn_task)
+                };
+                Box::pin(api::invoke_turn(
+                    &self.config,
+                    &current,
+                    &prompt,
+                    peer_review,
+                ))
+                .await
+            } else {
+                let cli = match current.as_str() {
+                    "claude" => Ok(&self.config.claude),
+                    "codex" => Ok(&self.config.codex),
+                    unknown => Err(anyhow!("Unknown agent runtime: {unknown}")),
+                };
+                match cli {
+                    Ok(cli) => {
+                        let turn_input = AgentTurnInput {
+                            agent: &current,
+                            peer: other,
+                            task: &turn_task,
+                            run_dir: &run_dir,
+                            workspace: &workspace,
+                            helper_command: &self.config.helper_command,
+                            inbox: &inbox,
+                            recent_transcript: &recent,
+                            peer_enabled: peer_review,
+                        };
+                        Box::pin(run_turn(
+                            cli,
+                            self.config.turn_timeout,
+                            &self.config.helper_command,
+                            &turn_input,
+                        ))
+                        .await
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            let result = match turn_result {
                 Ok(result) => result,
                 Err(err) => {
                     let message = format!("{err:#}");
@@ -343,7 +398,7 @@ impl CollaborativeChain {
                 break;
             }
             let candidate_final = candidate_final(&result);
-            let is_lead = current == lead;
+            let is_lead = current.as_str() == lead.as_str();
             if is_lead {
                 if candidate_final.is_some() {
                     lead_final = candidate_final.clone();
@@ -359,8 +414,8 @@ impl CollaborativeChain {
                         // so the peer has something concrete to review.
                         let relay = synthesize_relay(
                             &run_dir,
-                            lead,
-                            peer_agent,
+                            &lead,
+                            &peer_agent,
                             &format!(
                                 "Lead candidate answer for your review:\n{candidate}\n\nReview it, check the shared workspace, and reply with your findings or approval."
                             ),
@@ -383,7 +438,7 @@ impl CollaborativeChain {
                 if lead_final.is_some() {
                     let unread_to_lead = messages_after
                         .iter()
-                        .any(|m| m.to == lead && !delivered.contains(&m.id));
+                        .any(|m| m.to == lead.as_str() && !delivered.contains(&m.id));
                     if unread_to_lead {
                         // Peer already sent a reply through the mailbox.
                     } else if let Some(peer_output) = peer_review_text(&result) {
@@ -392,7 +447,7 @@ impl CollaborativeChain {
                         let relay = synthesize_relay(
                             &run_dir,
                             &current,
-                            lead,
+                            &lead,
                             &format!("Peer review from {current} (auto-relayed):\n{peer_output}"),
                         )?;
                         emit(
@@ -563,5 +618,56 @@ mod tests {
         assert_send(chain.run_task("task"));
         assert_send(chain.run_task_with_outcome("task"));
         assert_send(chain.run_task_with_outcome_observed("task", None));
+    }
+
+    #[tokio::test]
+    async fn unknown_runtime_is_rejected_and_api_dispatch_never_falls_back() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = HubConfig::new(workspace.path());
+        config.peer_review = false;
+        config.lead_agent = "ghost".into();
+        let error = run_task(&config, "hello").await.unwrap_err();
+        assert!(format!("{error:#}").contains("Unknown agent runtime"));
+
+        let mut config = HubConfig::new(workspace.path());
+        config.peer_review = false;
+        config.lead_agent = "custom".into();
+        // Point CLI slots at missing binaries so any accidental fallback would
+        // surface as a spawn error instead of the provider dispatch error.
+        config.claude.program = "navo-missing-claude".into();
+        config.codex.program = "navo-missing-codex".into();
+        config.api_profiles.insert(
+            "custom".into(),
+            crate::registry::Profile {
+                id: "custom".into(),
+                name: "Custom".into(),
+                engine: "api".into(),
+                model: "model-a".into(),
+                instructions: String::new(),
+                enabled: true,
+                connection_id: "conn-1".into(),
+                allow_edits: false,
+            },
+        );
+        let error = run_task(&config, "hello").await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("Connection revision is not pinned"),
+            "expected provider dispatch error, got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_review_validates_reviewer_runtime_before_starting() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = HubConfig::new(workspace.path());
+        config.lead_agent = "claude".into();
+        config.peer_review = true;
+        config.reviewer_agent = Some("ghost".into());
+        let error = run_task(&config, "hello").await.unwrap_err();
+        assert!(format!("{error:#}").contains("Unknown reviewer runtime"));
+        config.reviewer_agent = Some("claude".into());
+        let error = run_task(&config, "hello").await.unwrap_err();
+        assert!(format!("{error:#}").contains("different profile"));
     }
 }

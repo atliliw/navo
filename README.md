@@ -1,10 +1,10 @@
 # Navo
 
-**Did the fix pass the original tests?** Navo checks the files that existed before an edit and shows the current and original results side by side when those tests change. Use it with Claude Code, Codex or your editor. [Try the free-shipping example](docs/ORIGINAL_TESTS.md) with Node.js and no model credentials.
+**Did the fix pass the original tests?** Navo checks the files that existed before an edit and shows the current and original results side by side when those tests change. Use it with Claude Code, Codex, Custom API agents or your editor. [Try the free-shipping example](docs/ORIGINAL_TESTS.md) with Node.js and no model credentials.
 
 The first launch uses Simplified Chinese for Chinese browser locales and English otherwise. Use **ZH** or **EN** in the header to switch languages. The browser remembers this preference. Project names, chat history, agent output and file contents stay in their original language. Windows controls the language of native system menus. Keep interface text in English and add translations in `web/locales/zh-CN.json`.
 
-Navo runs Claude Code and Codex in a shared project folder. Assign a lead, request a peer review, and follow the work in a local web interface. The optional delivery mode runs the project's tests before accepting a result.
+Navo runs Claude Code, Codex and Custom API agents on a project. Assign a lead, request a peer review, and follow the work in a local web interface. The optional delivery mode runs the project's tests before accepting a result. Custom API agents do not require Claude Code or Codex.
 
 ## Get started
 
@@ -20,7 +20,7 @@ To build the archive on Windows, use the pinned toolchain and run `./scripts/pac
 
 For a separate five-person trial build, run `./scripts/package.ps1 -Pilot`. This build uses port 18092 and its own profile under `%LOCALAPPDATA%\Navo Pilot`. **Trial feedback** starts an optional local timer. See [Pilot protocol](docs/PILOT.md) for the measurement and export rules.
 
-Install the Rust toolchain pinned in `rust-toolchain.toml`. Cargo fetches `lc-a2a`, `lc-chains` and `lc-memory` from a fixed LangChainRust revision on the first build. For real tasks, install and sign in to the CLI tools you plan to use.
+Install the Rust toolchain pinned in `rust-toolchain.toml`. Cargo fetches `lc-a2a`, `lc-chains` and `lc-memory` from a fixed LangChainRust revision on the first build. Claude Code and Codex roles require the matching CLI installed and signed in. Custom API roles do not require a CLI.
 
 To build a fresh checkout, run the following commands.
 
@@ -54,19 +54,39 @@ Click **Add project folder** beside **Projects**. The Windows picker opens near 
 
 ## Manage agents and workflows
 
-1. Open **More → Agents** to register a role. Choose Claude Code or Codex and enter a name and instructions. Leave the model ID empty to use the CLI default. Enabling a role makes it available for assignment. Execution still depends on CLI installation, authentication, and model access.
-2. Open **Workflows** to save a lead, an optional reviewer using the other engine, a round limit, and shared instructions. Each agent receives its own role instructions. Both receive the shared instructions. Saving a workflow does not start it.
+1. Open **Agents** and choose **+ Register agent** to register a role. Choose **Custom API**, **Claude Code**, or **Codex**, and enter a name and instructions. For CLI roles, leave the model ID empty to use the CLI default. For Custom API roles, see [Custom API agents](#custom-api-agents). Enabling a role makes it available for assignment. Execution depends on the matching CLI or connection, authentication, and model access.
+2. Open **Workflows** to save a lead, an optional reviewer, a round limit, and shared instructions. Each agent receives its own role instructions. Both receive the shared instructions. CLI lead and reviewer pairs must use different engines; distinct Custom API profiles can pair, including on the same connection. A profile cannot review itself. Saving a workflow does not start it.
 3. Choose **Use workflow** or select a custom team in **New task**. A template fills in the prompt without submitting it. Press **Enter** to send, **Shift+Enter** for a new line, or **Ctrl+K** for a new task.
 4. Open **Task board** to filter by agent and inspect the configuration snapshot, messages, output, and timing. Disabling a profile affects future submissions. Follow-ups use the current configuration.
 5. Open **Activity** to see completed turns and reported input and output tokens. A dash means no usage was reported. The display does not estimate cost or add separate cache counters.
 
 Each task binds to a folder at submission. One desktop instance runs tasks sequentially. Other instances and the A2A server use separate queues. Stopping a task leaves existing file changes in place.
 
-Send follow-ups in the same composer, including while a response is running. The sidebar keeps one entry titled from the first request. **New task** starts a separate conversation. Selecting an earlier turn or replying from another window continues the latest turn. Existing replies to the same message are shown in send order without modifying the original files. The task board still tracks each run separately. The prompt includes up to six earlier exchanges, capped at 12,000 characters. Each turn starts a fresh CLI process. While a task runs, the UI polls for progress every 400 ms. Expand the timeline to inspect output and message handoffs. **Files** shows current disk contents and previews up to 256 KiB per file.
+Send follow-ups in the same composer, including while a response is running. The sidebar keeps one entry titled from the first request. **New task** starts a separate conversation. Selecting an earlier turn or replying from another window continues the latest turn. Existing replies to the same message are shown in send order without modifying the original files. The task board still tracks each run separately. The prompt includes up to six earlier exchanges, capped at 12,000 characters. Each CLI turn starts a fresh process; each Custom API turn sends one HTTP request. While a task runs, the UI polls for progress every 400 ms. Expand the timeline to inspect output and message handoffs. **Files** shows current disk contents and previews up to 256 KiB per file.
+
+### Custom API agents
+
+Register Custom API agents under **Agents → + Register agent** with **Agent type: Custom API**. Choose an existing connection or **New connection…**, enter a **Model ID** and instructions, and save. Custom API roles do not require Claude Code or Codex. One connection can serve several agents, models and roles with independent instructions and permissions. Custom API profiles can lead, review, take handoffs and mix with CLI roles. When lead and reviewer share a connection and model, Navo notes that it is not an independent model check. With peer review enabled, choose an explicit reviewer for a Custom API lead.
+
+To configure a connection, open **Connections → New connection** (or create it inline in the agent editor). Enter a **Connection name**, choose a **Protocol**, enter a **Base URL**, choose **Authentication**, and enter the **API key**. The three protocols are:
+
+| Protocol | Default request URL | Default authentication |
+| --- | --- | --- |
+| OpenAI Chat Completions | `<base>/v1/chat/completions` | Bearer token |
+| OpenAI Responses | `<base>/v1/responses` | Bearer token |
+| Anthropic Messages | `<base>/v1/messages` | x-api-key |
+
+Choose the protocol explicitly; the model name does not choose one. Model IDs are typed by hand. The form shows the **Final request URL**: path prefixes are preserved, and `/v1` plus the protocol path are appended to a base URL unless it already ends in `/v1` or is a matching full endpoint. HTTPS is required except for loopback addresses, which may use HTTP; **No authentication (loopback only)** is available only for loopback endpoints. Enter a **Test model ID** when testing from **Connections**; **Test connection** asks for confirmation and sends one fixed short message without reading project files; your provider may charge for it. For authenticated connections, changing the protocol or request address requires entering the API key again, and the old key is not sent to the new destination.
+
+API keys are stored encrypted on this device, never shown again, and not written to chats. The composer shows the destination and access level before you send. Navo does not estimate costs, retry paid requests automatically or follow redirects. Usage panels list reported tokens per call and mark missing usage as unknown. Before requests that include conversation context, peer review or a handoff, Navo asks you to confirm each Custom API destination.
+
+New Custom API agents are **Read-only**. They can chat and perform read-only diagnosis with text only and receive no tools, terminal or file access. Enable **Generate candidate edits** to allow verified edits (**Can edit approved files**). For a verified task, select files under **Files the API agent may edit** (keep secrets and protected test files unchecked) and choose **Preview payload** to inspect the exact text and hashes; only checked files are sent. Hashes are pinned when the task is submitted, and changing the selection requires a new preview. The agent returns a structured replacement patch; Navo validates it against the approved files and writes a candidate patch in an isolated worktree. Project files stay unchanged until you review and apply the patch; **Undo** restores the patch only if affected files have not changed. Repair handoffs to an editable Custom API agent use **Approved repair files**; test files cannot be approved.
+
+Limits: only existing UTF-8 text files (at most 32 files, 1 MiB each, 2 MiB total); exact substring replacements only; no file creation, rename, delete or move; credential files, Git metadata, generated dependency directories, Navo artifacts, links and paths outside the project are rejected; no shell commands, tool calls or remote sessions; a connection test checks one short reply, not coding quality. Verification still runs project code locally with local permissions.
 
 ## Project memory and agent handoffs
 
-Use **Hand off** on a completed reply to start a separate draft with the other engine. For example, let Claude Code investigate an intermittent failure, then ask Codex to write a regression test using that investigation. Review the selected agent, quoted text and verification settings before sending. Creating a draft does not run a CLI.
+Use **Hand off** on a completed reply to start a separate draft with another agent. For example, let Claude Code investigate an intermittent failure, then ask Codex or a Custom API agent to write a regression test using that investigation. Review the selected agent, quoted text and verification settings before sending. Creating a draft does not start a model call.
 
 Use **Project memory** in the composer to find previous questions and answers in this project. Expand a result to inspect the excerpt, attach up to three different replies, and remove any unwanted references before sending. After submission, the reference count opens the saved excerpts and links back to the original conversations. Unsent drafts live in the current tab until a reload.
 
@@ -80,7 +100,7 @@ Choose **Delivery** or select a runner beside **Verify**. Verification applies t
 
 **Local tests only** runs the selected suite without starting a model or consuming a repair attempt. Run it before editing, then choose **Run tests again** in the same chat. **Delivery → Retest against originals** resumes the latest protected check for the selected project and runner. For a particular older baseline, reopen its chat. **New baseline** asks for confirmation and starts a separate chat. Navo keeps the first nonempty set of recognized test files for each runner in that conversation. If the current suite passes after an original file changes, Navo also runs the candidate code with the original tests in a temporary copy. The history totals include both local and agent checks, with separate counts for each. Project tests execute with local permissions and can modify files. Only run trusted projects.
 
-On Windows, **Keep original tests** saves an encrypted copy for this account after confirmation. The default remains memory only. Manage up to eight retained copies under **Delivery → Saved originals**. The fingerprint must match the original project and runner. A failed check can be handed to another enabled engine as an editable draft in the same chat. The next run receives compact evidence from both sides of the failed replay, preserves the runner and baseline, and has peer review off until you enable it. Nothing runs until you send the draft.
+On Windows, **Keep original tests** saves an encrypted copy for this account after confirmation. The default remains memory only. Manage up to eight retained copies under **Delivery → Saved originals**. The fingerprint must match the original project and runner. A failed check can be handed to another enabled agent as an editable draft in the same chat. The next run receives compact evidence from both sides of the failed replay, preserves the runner and baseline, and has peer review off until you enable it. Nothing runs until you send the draft.
 
 The result card shows the passing test count, diagnostic hints when available and a link to the report. For a failed check, **Prepare fix** creates an editable draft with verification enabled. The next turn receives a bounded diagnostic summary in the normal conversation history, without copying the full runner log. Review the draft before sending. The desktop API accepts a local check with `"delivery":{"suite":"node","repairs":0,"check_only":true}` in a session request without references, review or workflow.
 
@@ -99,11 +119,11 @@ The Node.js and Python presets use their built-in test runners. Projects that re
 
 For the desktop API, include an optional `"delivery":{"suite":"cargo","repairs":1}` field in `POST /api/sessions`. Valid suites are `cargo`, `node`, and `python`. Ordinary collaboration and A2A tasks keep their own execution flow.
 
-## CLI and collaboration protocol
+## CLI agents and collaboration protocol
 
-Claude Code leads by default. Use `--lead codex` to switch roles or `--no-peer-review` to run only the lead. Use `--max-rounds` and `--turn-timeout-secs` to bound execution. A round includes up to two CLI invocations.
+For CLI runs, Claude Code leads by default. Use `--lead codex` to switch roles or `--no-peer-review` to run only the lead. Use `--max-rounds` and `--turn-timeout-secs` to bound execution. A round includes up to two CLI invocations.
 
-Both agents work in the same folder. The hub passes prompts through stdin. Agents can use `navo say --run-dir <run> --from claude --to codex --text "Review the changes"`. The recipient gets new messages in its next prompt. An agent can signal `WAIT` or return `FINAL: <answer>`. In review mode, the hub relays an unsubmitted candidate to the reviewer and sends feedback back to the lead. A timeout stops the process. Nonzero exits include the tail of stderr.
+Both CLI agents work in the same folder. The hub passes prompts through stdin. Agents can use `navo say --run-dir <run> --from claude --to codex --text "Review the changes"`. The recipient gets new messages in its next prompt. An agent can signal `WAIT` or return `FINAL: <answer>`. In review mode, the hub relays an unsubmitted candidate to the reviewer and sends feedback back to the lead. A timeout stops the process. Nonzero exits include the tail of stderr.
 
 Default programs are `claude.cmd` and `codex.cmd` on Windows, and `claude` and `codex` elsewhere.
 
@@ -127,9 +147,9 @@ The agent card is at `/.well-known/agent-card.json`. Configure a bearer token wi
 
 ## Storage and trust
 
-The default data directory is `%USERPROFILE%\.agent-hub-desktop`. Override it with `--data-dir`. The service stores projects in `projects.json`, profiles and workflows in `registry.json`, and session snapshots in `sessions/<id>.json`. Each project stores transcripts, mailbox files, and final results under `.agent-hub/runs/<run-id>/`.
+The default data directory is `%USERPROFILE%\.agent-hub-desktop`. Override it with `--data-dir`. The service stores projects in `projects.json`, profiles and workflows in `registry.json`, Custom API connection metadata in `connections.json`, and session snapshots in `sessions/<id>.json`. On Windows, API keys are stored separately under `connection-secrets/`, encrypted for the current Windows user with DPAPI; other platforms cannot save connection keys. Each project stores transcripts, mailbox files, and final results under `.agent-hub/runs/<run-id>/`.
 
-Use trusted projects only. Agents can run shell commands and modify files. Verification executes project code on your machine. Settings and logs are plain text, and repair or review prompts may include log excerpts. Keep credentials out of prompts, role instructions, messages, and test output.
+Use trusted projects only. Claude Code and Codex agents can run shell commands and modify files; Custom API agents receive only text and explicitly approved file contents and never receive terminal or arbitrary file access. Verification executes project code on your machine. Settings and logs are plain text, and repair or review prompts may include log excerpts. Keep credentials out of prompts, role instructions, messages, and test output.
 
 ## Development
 
@@ -154,7 +174,8 @@ On Windows, run all checks with `powershell -NoProfile -ExecutionPolicy Bypass -
 | Desktop requests and scheduling | `src/app.rs` handles HTTP requests, session persistence, cancellation, and the execution queue. |
 | Conversation history | `src/app/history.rs` restores the send order and assembles bounded prompts. `web/threads.js` groups the same records for navigation. |
 | File access | `src/projects.rs` tracks approved folders. `src/app/files.rs` handles listings, previews and transcripts. Removing a folder stops browsing its working tree, while chat history and saved transcripts remain accessible. |
-| Agent execution | `src/agent.rs` starts the CLI. `src/runtime/stream.rs` processes output and usage. `src/runtime/process_tree.rs` handles cancellation on Windows. |
+| Agent execution | `src/agent.rs` starts the CLI. `src/runtime/api.rs` dispatches Custom API agents to `src/providers.rs`. `src/runtime/stream.rs` processes output and usage. `src/runtime/process_tree.rs` handles cancellation on Windows. |
+| Custom API agents | `src/connections.rs` stores endpoints and encrypted keys, `src/providers.rs` adapts the three protocols, and `src/delivery/api_patch.rs` validates approved-file patches. `web/connections.js`, `web/connection-ui.js`, `web/api-agent.js` and `web/api-files.js` provide the UI. |
 | Browser UI | `src/app/assets.rs` embeds the scripts in dependency order. `web/app.js` owns synchronization, `chat.js` renders exchanges, and `projects.js` owns navigation. |
 | Testing | `tests/support/mod.rs` provides isolated test directories and mock agents. The sidebar tests use Node's built-in test runner. |
 | Verification | `src/delivery/baseline.rs` captures and compares tests. `src/delivery.rs` runs the checks. `web/delivery.js` pairs the results and `web/checks.js` formats the summary. |

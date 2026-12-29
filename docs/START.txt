@@ -15,8 +15,11 @@ experiment, or select Keep original tests on the report to retain an
 encrypted copy across restarts. Manage these copies in Delivery.
 
 Project tests execute with your local permissions. Review unfamiliar code
-first. For AI tasks, separately install and sign in to Claude Code or Codex.
-These tools can change files and use your model account. Tool detection
-checks for executables only. Restart Navo after installing new tools.
+first. For AI tasks, either add a Custom API connection under Connections
+(protocol, base URL and API key) and register a Custom API agent under
+Agents, or separately install and sign in to Claude Code or Codex. Custom
+API agents need no CLI; CLI tools can change files and use your model
+account. Tool detection checks for executables only. Restart Navo after
+installing new tools.
 
 Select ZH or EN in the header to change the interface language.

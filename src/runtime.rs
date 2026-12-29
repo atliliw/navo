@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+pub(crate) mod api;
 pub mod budget;
+pub(crate) mod capabilities;
 #[cfg(windows)]
 pub(crate) mod process_tree;
 mod stream;

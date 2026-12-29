@@ -90,6 +90,14 @@ function welcome() {
   }
   if (Object.values(config.tools).some(Boolean))
     node('small', t('✓ Found on PATH · Sign-in and versions have not been checked.'), '', info);
+  node(
+    'small',
+    t(
+      'Custom API agents work with a company gateway, your own model service or a local model without Claude Code or Codex installed.',
+    ),
+    '',
+    info,
+  );
   if (!canTest) return;
   const actions = node('div', '', 'welcomeActions', box);
   action(actions, 'Choose project folder', () => addFolder('delivery'), 'primary');

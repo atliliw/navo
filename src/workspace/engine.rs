@@ -304,6 +304,13 @@ impl Engine {
                 "Previous candidate worktree is no longer available",
             ));
         }
+        // Refuse to resume a candidate whose worktree was modified, replaced
+        // or otherwise drifted from its recorded failed patch.
+        if let Err(error) = self.candidate_unchanged(&journal) {
+            return Err(WorkspaceError::Conflict(format!(
+                "Previous candidate content changed and cannot be resumed: {error}"
+            )));
+        }
         journal.associate_session(&request.session_id);
         journal.suite = Some(request.suite);
         journal.state = journal.state.transition_to(LifecycleState::Running)?;
@@ -1185,7 +1192,26 @@ impl Engine {
             && journal.pending.is_none()
             && journal.manual_inspection.is_none()
             && journal.execution.is_dir()
-            && git::worktree_registered(&journal.project, &journal.execution).unwrap_or(false))
+            && git::worktree_registered(&journal.project, &journal.execution).unwrap_or(false)
+            && self.candidate_unchanged(&journal).is_ok())
+    }
+
+    /// Whether a failed candidate in `needs_repair` still matches its recorded
+    /// patch content and worktree registration.
+    pub(crate) fn candidate_matches(&self, candidate_id: Uuid) -> Result<bool, WorkspaceError> {
+        let journal = match self.journals.try_load(candidate_id)? {
+            Some(journal) => journal,
+            None => return Ok(false),
+        };
+        if journal.state != LifecycleState::NeedsRepair
+            || journal.pending.is_some()
+            || journal.manual_inspection.is_some()
+            || !journal.execution.is_dir()
+            || !git::worktree_registered(&journal.project, &journal.execution).unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        Ok(self.candidate_unchanged(&journal).is_ok())
     }
 
     /// Reconcile journals after a crash or restart.

@@ -1,6 +1,6 @@
 [package]
 name = "navo"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Local workbench for Claude Code and Codex projects, peer review, and test verification."
@@ -26,6 +26,7 @@ clap = { version = "4", features = ["derive"] }
 lc-a2a = { git = "https://github.com/atliliw/langchainrust.git", rev = "6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46", features = ["axum"] }
 lc-chains = { git = "https://github.com/atliliw/langchainrust.git", rev = "6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46" }
 lc-memory = { git = "https://github.com/atliliw/langchainrust.git", rev = "6ce4ea4df1e75b39da0bb6e1a9d39cadf2263c46" }
+reqwest = { version = "0.12", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -33,9 +34,6 @@ tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
 
-[dev-dependencies]
-reqwest = { version = "0.12", features = ["json"] }
-
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 windows = { version = "0.60.0", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }

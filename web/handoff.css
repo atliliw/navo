@@ -1,0 +1,611 @@
+/* Project team defaults, handoff previews and per-call usage. */
+#policyBar {
+  margin: -4px 0 10px;
+  min-width: 0;
+}
+.policyLine {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.policyText {
+  color: #a9b9d6;
+  overflow-wrap: anywhere;
+}
+.policyText.warn {
+  color: #ffc38f;
+}
+.policyBarButton {
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid #34486f;
+  border-radius: 8px;
+  background: #141d31;
+  color: #bcd4ff;
+  font-size: 12px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.policyBarButton:hover {
+  background: #1c2b48;
+  border-color: #5576b4;
+  color: #e4efff;
+}
+.policyAction {
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+#policyDialog,
+#handoffDialog {
+  width: min(820px, 95vw);
+  max-height: 88dvh;
+  color: var(--fg);
+  box-shadow: 0 25px 120px #0009;
+  background: linear-gradient(145deg, #171f31, #10141f 55%);
+}
+#policyDialog {
+  width: min(520px, 95vw);
+}
+#policyDialog[open],
+#handoffDialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+#policyDialog header,
+#handoffDialog header {
+  flex: none;
+  height: auto;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line);
+  gap: 10px;
+}
+#policyTitle,
+#handoffTitle {
+  font-size: 16px;
+}
+#policyClose,
+#handoffClose {
+  margin-left: auto;
+}
+#policyForm {
+  overflow: auto;
+  min-height: 0;
+  padding: 18px 20px 20px;
+  display: grid;
+  gap: 12px;
+}
+#policyForm label,
+#policyForm .policyCheck {
+  display: grid;
+  gap: 5px;
+  color: #bcc9e3;
+  font-size: 13px;
+  min-width: 0;
+}
+#policyForm label:has([type='checkbox']),
+#policyForm .policyCheck {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #c5d1e7;
+  font-size: 12px;
+}
+#policyForm select,
+.handoffField select {
+  width: 100%;
+  min-width: 0;
+  background: #0c101b;
+  border-radius: 8px;
+  border: 1px solid #384059;
+  padding: 9px 10px;
+  color: #e1eaff;
+  font-size: 14px;
+}
+#policyForm select:focus,
+.handoffField select:focus {
+  border-color: #81abff;
+}
+#policyForm input[type='checkbox'],
+.handoffCheck input[type='checkbox'] {
+  appearance: auto;
+  accent-color: #6189fd;
+  margin: 0;
+  flex: none;
+}
+.policyProject {
+  overflow-wrap: anywhere;
+}
+.policyNote {
+  color: #8f9db8;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.policyExample {
+  display: flex;
+  flex-wrap: wrap;
+}
+.policyExample .subtle {
+  padding: 5px 9px;
+  border: 1px dashed #3d5078;
+  border-radius: 8px;
+  font-size: 11px;
+  text-align: left;
+  white-space: normal;
+}
+.policyError {
+  min-height: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.policyActions,
+.handoffActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.policyActions .primary,
+.handoffActions .primary {
+  margin-left: auto;
+}
+.handoffActions .subtle {
+  background: #ffffff0c;
+  padding: 8px 13px;
+  color: #c6d5ef;
+}
+.handoffActions .subtle:hover {
+  background: #ffffff17;
+}
+.handoffActions .primary {
+  padding: 9px 16px;
+}
+
+.workflowPolicy {
+  border: 1px solid #2d3a56;
+  border-radius: 10px;
+  background: #0d1321;
+  padding: 8px 11px;
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: #b9c7df;
+  max-height: 320px;
+  overflow: auto;
+}
+.workflowPolicy > summary {
+  color: #a9c8ff;
+  font-weight: 600;
+  font-size: 12px;
+}
+.workflowPolicyBody {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+}
+.workflowPolicyBody label {
+  display: grid;
+  gap: 5px;
+  color: #bcc9e3;
+  font-size: 12px;
+  min-width: 0;
+}
+.workflowPolicyBody .policyCheck {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.workflowPolicyBody .policyCheck input {
+  appearance: auto;
+}
+.workflowPolicyBody .policyActions {
+  border-top: 0;
+  padding-top: 0;
+}
+
+#handoffBody {
+  overflow: auto;
+  min-height: 0;
+  padding: 16px 20px 20px;
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+#handoffBody > *,
+.handoffFacts > *,
+.handoffPromptBox > * {
+  min-width: 0;
+}
+.handoffTop {
+  display: grid;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 10px;
+}
+.handoffTop .reportTask {
+  font-size: 14px;
+  font-weight: 550;
+  color: #e5edff;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.handoffMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  overflow-wrap: anywhere;
+}
+.handoffBadge.diagnose {
+  color: #b9d4ff;
+  background: #5b8cff1c;
+}
+.handoffBadge.repair {
+  color: #ffd49a;
+  background: #c98a4a1c;
+}
+.handoffFacts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 6px 12px;
+  padding: 10px 12px;
+  border: 1px solid #2b3a57;
+  border-radius: 10px;
+  background: #0e1524;
+}
+.handoffField {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: #a9b9d6;
+  font-size: 11px;
+  grid-row: span 2;
+}
+.handoffField select {
+  padding: 6px 8px;
+  font-size: 13px;
+  max-width: 240px;
+}
+.handoffFacts .meta {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.handoffBlocked {
+  border: 1px solid #653445;
+  border-radius: 10px;
+  background: #301d28;
+  color: #ffbcc3;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  display: grid;
+  gap: 4px;
+}
+.handoffBlocked strong {
+  color: #ffd4d8;
+  font-size: 13px;
+}
+.handoffWarning {
+  color: #ffc38f;
+  background: #3a2a1833;
+  border-left: 3px solid #c9894a;
+  border-radius: 6px;
+  padding: 7px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.handoffSuggestion {
+  color: #ffd49a;
+  background: #3a2a1822;
+  border: 1px solid #8b6a3d55;
+  border-left: 3px solid #c9944f;
+  border-radius: 8px;
+  padding: 6px 10px;
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.handoffPromptBox,
+.handoffBudgetBox,
+.handoffRefs,
+.handoffOmissions {
+  display: grid;
+  gap: 6px;
+  border: 1px solid #2b3a57;
+  border-radius: 10px;
+  background: #0e1524;
+  padding: 10px 12px;
+  min-width: 0;
+}
+.handoffPromptBox .grouphead {
+  margin: 0;
+}
+#handoffBody h4 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #9eb3d6;
+}
+.handoffBytes {
+  background: #ffffff12;
+  color: #b9cbe8;
+  font-size: 11px;
+}
+.handoffPrompt {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 300px;
+  overflow: auto;
+  background: #080d17;
+  border: 1px solid #1f2a40;
+  border-radius: 8px;
+  color: #dbe6f7;
+  font:
+    12px/1.6 Consolas,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.handoffAccessNote {
+  color: #9db0d0;
+  line-height: 1.5;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.handoffBudgetBox > div {
+  color: #c7d4ea;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.handoffBudgetUsed {
+  color: #9db0d0 !important;
+  font-size: 11px !important;
+}
+.handoffBudgetWarn {
+  color: #ffc38f !important;
+}
+.handoffBudgetNote {
+  color: #8f9db8 !important;
+  font-size: 11px !important;
+}
+.handoffRefChip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  border: 1px solid #80a8fa3b;
+  background: #18243b;
+  border-radius: 8px;
+  padding: 5px 6px 5px 10px;
+  font-size: 12px;
+  color: #c4d6f5;
+}
+.handoffRefChip span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.handoffRefChip button {
+  flex: none;
+  padding: 4px;
+  color: #a9c2ee;
+}
+.handoffOmissions ul {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 3px;
+  color: #b8c6de;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.handoffExpiry {
+  color: #9db0d0;
+  font-size: 11px;
+  min-height: 1em;
+}
+.handoffExpiry.expired {
+  color: #ffc38f;
+}
+.handoffConfirm {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.handoffCheck {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  color: #d5e0f3;
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.handoffCheck input {
+  margin-top: 2px;
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.handoffCheck:has(input:disabled) {
+  opacity: 0.55;
+  cursor: default;
+}
+.handoffActions .handoffSend {
+  background: linear-gradient(135deg, #98caff, #7186ff);
+  color: #07122d;
+  font-weight: 600;
+}
+.handoffActions .handoffSend:hover {
+  background: #b3ceff;
+  color: #07122d;
+  filter: none;
+}
+
+.usageSlot {
+  margin: 10px 0;
+}
+.usageReport {
+  display: grid;
+  gap: 8px;
+  border: 1px solid #32415f;
+  border-radius: 12px;
+  background: #111827;
+  padding: 12px 14px;
+  font-size: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.usageReport .grouphead {
+  margin: 0;
+}
+.usageReport .grouphead b {
+  color: #dbe7fb;
+}
+.usageStats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.usagePhases {
+  display: grid;
+  gap: 4px;
+}
+.usagePhase {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  padding: 5px 8px;
+  border: 1px solid #ffffff0d;
+  border-radius: 7px;
+  background: #0c1322;
+  font-size: 11px;
+  color: #b8c6de;
+}
+.usagePhase b {
+  color: #dbe6fa;
+  font-weight: 600;
+}
+.usagePhase .missing {
+  color: #ffc38f;
+}
+.usageWarning {
+  color: #ffc38f;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.usageNote {
+  color: #8796b1;
+  font-size: 10px;
+  line-height: 1.5;
+}
+.usageNote.warn {
+  color: #ffc38f;
+  font-size: 11px;
+}
+.usageError {
+  font-size: 12px;
+}
+.usageCalls {
+  margin: 0;
+  padding-left: 10px;
+  border-left: 2px solid #36425d;
+}
+.usageCalls summary {
+  color: #9eb3d6;
+  font-size: 11px;
+  cursor: pointer;
+}
+.usageCall {
+  padding: 6px 0;
+  border-top: 1px solid #ffffff0b;
+  display: grid;
+  gap: 2px;
+  font-size: 11px;
+  color: #b8c6de;
+}
+.usageCallHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+.usageCallHead b {
+  color: #dbe6fa;
+  font-weight: 600;
+}
+.usageCallHead .meta:last-child {
+  margin-left: auto;
+}
+.usageCall.missing {
+  color: #ffc38f;
+}
+.usageCallMeta {
+  font-size: 10px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.purposeNote {
+  color: #a9c8ff;
+}
+.usageRun {
+  margin: 0;
+  padding: 8px 2px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+.usageRun summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  cursor: pointer;
+  color: #d7e2f5;
+}
+.usageRunTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.usageRun summary .meta {
+  margin-left: auto;
+  text-align: right;
+}
+
+@media (max-width: 650px) {
+  .usageStats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .handoffFacts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .handoffFacts .meta {
+    text-align: left;
+  }
+  .handoffField select {
+    max-width: 100%;
+  }
+  #handoffBody {
+    padding: 12px 14px 16px;
+  }
+  .handoffPrompt {
+    max-height: 220px;
+  }
+}

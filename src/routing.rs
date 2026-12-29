@@ -230,6 +230,8 @@ mod tests {
             model: String::new(),
             instructions: String::new(),
             enabled,
+            connection_id: String::new(),
+            allow_edits: false,
         }
     }
 

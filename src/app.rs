@@ -3,21 +3,26 @@
 //! Session records track individual runs. The history index determines the
 //! order of turns, while the workspace lane controls when a run may execute.
 
+mod api_files;
 mod assets;
+pub mod connections_api;
 #[cfg(all(windows, feature = "desktop"))]
 pub mod desktop;
 mod example;
 mod files;
+mod handoffs;
 mod history;
 #[cfg(windows)]
 mod originals;
+mod project_policy;
 mod recall;
+mod usage;
 mod workspaces;
 pub use recall::{Excerpt, Selection};
 
 pub use files::FileEntry;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,11 +41,26 @@ use self::history::History;
 use crate::config::HubConfig;
 use crate::delivery::Baselines;
 use crate::orchestrator::{run_task_observed, CollaborationEvent, EventSink};
-use crate::registry::{Assignment, Registry};
+use crate::registry::{Assignment, Profile, Registry};
 use crate::runtime::budget::{Budget, BudgetReport, RunLimits};
 use crate::server::build_server;
 
 const MAX_SESSION_TASK_CHARS: usize = 32 * 1024;
+
+/// Stable path identity shared by startup, projects, sessions and baselines.
+fn stable_workspace_path(path: &Path) -> PathBuf {
+    crate::workspace::stable_project_identity(path)
+}
+
+/// Normalize a stored workspace path while preserving non-absolute or missing
+/// project history so old sessions remain visible but never gain access.
+fn stable_workspace_text(workspace: &str) -> String {
+    let path = Path::new(workspace);
+    if workspace.is_empty() || !path.is_absolute() {
+        return workspace.to_owned();
+    }
+    stable_workspace_path(path).display().to_string()
+}
 
 /// Session lifecycle status.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -106,6 +126,18 @@ pub struct SessionRecord {
     /// Execution budget report, present once a limited run starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetReport>,
+    /// Handoff purpose for a child session (`diagnose` or `repair`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    /// Candidate workspace identity shared by a candidate and its handoffs.
+    #[serde(default)]
+    pub candidate_id: String,
+    /// First implementer profile id, kept stable across repair handoffs.
+    #[serde(default)]
+    pub implementer_id: String,
+    /// Client idempotency key for a confirmed handoff, persisted with the child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 fn default_lead_agent() -> String {
@@ -229,6 +261,7 @@ pub struct SessionStore {
     lane: tokio::sync::Semaphore,
     stops: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     budgets: Mutex<HashMap<String, Arc<Budget>>>,
+    handoffs: Mutex<handoffs::HandoffStore>,
     sessions: Mutex<History>,
 }
 
@@ -245,6 +278,9 @@ impl SessionStore {
                 }
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     if let Ok(mut record) = serde_json::from_str::<SessionRecord>(&text) {
+                        // Restore Windows path aliases to the same stable
+                        // project key used for startup, projects and new runs.
+                        record.workspace = stable_workspace_text(&record.workspace);
                         // Old runs saved the runner log before diagnostics existed.
                         if let Some(plan) = record.delivery {
                             for event in &mut record.events {
@@ -281,6 +317,7 @@ impl SessionStore {
             lane: tokio::sync::Semaphore::new(1),
             stops: Mutex::new(HashMap::new()),
             budgets: Mutex::new(HashMap::new()),
+            handoffs: Mutex::new(handoffs::HandoffStore::default()),
             sessions: Mutex::new(History::restore(sessions)),
         })
     }
@@ -350,11 +387,17 @@ impl SessionStore {
             .map(|record| {
                 let a = record.assignment.as_ref();
                 let reviewer = a.and_then(|a| a.reviewer.as_ref());
-                let (other, other_name) = if record.lead_agent == "claude" {
-                    ("codex", "Codex")
-                } else {
-                    ("claude", "Claude Code")
+                // Only the two built-in CLI engines have an implicit peer.
+                // API and other profiles must name their reviewer explicitly.
+                let (other, other_name) = match record.lead_agent.as_str() {
+                    "claude" => ("codex", "Codex"),
+                    "codex" => ("claude", "Claude Code"),
+                    _ => ("", ""),
                 };
+                let lead_name = a.map_or_else(
+                    || lead_agent_label(&record.lead_agent),
+                    |a| a.lead.name.clone(),
+                );
                 SessionSummary {
                     last_check: record.events.iter().rev().find_map(|event| match event {
                         CollaborationEvent::Delivery {
@@ -372,24 +415,21 @@ impl SessionStore {
                     lead_engine: record.lead_agent.clone(),
                     error: record.error.clone(),
                     lead_id: a.map_or_else(|| record.lead_agent.clone(), |a| a.lead.id.clone()),
-                    lead_name: a.map_or_else(
-                        || {
-                            if record.lead_agent == "navo" {
-                                "Navo".into()
-                            } else if record.lead_agent == "claude" {
-                                "Claude Code".into()
-                            } else {
-                                "Codex".into()
-                            }
-                        },
-                        |a| a.lead.name.clone(),
-                    ),
-                    reviewer_id: record
-                        .peer_review
-                        .then(|| reviewer.map_or_else(|| other.to_string(), |p| p.id.clone())),
-                    reviewer_name: record.peer_review.then(|| {
-                        reviewer.map_or_else(|| other_name.to_string(), |p| p.name.clone())
-                    }),
+                    lead_name,
+                    reviewer_id: if record.peer_review {
+                        reviewer
+                            .map(|p| p.id.clone())
+                            .or_else(|| (!other.is_empty()).then(|| other.to_owned()))
+                    } else {
+                        None
+                    },
+                    reviewer_name: if record.peer_review {
+                        reviewer
+                            .map(|p| p.name.clone())
+                            .or_else(|| (!other_name.is_empty()).then(|| other_name.to_owned()))
+                    } else {
+                        None
+                    },
                     workflow_name: a.and_then(|a| a.workflow.as_ref().map(|f| f.name.clone())),
                     turns: record
                         .events
@@ -525,6 +565,25 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Display label for legacy records without a recorded assignment.
+fn lead_agent_label(agent: &str) -> String {
+    match agent {
+        "navo" => "Navo".into(),
+        "claude" => "Claude Code".into(),
+        "codex" => "Codex".into(),
+        "api" => "API".into(),
+        other => other.to_owned(),
+    }
+}
+
+/// One selected file from the API file preview. The server re-approves the
+/// path from the candidate worktree and checks this digest before execution.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiFileRef {
+    pub path: String,
+    pub sha256: String,
+}
+
 /// Request body for creating a session.
 #[derive(Debug, Deserialize)]
 pub struct CreateSessionRequest {
@@ -558,6 +617,12 @@ pub struct CreateSessionRequest {
     /// Confirm a fresh original-test baseline after local test edits.
     #[serde(default)]
     pub new_baseline: bool,
+    /// Approved file selections for an isolated API implementer.
+    #[serde(default)]
+    pub api_files: Option<Vec<ApiFileRef>>,
+    /// Exact connection revisions pinned by the client for API agents.
+    #[serde(default)]
+    pub connection_revisions: Option<HashMap<String, u64>>,
 }
 
 /// API error response.
@@ -577,9 +642,17 @@ impl ApiError {
     fn not_found(message: impl Into<String>) -> Self {
         Self(StatusCode::NOT_FOUND, message.into())
     }
+    fn conflict(message: impl Into<String>) -> Self {
+        Self(StatusCode::CONFLICT, message.into())
+    }
     fn internal(message: impl Into<String>) -> Self {
         Self(StatusCode::INTERNAL_SERVER_ERROR, message.into())
     }
+}
+
+/// Convert a failed precondition into a conflict response during confirmation.
+fn as_conflict(error: ApiError) -> ApiError {
+    ApiError::conflict(error.1)
 }
 
 /// Resolve execution limits for an explicit repair handoff. Omitted limits
@@ -647,7 +720,10 @@ fn handoff_prior_budget(
 }
 
 /// Build the axum router (HTML assets + JSON API).
-pub fn build_router(state: DesktopState) -> Router {
+pub fn build_router(mut state: DesktopState) -> Router {
+    // The desktop state owns the authoritative data directory used by
+    // connection storage and pinned credentials.
+    state.hub.data_dir = state.data_dir.clone();
     let router = assets::routes();
     #[cfg(windows)]
     let router = router.route(
@@ -657,6 +733,7 @@ pub fn build_router(state: DesktopState) -> Router {
     router
         .route("/api/config", get(get_config))
         .route("/api/example", post(example::run))
+        .route("/api/api-files", post(api_files::approve))
         .route("/api/projects", get(projects))
         .route("/api/projects/pick", post(pick_project))
         .route("/api/projects/remove", post(remove_project))
@@ -664,16 +741,27 @@ pub fn build_router(state: DesktopState) -> Router {
         .route("/api/registry", get(registry).post(save_registry))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/preflight", get(workspaces::preflight))
+        .route(
+            "/api/project-policy",
+            get(project_policy::get).put(project_policy::put),
+        )
         .route("/api/sessions/{id}/cancel", post(cancel_session))
         .route("/api/sessions/{id}/changes", get(workspaces::changes))
         .route("/api/sessions/{id}/apply", post(workspaces::apply))
         .route("/api/sessions/{id}/undo", post(workspaces::undo))
         .route("/api/sessions/{id}/discard", post(workspaces::discard))
+        .route(
+            "/api/sessions/{id}/handoff-preview",
+            post(handoffs::preview),
+        )
+        .route("/api/sessions/{id}/handoffs", post(handoffs::confirm))
+        .route("/api/sessions/{id}/usage", get(usage::get))
         .route("/api/sessions/{id}", get(get_session))
         .route("/api/sessions/{id}/files", get(files::list_files))
         .route("/api/sessions/{id}/file", get(files::read_file))
         .route("/api/sessions/{id}/transcript", get(files::read_transcript))
         .route("/api/shutdown", post(shutdown))
+        .merge(connections_api::routes())
         .with_state(state)
 }
 
@@ -734,11 +822,131 @@ async fn save_registry(
         ));
     }
     next.validate().map_err(ApiError::bad_request)?;
+    validate_registry_connections(&state.data_dir, &next).map_err(ApiError::bad_request)?;
     next.revision += 1;
     next.save(&state.data_dir)
         .map_err(|e| ApiError::internal(e.to_string()))?;
     *current = next.clone();
     Ok(Json(next))
+}
+
+/// Every API profile must reference an existing saved connection.
+fn validate_registry_connections(data_dir: &Path, registry: &Registry) -> Result<(), String> {
+    for profile in &registry.profiles {
+        if profile.engine != "api" {
+            continue;
+        }
+        if profile.connection_id.trim().is_empty() {
+            return Err(format!(
+                "Agent \"{}\" requires a connection",
+                profile.name.trim()
+            ));
+        }
+        crate::connections::get(data_dir, &profile.connection_id).map_err(|_| {
+            format!(
+                "Agent \"{}\" references an unavailable connection",
+                profile.name.trim()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Validate the digest-pinned file selections sent with a new session.
+fn validate_api_file_refs(refs: &[ApiFileRef]) -> Result<(), ApiError> {
+    if refs.len() > 32 {
+        return Err(ApiError::bad_request("Select at most 32 files"));
+    }
+    let mut seen = HashSet::new();
+    for file in refs {
+        if file.path.trim().is_empty() || file.sha256.trim().is_empty() {
+            return Err(ApiError::bad_request(
+                "api_files entries require path and sha256",
+            ));
+        }
+        if file.path.len() > 512 || file.sha256.len() > 128 {
+            return Err(ApiError::bad_request("Invalid api_files entry"));
+        }
+        crate::delivery::api_patch::validate_path(&file.path)
+            .map_err(|err| ApiError::bad_request(format!("Invalid api_files entry: {err:#}")))?;
+        if !seen.insert(file.path.as_str()) {
+            return Err(ApiError::bad_request("Duplicate selected file path"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate exact connection revisions, availability and credentials for every
+/// API agent involved in a new session. Returns the pinned revision map for
+/// the execution hub and never exposes or stores secret values.
+fn validate_api_connections(
+    state: &DesktopState,
+    assignment: Option<&Assignment>,
+    requested: &HashMap<String, u64>,
+) -> Result<HashMap<String, u64>, ApiError> {
+    let mut validated = HashMap::new();
+    // Validate every revision the client pinned, including connections outside
+    // the current assignment, so a stale client cannot send a silent update.
+    for (id, revision) in requested {
+        let connection = crate::connections::get(&state.data_dir, id)
+            .map_err(|_| ApiError::bad_request("Unknown connection"))?;
+        if connection.revision != *revision {
+            return Err(ApiError::conflict(
+                "Connection changed. Refresh before submitting.",
+            ));
+        }
+        validated.insert(connection.id.clone(), connection.revision);
+    }
+    let mut profiles: Vec<&Profile> = Vec::new();
+    if let Some(assignment) = assignment {
+        profiles.push(&assignment.lead);
+        if let Some(reviewer) = assignment.reviewer.as_ref() {
+            profiles.push(reviewer);
+        }
+    }
+    for profile in profiles {
+        if profile.engine != "api" {
+            continue;
+        }
+        let connection =
+            crate::connections::get(&state.data_dir, &profile.connection_id).map_err(|_| {
+                ApiError::bad_request(format!(
+                    "Connection for agent \"{}\" is unavailable",
+                    profile.name.trim()
+                ))
+            })?;
+        if !connection.enabled {
+            return Err(ApiError::bad_request(format!(
+                "Connection \"{}\" is disabled",
+                connection.name.trim()
+            )));
+        }
+        let Some(revision) = requested.get(&connection.id) else {
+            return Err(ApiError::bad_request(format!(
+                "Connection revision is required for agent \"{}\"",
+                profile.name.trim()
+            )));
+        };
+        if *revision != connection.revision {
+            return Err(ApiError::conflict(
+                "Connection changed. Refresh before submitting.",
+            ));
+        }
+        let secret = crate::connections::secret(&state.data_dir, &connection).map_err(|_| {
+            ApiError::conflict(format!(
+                "Credentials for connection \"{}\" could not be verified. Refresh before submitting.",
+                connection.name.trim()
+            ))
+        })?;
+        if connection.auth_mode != "none" && secret.is_none() {
+            return Err(ApiError::bad_request(format!(
+                "Connection \"{}\" has no API key",
+                connection.name.trim()
+            )));
+        }
+        validated.insert(connection.id.clone(), connection.revision);
+    }
+    Ok(validated)
 }
 
 async fn projects(State(state): State<DesktopState>) -> Result<Json<Vec<PathBuf>>, ApiError> {
@@ -762,7 +970,7 @@ async fn pick_project(
         &state,
         body.get("project").and_then(|p| p.as_str()).map(Path::new),
     )
-    .unwrap_or_else(|_| state.hub.workspace.clone());
+    .unwrap_or_else(|_| stable_workspace_path(&state.hub.workspace));
     let path = crate::projects::pick(
         crate::projects::browse_from(&current),
         body["locale"].as_str() == Some("zh-CN"),
@@ -797,6 +1005,7 @@ fn resolve_project(state: &DesktopState, path: Option<&Path>) -> Result<PathBuf,
         .map_err(|e| ApiError::bad_request(e.to_string()))
 }
 async fn get_config(State(state): State<DesktopState>) -> Json<serde_json::Value> {
+    let workspace = stable_workspace_path(&state.hub.workspace);
     let available = |program: &str| {
         state.mock
             || crate::config::locate(program).is_some()
@@ -815,7 +1024,7 @@ async fn get_config(State(state): State<DesktopState>) -> Json<serde_json::Value
             "python": crate::delivery::executable("python").is_ok(),
             "cargo": crate::delivery::executable("cargo").is_ok(),
         },
-        "workspace": state.hub.workspace.display().to_string(),
+        "workspace": workspace.display().to_string(),
         "mock": state.mock,
         "max_rounds": state.hub.max_rounds,
         "lead_agent": state.hub.lead_agent,
@@ -832,7 +1041,7 @@ async fn list_sessions(State(state): State<DesktopState>) -> Json<Vec<SessionSum
 
 async fn create_session(
     State(state): State<DesktopState>,
-    Json(request): Json<CreateSessionRequest>,
+    Json(mut request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<SessionRecord>), ApiError> {
     let plan = request.delivery;
     let check_only = plan.is_some_and(|p| p.check_only);
@@ -876,8 +1085,13 @@ async fn create_session(
             "task exceeds {MAX_SESSION_TASK_CHARS} characters"
         )));
     }
+    let api_files_requested = request.api_files.take().unwrap_or_default();
+    let requested_revisions = request.connection_revisions.take().unwrap_or_default();
+    validate_api_file_refs(&api_files_requested)?;
+    let explicit_lead = request.lead_agent.is_some();
     let lead_agent = request
         .lead_agent
+        .take()
         .unwrap_or_else(|| state.hub.lead_agent.clone());
     if lead_agent != "claude" && lead_agent != "codex" {
         return Err(ApiError::bad_request(
@@ -885,6 +1099,26 @@ async fn create_session(
         ));
     }
     let peer_review = request.peer_review.unwrap_or(state.hub.peer_review);
+    let project = stable_workspace_path(&resolve_project(&state, request.project.as_deref())?);
+    let workspace = project.display().to_string();
+    // A fresh verified task with no explicit choice uses the project's saved
+    // implementer. Explicit profile, workflow and lead choices stay manual,
+    // and projects without a policy keep the original global default.
+    let mut effective_profile = request.profile_id.clone();
+    if !check_only
+        && !request.resume_candidate
+        && request.profile_id.is_none()
+        && request.workflow_id.is_none()
+        && !explicit_lead
+        && plan.is_some_and(|p| !p.check_only)
+    {
+        if let Some(policy) = project_policy::load(&state, &project)? {
+            let implementer = policy.implementer_id.trim();
+            if !implementer.is_empty() {
+                effective_profile = Some(implementer.to_owned());
+            }
+        }
+    }
     let assignment = if check_only {
         None
     } else {
@@ -899,7 +1133,7 @@ async fn create_session(
         Some(
             registry
                 .assign(
-                    request.profile_id.as_deref().unwrap_or(&lead_agent),
+                    effective_profile.as_deref().unwrap_or(&lead_agent),
                     peer_review,
                     request.reviewer_id.as_deref(),
                     request.workflow_id.as_deref(),
@@ -907,12 +1141,95 @@ async fn create_session(
                 .map_err(ApiError::bad_request)?,
         )
     };
+    let api_lead = assignment
+        .as_ref()
+        .map(|a| &a.lead)
+        .filter(|profile| profile.engine == "api");
+    if api_lead.is_some() && explicit_lead {
+        return Err(ApiError::bad_request(
+            "Omit lead_agent when selecting an API agent with profile_id",
+        ));
+    }
+    // API agents pin exact connection revisions and usable credentials before
+    // any session record or candidate workspace is created.
+    let validated_revisions =
+        validate_api_connections(&state, assignment.as_ref(), &requested_revisions)?;
+    let api_involved = assignment.as_ref().is_some_and(|a| {
+        a.lead.engine == "api"
+            || a.reviewer
+                .as_ref()
+                .is_some_and(|reviewer| reviewer.engine == "api")
+    });
+    let api_edits = match api_lead {
+        Some(lead) if plan.is_some_and(|p| !p.check_only) => {
+            if !lead.allow_edits {
+                return Err(ApiError::bad_request(
+                    "The selected API agent is read-only. Enable edits to implement verified changes.",
+                ));
+            }
+            if !request.isolate {
+                return Err(ApiError::bad_request(
+                    "API agents that edit files require an isolated verified task",
+                ));
+            }
+            if api_files_requested.is_empty() {
+                return Err(ApiError::bad_request(
+                    "Select files for the API agent to edit",
+                ));
+            }
+            // A fresh isolation previews the project working tree; the prepared
+            // candidate is checked against these digests in both cases.
+            if !request.resume_candidate {
+                let paths: Vec<String> = api_files_requested
+                    .iter()
+                    .map(|file| file.path.clone())
+                    .collect();
+                let approved =
+                    crate::delivery::api_patch::approve(&project, &paths).map_err(|err| {
+                        ApiError::bad_request(format!("Cannot approve selected files: {err:#}"))
+                    })?;
+                for requested in &api_files_requested {
+                    let Some(file) = approved.iter().find(|file| file.path == requested.path)
+                    else {
+                        return Err(ApiError::bad_request(format!(
+                            "Selected file is unavailable: {}",
+                            requested.path
+                        )));
+                    };
+                    if !file.sha256.eq_ignore_ascii_case(&requested.sha256) {
+                        return Err(ApiError::conflict(format!(
+                            "Selected file changed since preview: {}",
+                            requested.path
+                        )));
+                    }
+                }
+            }
+            true
+        }
+        _ => {
+            if !api_files_requested.is_empty() {
+                return Err(ApiError::bad_request(
+                    "Selected files require an isolated verified task with an API agent that allows edits",
+                ));
+            }
+            false
+        }
+    };
     let lead_agent = assignment
         .as_ref()
-        .map_or_else(|| "navo".to_owned(), |a| a.lead.engine.clone());
+        .map_or_else(|| "navo".to_owned(), |a| a.lead.runtime_id().to_owned());
     let peer_review = assignment.as_ref().is_some_and(|a| a.reviewer.is_some());
-    let project = resolve_project(&state, request.project.as_deref())?;
-    let workspace = project.display().to_string();
+    let implementer_id = assignment
+        .as_ref()
+        .map(|a| a.lead.id.clone())
+        .unwrap_or_default();
+    let budget_lead = assignment
+        .as_ref()
+        .map(|a| a.lead.id.clone())
+        .unwrap_or_else(|| lead_agent.clone());
+    let budget_reviewer = assignment
+        .as_ref()
+        .and_then(|a| a.reviewer.as_ref().map(|p| p.id.clone()));
     if request.resume_candidate {
         let parent_id = request
             .parent_id
@@ -971,9 +1288,16 @@ async fn create_session(
     let now = now_ms();
     let isolated = request.isolate;
     let request_limits = request.limits;
-    let report_budget = request.limits.is_some() || plan.is_some_and(|p| !p.check_only);
+    // API chats must persist their usage ledger even without a delivery plan.
+    let report_budget =
+        request.limits.is_some() || plan.is_some_and(|p| !p.check_only) || api_involved;
     let resume_candidate = request.resume_candidate;
     let new_baseline = request.new_baseline;
+    let api_edit_files = if api_edits {
+        Some(api_files_requested)
+    } else {
+        None
+    };
     let mut record = SessionRecord {
         references: references.clone(),
         id: uuid::Uuid::new_v4().to_string(),
@@ -996,6 +1320,10 @@ async fn create_session(
         events: Vec::new(),
         isolate: isolated,
         budget: None,
+        purpose: None,
+        candidate_id: String::new(),
+        implementer_id,
+        idempotency_key: None,
     };
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
     let wait_for = state.sessions.append(&mut record, stop)?;
@@ -1007,6 +1335,9 @@ async fn create_session(
     let project_path = project.clone();
     let data_dir = state.data_dir.clone();
     hub.workspace = project;
+    hub.data_dir = data_dir.clone();
+    hub.api_files.clear();
+    hub.connection_revisions = validated_revisions;
     if let Some(assignment) = assignment {
         assignment.configure(&mut hub, state.mock);
     }
@@ -1117,6 +1448,7 @@ async fn create_session(
                     return;
                 }
             };
+            budget.set_profiles(&budget_lead, budget_reviewer.as_deref());
             if report_budget {
                 active_budget = Some(budget.clone());
                 sessions
@@ -1137,7 +1469,52 @@ async fn create_session(
                         resume_candidate,
                     )
                     .map_err(|err| anyhow!("Cannot isolate workspace: {err:#}"))?;
-                    execution_hub.workspace = prepared.execution;
+                    // Persist the candidate identity as soon as the worktree
+                    // exists so later handoff previews can bind to it.
+                    let updated = {
+                        let mut map = sessions.lock();
+                        if let Some(r) = map.get_mut(&session_id) {
+                            if r.candidate_id != prepared.candidate_id {
+                                r.candidate_id = prepared.candidate_id.clone();
+                                r.updated_at_ms = now_ms();
+                                Some(r.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(r) = updated {
+                        sessions.persist(&r);
+                    }
+                    let execution_root = prepared.execution;
+                    execution_hub.workspace = execution_root.clone();
+                    // Selected API files are re-approved from the prepared
+                    // candidate worktree and must match the previewed digests.
+                    if let Some(selected) = api_edit_files.as_ref() {
+                        let paths: Vec<String> =
+                            selected.iter().map(|file| file.path.clone()).collect();
+                        let approved = crate::delivery::api_patch::approve(&execution_root, &paths)
+                            .map_err(|err| anyhow!("Cannot approve selected files: {err:#}"))?;
+                        for requested in selected {
+                            let Some(file) =
+                                approved.iter().find(|file| file.path == requested.path)
+                            else {
+                                return Err(anyhow!(
+                                    "Selected file is unavailable: {}",
+                                    requested.path
+                                ));
+                            };
+                            if !file.sha256.eq_ignore_ascii_case(&requested.sha256) {
+                                return Err(anyhow!(
+                                    "Selected file changed since preview: {}",
+                                    requested.path
+                                ));
+                            }
+                        }
+                        execution_hub.api_files = approved;
+                    }
                 }
                 if let Some(plan) = plan {
                     let expected = if new_baseline {
@@ -1186,7 +1563,7 @@ async fn create_session(
                 }
             });
             // Budget scope starts after the semaphore, around actual execution.
-            let future = Baselines::scope(project_path.clone(), budget.scope(work));
+            let future = Baselines::scope(stable_workspace_path(&project_path), budget.scope(work));
             if let Err(err) = crate::runtime::PROGRESS
                 .scope(stream, crate::runtime::METER.scope(meter, future))
                 .await
@@ -1278,12 +1655,14 @@ async fn get_session(
 
 /// Start the desktop web UI (and optionally the A2A endpoint is served separately).
 pub async fn serve_desktop(
-    hub: HubConfig,
+    mut hub: HubConfig,
     data_dir: PathBuf,
     port: u16,
     mock: bool,
     open_browser: bool,
 ) -> Result<()> {
+    hub.workspace = stable_workspace_path(&hub.workspace);
+    hub.data_dir = data_dir.clone();
     let workspace_display = hub.workspace.display().to_string();
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
@@ -1513,5 +1892,89 @@ mod tests {
         let handoff = handoff_prior_budget(true, || Some(exhausted)).unwrap();
         assert_eq!(handoff.calls, 2);
         assert_eq!(handoff.limits.max_agent_calls, Some(2));
+    }
+
+    #[test]
+    fn api_labels_and_selected_file_refs_are_validated_without_cli_assumptions() {
+        assert_eq!(lead_agent_label("claude"), "Claude Code");
+        assert_eq!(lead_agent_label("codex"), "Codex");
+        assert_eq!(lead_agent_label("navo"), "Navo");
+        assert_eq!(lead_agent_label("api"), "API");
+        assert_eq!(lead_agent_label("custom_agent"), "custom_agent");
+
+        assert!(validate_api_file_refs(&[]).is_ok());
+        let selected = ApiFileRef {
+            path: "shipping.js".into(),
+            sha256: "abc".into(),
+        };
+        assert!(validate_api_file_refs(std::slice::from_ref(&selected)).is_ok());
+        assert!(validate_api_file_refs(&[selected.clone(), selected]).is_err());
+        assert!(validate_api_file_refs(&[ApiFileRef {
+            path: " ".into(),
+            sha256: "abc".into(),
+        }])
+        .is_err());
+        assert!(validate_api_file_refs(&[ApiFileRef {
+            path: "../outside.js".into(),
+            sha256: "abc".into(),
+        }])
+        .is_err());
+    }
+
+    #[test]
+    fn registry_connection_validation_checks_saved_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(validate_registry_connections(dir.path(), &Registry::default()).is_ok());
+        let mut profile = Registry::default().profiles[0].clone();
+        profile.id = "api_agent".into();
+        profile.name = "API Agent".into();
+        profile.engine = "api".into();
+        profile.model = "model-a".into();
+        profile.connection_id = "missing".into();
+        profile.allow_edits = true;
+        let mut registry = Registry::default();
+        registry.profiles.push(profile);
+        assert!(validate_registry_connections(dir.path(), &registry).is_err());
+    }
+
+    #[test]
+    fn restored_history_uses_stable_workspace_identity_and_keeps_missing_projects() {
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let root_path = stable_workspace_path(root.path());
+        let project = root_path.join("Project One");
+        std::fs::create_dir_all(&project).unwrap();
+        let expected = stable_workspace_path(&project).display().to_string();
+        let sessions = data.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        #[cfg(windows)]
+        let legacy = project.display().to_string().replace('\\', "/");
+        #[cfg(not(windows))]
+        let legacy = project.display().to_string();
+        let missing = root_path.join("Removed Project").display().to_string();
+        for (id, workspace) in [
+            ("legacy-alias", legacy.as_str()),
+            ("missing-project", missing.as_str()),
+            ("empty-workspace", ""),
+        ] {
+            let row = serde_json::json!({
+                "id": id,
+                "task": id,
+                "workspace": workspace,
+                "status": "completed",
+                "created_at_ms": 1,
+                "updated_at_ms": 1,
+                "events": []
+            });
+            std::fs::write(sessions.join(format!("{id}.json")), row.to_string()).unwrap();
+        }
+        let store = SessionStore::load(data.path().to_path_buf());
+        assert_eq!(store.get("legacy-alias").unwrap().workspace, expected);
+        assert_eq!(store.get("missing-project").unwrap().workspace, missing);
+        assert_eq!(store.get("empty-workspace").unwrap().workspace, "");
+        // Loading history must not remove or rewrite recorded session files.
+        for id in ["legacy-alias", "missing-project", "empty-workspace"] {
+            assert!(sessions.join(format!("{id}.json")).is_file());
+        }
     }
 }

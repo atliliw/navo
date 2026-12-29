@@ -9,6 +9,10 @@ const manager = el('manager'),
 const pages = {
   overview: ['Overview', 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'],
   profiles: ['Agents', 'M4 7h16v13H4zM12 3v4M9 12v2m6-2v2M1 12v4m22-4v4'],
+  connections: [
+    'Connections',
+    'M8 3v4M16 3v4M8 17v4M16 17v4M3 8h4M3 16h4M17 8h4M17 16h4M7 7h10v10H7z',
+  ],
   delivery: ['Delivery', 'M12 2l9 4v6q-1 6-9 10-8-4-9-10V6zM8 12l3 3 5-6'],
   board: ['Task board', 'M3 4h18v16H3zM9 4v16M15 4v16M5 8h2m4 0h2m4 0h2'],
   workflows: ['Workflows', 'M3 4h6v6H3zM15 14h6v6h-6zM9 7h6q3 0 3 3v4M6 10v4q0 3 3 3h6'],
@@ -46,7 +50,7 @@ function selectors(id, review, workflow) {
   options(lead, enabled(), f?.lead || id);
   options(
     reviewer,
-    enabled().filter((p) => p.engine !== profile(lead.value)?.engine),
+    enabled().filter((p) => profilesCanPair(profile(lead.value), p)),
     f?.reviewer || review,
   );
   if (f) peer.checked = !!f.reviewer;
@@ -66,11 +70,17 @@ lead.onchange =
   peer.onchange =
   reviewer.onchange =
     () => {
+      // Manual team changes apply to this task only. They never overwrite
+      // the saved project default team.
+      if (typeof noteTeamManual === 'function') noteTeamManual();
       localStorage.setItem('agentHub.lead', lead.value);
       localStorage.setItem('agentHub.peerReview', peer.checked);
       selectors(lead.value, reviewer.value, '');
     };
-flow.onchange = () => selectors(lead.value, reviewer.value, flow.value);
+flow.onchange = () => {
+  if (typeof noteTeamManual === 'function') noteTeamManual();
+  selectors(lead.value, reviewer.value, flow.value);
+};
 async function compose(id, workflow) {
   if (!config || busy) return;
   await openSession('');
@@ -139,6 +149,7 @@ function row(parent, r, compact = false) {
     'div',
     [
       r.workflow_name,
+      r.purpose === 'diagnose' ? t('Diagnosis') : r.purpose === 'repair' ? t('Repair') : '',
       team(r),
       r.last_check &&
         r.phase !== 'blocked' &&
@@ -148,6 +159,15 @@ function row(parent, r, compact = false) {
         !r.delivery?.check_only &&
         format(r.turns === 1 ? '{n} turn' : '{n} turns', { n: r.turns }),
       !compact && r.usage ? metric(r.usage[0] + r.usage[1]) + t(' tokens') : null,
+      !compact && r.prompt_bytes != null && Number.isFinite(Number(r.prompt_bytes))
+        ? format('{n} bytes sent', { n: metric(Number(r.prompt_bytes)) })
+        : null,
+      !compact && r.total_tokens != null && Number.isFinite(Number(r.total_tokens))
+        ? format('{n} reported tokens', { n: metric(Number(r.total_tokens)) })
+        : null,
+      !compact && Number(r.missing_usage) > 0
+        ? format('{n} missing call(s)', { n: Number(r.missing_usage) })
+        : null,
       !compact && r.delivery && !r.delivery.check_only && r.isolate === true
         ? t('Isolated worktree')
         : null,
@@ -170,6 +190,11 @@ function avatar(parent, p) {
   const a = node('span', '', 'avatar ' + p.engine, parent);
   a.innerHTML = icon(p.engine, 23);
 }
+function agentMatchesActive(r, p) {
+  if (!r.active_agent) return false;
+  if (r.active_agent === p.id) return true;
+  return p.engine !== 'api' && r.active_agent === p.engine;
+}
 function stateFor(p) {
   if (
     list.some(
@@ -177,13 +202,25 @@ function stateFor(p) {
         r.status === 'running' &&
         (!r.delivery || r.active_agent) &&
         (r.active_agent
-          ? r.active_agent === p.engine && [r.lead_id, r.reviewer_id].includes(p.id)
+          ? agentMatchesActive(r, p) && [r.lead_id, r.reviewer_id].includes(p.id)
           : r.lead_id === p.id),
     )
   )
     return t('Running');
   if (!p.enabled) return t('Disabled');
-  if (config?.tools?.[p.engine] === false) return t('CLI not found');
+  if (isApiProfile(p)) {
+    const issue = apiProfileIssue(p);
+    if (issue)
+      return t(
+        {
+          model_missing: 'Model missing',
+          connection_missing: 'Connection missing',
+          connection_invalid: 'Connection invalid',
+          connection_disabled: 'Connection disabled',
+          connection_no_key: 'No key stored',
+        }[issue] || 'Connection unavailable',
+      );
+  } else if (config?.tools?.[p.engine] === false) return t('CLI not found');
   if (list.some((r) => r.status === 'queued' && [r.lead_id, r.reviewer_id].includes(p.id)))
     return t('Queued');
   return t('Idle');
@@ -284,7 +321,9 @@ function overview() {
     node('div', p.name, 'oneline', n);
     node(
       'div',
-      p.model || (p.name === agent(p.engine) ? t('Default model') : agent(p.engine)),
+      isApiProfile(p)
+        ? apiProfileRoute(p, apiConnections)
+        : p.model || (p.name === agent(p.engine) ? t('Default model') : agent(p.engine)),
       'meta oneline',
       n,
     );
@@ -333,9 +372,20 @@ function cards(type) {
     node('h3', p.name, 'oneline', h);
     node('span', profiles ? stateFor(p) : usable(p) ? t('Ready') : t('Unavailable'), 'meta', h);
     const route = profiles
-      ? agent(p.engine) + ' · ' + (p.model || t('Default model'))
+      ? isApiProfile(p)
+        ? apiProfileRoute(p, apiConnections)
+        : agent(p.engine) + ' · ' + (p.model || t('Default model'))
       : [profile(p.lead)?.name, profile(p.reviewer)?.name].filter(Boolean).join(' → ');
     node('div', route, 'route', card);
+    if (profiles && isApiProfile(p)) {
+      const dest = apiDestination(p, apiConnections);
+      node(
+        'div',
+        dest?.endpoint || t('Connection missing'),
+        'meta oneline profileEndpoint',
+        card,
+      ).title = dest?.endpoint || t('Connection missing');
+    }
     node(
       'div',
       (profiles ? p.instructions : p.brief) || t('No additional instructions'),
@@ -389,6 +439,16 @@ function paint(force = false) {
     en,
     config?.workspace,
     catalog.revision,
+    apiConnections.map((c) => [
+      c.id,
+      c.revision,
+      c.name,
+      c.protocol,
+      c.endpoint,
+      c.enabled,
+      c.has_key,
+      c.stream,
+    ]),
     list.map((r) => [
       r.id,
       r.status,
@@ -413,6 +473,7 @@ function paint(force = false) {
         delivery: 'Verified delivery',
         overview: 'Workspace overview',
         profiles: 'Agents',
+        connections: 'Connections',
         workflows: 'Workflows',
         board: 'Task board',
         monitor: 'Activity',
@@ -425,6 +486,7 @@ function paint(force = false) {
     delivery: 'Local tests, isolated tasks, patch review and apply records.',
     overview: 'Local workspace · ',
     profiles: 'Configure models, roles and instructions.',
+    connections: 'Model API endpoints, protocols and keys for custom API agents.',
     workflows: 'Save reusable teams and instructions.',
     board: 'Open a task to inspect progress or follow up.',
     monitor: 'Inspect turns and reported usage.',
@@ -438,11 +500,18 @@ function paint(force = false) {
   const add = ['profiles', 'workflows'].includes(page);
   action(
     top,
-    add ? (page === 'profiles' ? '+ Register agent' : '+ New workflow') : '+ New task',
-    () => (add ? edit(page) : compose()),
+    page === 'connections'
+      ? 'New connection'
+      : add
+        ? page === 'profiles'
+          ? '+ Register agent'
+          : '+ New workflow'
+        : '+ New task',
+    () => (page === 'connections' ? openConnectionDialog() : add ? edit(page) : compose()),
     'primary',
   ).disabled = !config;
-  if (page === 'overview') overview();
+  if (page === 'connections') connectionsPage();
+  else if (page === 'overview') overview();
   else if (page === 'delivery') deliveryPage(top);
   else if (page === 'board') {
     const filter = node('select', '', 'filter', manager);
@@ -455,9 +524,55 @@ function paint(force = false) {
     board();
   } else if (page === 'monitor') {
     stats(manager, true);
+    if (typeof renderUsagePanel === 'function') usageBoard();
     const box = node('div', '', 'box', manager);
     head(box, 'Runs');
     list.forEach((r) => row(box, r));
     if (!list.length) node('div', t('No runs'), 'empty', box);
   } else cards(page);
+}
+
+// Prompt bytes, reported tokens and missing usage are shown separately.
+// Each panel loads its own detail lazily so the page never blocks on history.
+function usageBoard() {
+  const box = node('div', '', 'box usageBoard', manager);
+  head(box, 'Usage by task');
+  node(
+    'p',
+    t(
+      'Prompt bytes, reported tokens and missing usage are reported separately. Totals are deduplicated across handoffs.',
+    ),
+    'meta',
+    box,
+  );
+  if (!list.length) {
+    node('div', t('No runs'), 'empty', box);
+    return;
+  }
+  for (const r of list.slice(0, 20)) {
+    const item = node('details', '', 'usageRun', box);
+    const summary = node('summary', '', item);
+    node('span', runTitle(r), 'usageRunTitle', summary);
+    const quick = [
+      r.prompt_bytes != null && Number.isFinite(Number(r.prompt_bytes))
+        ? format('{n} bytes sent', { n: metric(Number(r.prompt_bytes)) })
+        : '',
+      r.total_tokens != null && Number.isFinite(Number(r.total_tokens))
+        ? format('{n} reported tokens', { n: metric(Number(r.total_tokens)) })
+        : r.usage
+          ? metric(r.usage[0] + r.usage[1]) + t(' tokens')
+          : '',
+      Number(r.missing_usage) > 0
+        ? format('{n} missing call(s)', { n: Number(r.missing_usage) })
+        : '',
+    ]
+      .filter(Boolean)
+      .join('  ·  ');
+    node('span', quick || t('Load usage for details'), 'meta', summary);
+    item.ontoggle = () => {
+      if (!item.open || item.querySelector('.usageSlot')) return;
+      const slot = node('div', '', 'usageSlot', item);
+      renderUsagePanel(r.id, slot);
+    };
+  }
 }

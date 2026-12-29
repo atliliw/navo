@@ -167,7 +167,9 @@ function handoffButton(turn, parent) {
         if (ticket !== lookup || !recall.open || config.workspace !== project) return;
         if (!ref) throw Error(t('Reply unavailable in this project'));
         sourceCard(ref, true);
-        const targets = enabled().filter((p) => p.engine !== ref.engine);
+        const targets = enabled().filter(
+          (p) => p.engine !== ref.engine || (ref.engine === 'api' && p.id !== ref.profile_id),
+        );
         if (!targets.length) {
           recallStatus.textContent = t('Enable another agent to hand off.');
           return;

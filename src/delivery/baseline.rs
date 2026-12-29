@@ -93,17 +93,37 @@ impl Baselines {
 
         let identity = Self::identity(root);
         let root = root.to_owned();
+        let expected_key = expected.map(str::to_owned);
         #[cfg(windows)]
-        let saved = self.archive.clone().zip(expected.map(str::to_owned));
+        let saved = self.archive.clone().zip(expected_key.clone());
         let snapshot = Arc::new(
-            tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || -> Result<Snapshot> {
                 #[cfg(windows)]
                 if let Some((archive, key)) = saved {
                     if let Some(original) = archive.load(&identity, suite, &key)? {
                         return Ok(original);
                     }
                 }
-                Snapshot::capture(&root, &identity, suite)
+                let current = Snapshot::capture(&root, &identity, suite)?;
+                // Keep the current execution root when it already matches the
+                // expected digest. Otherwise isolated delivery may recover the
+                // untouched original tests from the stable project folder after
+                // a restart, but only when that folder matches the expected
+                // digest exactly.
+                if expected_key
+                    .as_deref()
+                    .is_none_or(|key| current.digest == key)
+                {
+                    return Ok(current);
+                }
+                if root != identity {
+                    if let Ok(original) = Snapshot::capture(&identity, &identity, suite) {
+                        if expected_key.as_deref() == Some(original.digest.as_str()) {
+                            return Ok(original);
+                        }
+                    }
+                }
+                Ok(current)
             })
             .await??,
         );
@@ -420,5 +440,85 @@ mod tests {
         assert_eq!(scoped.0.digest, project_snapshot.digest);
         assert_eq!(scoped.1.changed, 0);
         assert_eq!(scoped.1.files, 1);
+    }
+
+    #[tokio::test]
+    async fn restart_recovers_original_tests_from_project_when_candidate_is_tampered() {
+        let project = tempfile::tempdir().unwrap();
+        let execution = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("test_api.py"), "original").unwrap();
+        fs::write(execution.path().join("test_api.py"), "original").unwrap();
+        let identity = crate::workspace::stable_project_identity(project.path());
+        let expected = Snapshot::capture(project.path(), &identity, Suite::Python).unwrap();
+        // A restarted process has an empty cache and no kept disk copy.
+        fs::write(execution.path().join("test_api.py"), "tampered").unwrap();
+        let cache = Baselines::default();
+        let recovered = Baselines::scope(identity, async {
+            cache
+                .acquire(execution.path(), Suite::Python, Some(&expected.digest))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(recovered.digest, expected.digest);
+        assert_eq!(
+            recovered
+                .files
+                .get(Path::new("test_api.py"))
+                .map(Vec::as_slice),
+            Some(&b"original"[..])
+        );
+        // Recovery reads the project only and never modifies the candidate.
+        assert_eq!(
+            fs::read_to_string(execution.path().join("test_api.py")).unwrap(),
+            "tampered"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_rejects_when_neither_candidate_nor_project_matches_expected() {
+        let project = tempfile::tempdir().unwrap();
+        let execution = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("test_api.py"), "original").unwrap();
+        fs::write(execution.path().join("test_api.py"), "original").unwrap();
+        let identity = crate::workspace::stable_project_identity(project.path());
+        let expected = Snapshot::capture(project.path(), &identity, Suite::Python).unwrap();
+        fs::write(project.path().join("test_api.py"), "changed project").unwrap();
+        fs::write(execution.path().join("test_api.py"), "changed candidate").unwrap();
+        let cache = Baselines::default();
+        let error = Baselines::scope(identity, async {
+            cache
+                .acquire(execution.path(), Suite::Python, Some(&expected.digest))
+                .await
+                .err()
+                .expect("acquire must fail when neither candidate nor project matches expected")
+        })
+        .await;
+        assert!(error.to_string().contains("Original tests unavailable"));
+    }
+
+    #[tokio::test]
+    async fn stable_identity_keeps_digest_when_new_run_uses_an_alias_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::workspace::stable_project_identity(dir.path());
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("test_api.py"), "original").unwrap();
+        let identity = crate::workspace::stable_project_identity(&project);
+        let expected = Snapshot::capture(&project, &identity, Suite::Python).unwrap();
+        #[cfg(windows)]
+        let alias = PathBuf::from(project.display().to_string().replace('\\', "/"));
+        #[cfg(not(windows))]
+        let alias = project.clone();
+        assert_eq!(crate::workspace::stable_project_identity(&alias), identity);
+        let cache = Baselines::default();
+        let scoped = Baselines::scope(crate::workspace::stable_project_identity(&alias), async {
+            cache
+                .acquire(&alias, Suite::Python, Some(&expected.digest))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(scoped.digest, expected.digest);
     }
 }

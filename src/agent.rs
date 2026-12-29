@@ -223,6 +223,189 @@ async fn capture_process(
     Ok((status, text, errors))
 }
 
+const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Owned subprocess invocation shared by normal and diagnostic turns.
+struct ProcessRequest {
+    config: AgentCliConfig,
+    timeout: Duration,
+    helper_command: String,
+    agent: String,
+    peer: String,
+    task: String,
+    run_dir: PathBuf,
+    workspace: PathBuf,
+    peer_enabled: bool,
+    prompt: String,
+    last_message_path: PathBuf,
+    cleanup_last_message: bool,
+}
+
+struct ProcessOutput {
+    raw_output: String,
+    duration: Duration,
+}
+
+/// Remove a temporary last-message file when it belongs to a diagnostic turn.
+struct CleanupPath(Option<PathBuf>);
+
+impl Drop for CleanupPath {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl ProcessRequest {
+    async fn execute(self) -> Result<ProcessOutput> {
+        let ProcessRequest {
+            config,
+            timeout,
+            helper_command,
+            agent,
+            peer,
+            task,
+            run_dir,
+            workspace,
+            peer_enabled,
+            prompt,
+            last_message_path,
+            cleanup_last_message,
+        } = self;
+        let started = Instant::now();
+        // Preflight checks and reserves one paid call before the process starts.
+        let mut reservation = budget::reserve_call()?;
+        let _cleanup = CleanupPath(cleanup_last_message.then(|| last_message_path.clone()));
+        let last_message_enabled = config.args.iter().any(|arg| arg.contains("{last_message}"));
+        if last_message_enabled {
+            let _ = std::fs::remove_file(&last_message_path);
+        }
+        let args: Vec<String> = config
+            .args
+            .iter()
+            .map(|arg| {
+                arg.replace("{workspace}", &workspace.display().to_string())
+                    .replace("{last_message}", &last_message_path.display().to_string())
+            })
+            .collect();
+
+        let mut command = Command::new(&config.program);
+        command
+            .args(&args)
+            .current_dir(&workspace)
+            .env("AGENT_HUB_RUN_DIR", &run_dir)
+            .env("AGENT_HUB_WORKSPACE", &workspace)
+            .env("AGENT_HUB_AGENT", &agent)
+            .env("AGENT_HUB_PEER", &peer)
+            .env(
+                "AGENT_HUB_PEER_ENABLED",
+                if peer_enabled { "1" } else { "0" },
+            )
+            .env("AGENT_HUB_TASK", &task)
+            .env("AGENT_HUB_HELPER", &helper_command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = command.spawn().with_context(|| {
+            format!(
+                "failed to spawn agent '{agent}' (program '{}')",
+                config.program
+            )
+        })?;
+        let prompt_bytes = prompt.len() as u64;
+        if let Some(call) = reservation.as_mut() {
+            call.mark_started();
+            call.mark_prompt_bytes(prompt_bytes);
+        }
+        #[cfg(windows)]
+        let _job = crate::runtime::process_tree::attach(&child)
+            .context("Cannot supervise agent process tree")?;
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let structured = args.iter().any(|s| s == "stream-json" || s == "--json");
+
+        // Child processes and their job objects are dropped on timeout, which
+        // terminates the supervised process tree before returning the error.
+        let budget_remaining = budget::remaining();
+        let (effective_timeout, budget_limited) = match budget_remaining {
+            Some(remaining) if remaining <= timeout => (remaining, true),
+            _ => (timeout, false),
+        };
+        let (status, stdout, errors) = match tokio::time::timeout(
+            effective_timeout,
+            capture_process(
+                child,
+                stdin,
+                stdout,
+                stderr,
+                prompt.into_bytes(),
+                structured,
+            ),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) if budget_limited => {
+                budget::stop(budget::STOP_MAX_SECONDS);
+                return Err(anyhow!(
+                    "agent '{agent}' timed out after {}ms: execution time limit reached",
+                    effective_timeout.as_millis()
+                ));
+            }
+            Err(_) => {
+                return Err(anyhow!(
+                    "agent '{agent}' timed out after {}ms and was terminated",
+                    timeout.as_millis()
+                ));
+            }
+        };
+        if let Some(active) = budget::current() {
+            active.finish_usage_check()?;
+        }
+        if !status.success() {
+            let tail: String = errors
+                .chars()
+                .rev()
+                .take(2000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            bail!(
+                "agent '{agent}' exited with status {}: {}",
+                status
+                    .code()
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "terminated".to_string()),
+                tail.trim()
+            );
+        }
+
+        let stdout = stdout.trim().to_string();
+        let raw_output = if last_message_enabled {
+            match std::fs::read_to_string(&last_message_path) {
+                Ok(text) if !text.trim().is_empty() => text.trim().to_string(),
+                _ => stdout,
+            }
+        } else {
+            stdout
+        };
+
+        // A CLI can create an empty last-message file before failing to reply.
+        if structured && raw_output.is_empty() {
+            bail!("No response from {agent}");
+        }
+        Ok(ProcessOutput {
+            raw_output,
+            duration: started.elapsed(),
+        })
+    }
+}
+
 async fn run_turn_owned(request: TurnRequest) -> Result<TurnResult> {
     let TurnRequest {
         config,
@@ -236,140 +419,70 @@ async fn run_turn_owned(request: TurnRequest) -> Result<TurnResult> {
         peer_enabled,
         prompt,
     } = request;
-    let started = Instant::now();
-    // Preflight checks and reserves one paid call before the process starts.
-    let mut reservation = budget::reserve_call()?;
     let last_message_path = run_dir.join(format!("{agent}-last-message.txt"));
-    let last_message_enabled = config.args.iter().any(|arg| arg.contains("{last_message}"));
-    if last_message_enabled {
-        let _ = std::fs::remove_file(&last_message_path);
+    let process = ProcessRequest {
+        config,
+        timeout,
+        helper_command,
+        agent,
+        peer,
+        task,
+        run_dir,
+        workspace,
+        peer_enabled,
+        prompt,
+        last_message_path,
+        cleanup_last_message: false,
     }
-    let args: Vec<String> = config
-        .args
-        .iter()
-        .map(|arg| {
-            arg.replace("{workspace}", &workspace.display().to_string())
-                .replace("{last_message}", &last_message_path.display().to_string())
-        })
-        .collect();
-
-    let mut command = Command::new(&config.program);
-    command
-        .args(&args)
-        .current_dir(&workspace)
-        .env("AGENT_HUB_RUN_DIR", &run_dir)
-        .env("AGENT_HUB_WORKSPACE", &workspace)
-        .env("AGENT_HUB_AGENT", &agent)
-        .env("AGENT_HUB_PEER", &peer)
-        .env(
-            "AGENT_HUB_PEER_ENABLED",
-            if peer_enabled { "1" } else { "0" },
-        )
-        .env("AGENT_HUB_TASK", &task)
-        .env("AGENT_HUB_HELPER", &helper_command)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = command.spawn().with_context(|| {
-        format!(
-            "failed to spawn agent '{agent}' (program '{}')",
-            config.program
-        )
-    })?;
-    if let Some(call) = reservation.as_mut() {
-        call.mark_started();
-    }
-    #[cfg(windows)]
-    let _job = crate::runtime::process_tree::attach(&child)
-        .context("Cannot supervise agent process tree")?;
-    let stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let structured = args.iter().any(|s| s == "stream-json" || s == "--json");
-
-    // Child processes and their job objects are dropped on timeout, which
-    // terminates the supervised process tree before returning the error.
-    let budget_remaining = budget::remaining();
-    let (effective_timeout, budget_limited) = match budget_remaining {
-        Some(remaining) if remaining <= timeout => (remaining, true),
-        _ => (timeout, false),
-    };
-    let (status, stdout, errors) = match tokio::time::timeout(
-        effective_timeout,
-        capture_process(
-            child,
-            stdin,
-            stdout,
-            stderr,
-            prompt.into_bytes(),
-            structured,
-        ),
-    )
-    .await
-    {
-        Ok(result) => result?,
-        Err(_) if budget_limited => {
-            budget::stop(budget::STOP_MAX_SECONDS);
-            return Err(anyhow!(
-                "agent '{agent}' timed out after {}ms: execution time limit reached",
-                effective_timeout.as_millis()
-            ));
-        }
-        Err(_) => {
-            return Err(anyhow!(
-                "agent '{agent}' timed out after {}ms and was terminated",
-                timeout.as_millis()
-            ));
-        }
-    };
-    if let Some(active) = budget::current() {
-        active.finish_usage_check()?;
-    }
-    if !status.success() {
-        let tail: String = errors
-            .chars()
-            .rev()
-            .take(2000)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        bail!(
-            "agent '{agent}' exited with status {}: {}",
-            status
-                .code()
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "terminated".to_string()),
-            tail.trim()
-        );
-    }
-
-    let stdout = stdout.trim().to_string();
-    let raw_output = if last_message_enabled {
-        match std::fs::read_to_string(&last_message_path) {
-            Ok(text) if !text.trim().is_empty() => text.trim().to_string(),
-            _ => stdout,
-        }
-    } else {
-        stdout
-    };
-
-    // A CLI can create an empty last-message file before failing to reply.
-    if structured && raw_output.is_empty() {
-        bail!("No response from {agent}");
-    }
+    .execute()
+    .await?;
     // Protocol words quoted in chat or code samples are ordinary text.
     // Delivery validates its own explicit verdict against the raw message.
-    let final_text = peer_enabled.then(|| parse_final(&raw_output)).flatten();
-    let wait = peer_enabled && parse_wait(&raw_output);
+    let final_text = peer_enabled
+        .then(|| parse_final(&process.raw_output))
+        .flatten();
+    let wait = peer_enabled && parse_wait(&process.raw_output);
     Ok(TurnResult {
-        raw_output,
+        raw_output: process.raw_output,
         final_text,
         wait,
-        duration: started.elapsed(),
+        duration: process.duration,
     })
+}
+
+/// Run one diagnostic turn with the prompt sent verbatim on stdin.
+///
+/// Interface for P0-03 diagnosis: the caller supplies the CLI configuration,
+/// the exact prompt text and the isolated snapshot working directory. The
+/// prompt is not wrapped or modified. The call shares the normal turn's
+/// reservation, timeout, structured output parser, usage/cache accounting and
+/// missing-usage tracking, and is recorded under the dedicated `diagnose`
+/// budget phase so the configured reviewer/diagnostician profile is attributed.
+pub fn run_diagnostic_turn(
+    config: &AgentCliConfig,
+    prompt: &str,
+    cwd: &Path,
+) -> impl std::future::Future<Output = Result<String>> + Send + 'static {
+    let request = ProcessRequest {
+        config: config.clone(),
+        timeout: DIAGNOSTIC_TIMEOUT,
+        helper_command: String::new(),
+        agent: "diagnose".to_string(),
+        peer: "none".to_string(),
+        task: prompt.to_string(),
+        run_dir: cwd.to_path_buf(),
+        workspace: cwd.to_path_buf(),
+        peer_enabled: false,
+        prompt: prompt.to_string(),
+        last_message_path: std::env::temp_dir()
+            .join(format!("navo-diagnose-{}.txt", uuid::Uuid::new_v4())),
+        cleanup_last_message: true,
+    };
+    async move {
+        budget::set_phase("diagnose");
+        let output = request.execute().await?;
+        Ok(output.raw_output)
+    }
 }
 
 /// Read stdin to EOF (used by `mock-agent`).
@@ -421,5 +534,63 @@ mod tests {
             std::time::Duration::from_secs(1),
             &input,
         ));
+        assert_send_static(run_diagnostic_turn(
+            &config,
+            "prompt",
+            std::path::Path::new("."),
+        ));
+    }
+
+    #[tokio::test]
+    async fn diagnostic_turn_sends_exact_prompt_and_records_usage() {
+        let Ok(node) = crate::delivery::executable("node") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let captured = dir.path().join("captured-prompt.txt");
+        let script = dir.path().join("diagnose-agent.cjs");
+        std::fs::write(
+            &script,
+            r#"const fs = require('fs');
+const input = fs.readFileSync(0, 'utf8');
+fs.writeFileSync(process.argv[2], input);
+console.log(JSON.stringify({
+  type: 'result',
+  result: 'FINAL: located issue',
+  stop_reason: 'end_turn',
+  usage: { input_tokens: 6, output_tokens: 4, cache_read_input_tokens: 2, cache_creation_input_tokens: 1 }
+}));
+"#,
+        )
+        .unwrap();
+        let config = AgentCliConfig {
+            program: node.display().to_string(),
+            args: vec![
+                script.display().to_string(),
+                captured.display().to_string(),
+                "--json".into(),
+            ],
+        };
+        let prompt =
+            "  Diagnose this failure:\n- Unicode symbols: €12 → ✓ ±25%\n- keep trailing spaces   ";
+        let future = run_diagnostic_turn(&config, prompt, dir.path());
+        let budget = crate::runtime::budget::Budget::new(Default::default(), None).unwrap();
+        budget.set_profiles("lead", Some("diagnostician"));
+        let answer = budget.scope(future).await.unwrap();
+        assert_eq!(answer, "FINAL: located issue");
+        assert_eq!(std::fs::read_to_string(&captured).unwrap(), prompt);
+        let report = budget.report();
+        assert_eq!(report.calls, 1);
+        assert_eq!(report.missing_usage, 0);
+        assert_eq!(report.reported_tokens, 10);
+        assert_eq!(report.prompt_bytes, prompt.len() as u64);
+        let call = &report.ledger[0];
+        assert_eq!(call.phase, "diagnose");
+        assert_eq!(call.profile_id, "diagnostician");
+        assert_eq!(call.prompt_bytes, prompt.len() as u64);
+        assert_eq!((call.input_tokens, call.output_tokens), (6, 4));
+        assert_eq!((call.cache_read_tokens, call.cache_write_tokens), (2, 1));
+        assert!(!call.missing_usage);
+        assert_eq!(call.stop_reason.as_deref(), Some("end_turn"));
     }
 }

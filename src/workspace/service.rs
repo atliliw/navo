@@ -562,6 +562,23 @@ impl WorkspaceManager {
         engine.resumable(Path::new(project), journal.candidate_id)
     }
 
+    /// True when the session's failed candidate is still in `needs_repair` and
+    /// its worktree contents match the recorded candidate patch.
+    pub fn candidate_unchanged(
+        project: &Path,
+        session_id: &str,
+        candidate_id: Option<Uuid>,
+    ) -> Result<bool, WorkspaceError> {
+        let Some((data_dir, journal)) = locate(project, session_id, candidate_id)? else {
+            return Ok(false);
+        };
+        if !journal.matches_session(session_id) {
+            return Ok(false);
+        }
+        let engine = Engine::new(&data_dir);
+        engine.candidate_matches(journal.candidate_id)
+    }
+
     /// Record candidate changes and acceptance evidence after an isolated run.
     ///
     /// `accepted` is the overall delivery outcome; `input` carries the

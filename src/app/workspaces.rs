@@ -64,6 +64,8 @@ pub(super) struct FingerprintRequest {
 /// Execution directory handed to the agent and its tests.
 pub(super) struct Prepared {
     pub execution: PathBuf,
+    /// Server-generated candidate identifier owning the worktree and journal.
+    pub candidate_id: String,
 }
 
 fn parse_suite(raw: &str) -> Result<Suite, ApiError> {
@@ -78,7 +80,7 @@ fn parse_suite(raw: &str) -> Result<Suite, ApiError> {
 }
 
 /// Translate workspace errors into stable HTTP responses.
-fn map_workspace_error(error: WorkspaceError) -> ApiError {
+pub(super) fn map_workspace_error(error: WorkspaceError) -> ApiError {
     match error {
         WorkspaceError::NotFound(message) => ApiError::not_found(message),
         WorkspaceError::Conflict(message)
@@ -94,14 +96,21 @@ fn map_workspace_error(error: WorkspaceError) -> ApiError {
     }
 }
 
-fn cli_available(state: &DesktopState, engine: &str) -> bool {
+fn profile_available(state: &DesktopState, profile: &Profile) -> bool {
+    if profile.engine == "api" {
+        return crate::connections::get(&state.data_dir, &profile.connection_id)
+            .ok()
+            .is_some_and(|connection| {
+                connection.enabled && (connection.auth_mode == "none" || connection.has_key)
+            });
+    }
     if state.mock {
         return true;
     }
-    let program = if engine == "claude" {
-        &state.hub.claude.program
-    } else {
-        &state.hub.codex.program
+    let program = match profile.engine.as_str() {
+        "claude" => &state.hub.claude.program,
+        "codex" => &state.hub.codex.program,
+        _ => return false,
     };
     crate::config::locate(program).is_some()
         || (cfg!(windows)
@@ -210,7 +219,7 @@ fn recommendation_for(
     Ok(routing::recommend(
         &profiles,
         &state.hub.lead_agent,
-        |profile: &Profile| cli_available(state, &profile.engine),
+        |profile: &Profile| profile_available(state, profile),
         suite,
         &samples,
     ))
@@ -518,6 +527,31 @@ pub(super) fn ensure_resumable(
     Ok(())
 }
 
+/// Resolve the existing candidate worktree owned by `owner` for handoff repair
+/// file approval. `WorkspaceManager::changes` validates the journal's session
+/// ownership and project identity; the stored candidate id must also match.
+pub(super) fn candidate_root(
+    state: &DesktopState,
+    owner: &SessionRecord,
+) -> Result<PathBuf, ApiError> {
+    let project = resolve_project(state, Some(Path::new(&owner.workspace)))?;
+    let changes = WorkspaceManager::changes(&project, &owner.id)
+        .map_err(map_workspace_error)?
+        .ok_or_else(|| ApiError::not_found("Candidate workspace is no longer available"))?;
+    if !owner.candidate_id.is_empty() && changes.candidate_id.to_string() != owner.candidate_id {
+        return Err(ApiError::conflict(
+            "Candidate workspace does not belong to this session",
+        ));
+    }
+    let execution = changes.execution;
+    if !execution.is_dir() {
+        return Err(ApiError::not_found(
+            "Candidate workspace is no longer available",
+        ));
+    }
+    Ok(execution)
+}
+
 /// Prepare an isolated worktree for a queued session.
 pub(super) fn prepare(
     data_dir: &Path,
@@ -544,6 +578,7 @@ pub(super) fn prepare(
     .map_err(|error| anyhow::anyhow!("{error}"))?;
     Ok(Prepared {
         execution: workspace.workspace.execution,
+        candidate_id: workspace.workspace.candidate_id.to_string(),
     })
 }
 

@@ -34,7 +34,9 @@ impl TestDir {
     pub fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("navo-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).expect("create isolated test directory");
-        Self(dir)
+        // Use the stable long ordinary form so tests exercise the same project
+        // key as restored history even when TEMP uses an 8.3 short name.
+        Self(navo::workspace::stable_project_identity(&dir))
     }
 }
 
