@@ -1721,15 +1721,19 @@ fn open_url(url: &str, data_dir: &Path) {
             ),
         }
     }
-    let result = if cfg!(target_os = "windows") {
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::process::CommandExt;
+        // Hide only the cmd launcher console; the browser window stays visible.
         std::process::Command::new("cmd")
             .args(["/C", "start", "", url])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
             .spawn()
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(url).spawn()
     };
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open").arg(url).spawn();
     if let Err(err) = result {
         eprintln!("navo: could not open browser automatically ({err}); open {url} manually");
     }

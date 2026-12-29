@@ -7,11 +7,14 @@
 
 mod anthropic;
 mod http;
+mod models;
 mod openai_chat;
 mod openai_responses;
 mod sse;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use models::{list_models, ModelsError};
 
 use std::time::Duration;
 

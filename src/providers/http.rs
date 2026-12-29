@@ -17,17 +17,78 @@ const FULL_ENDPOINTS: [(&str, Protocol); 3] = [
     ("/messages", Protocol::AnthropicMessages),
 ];
 
+/// Environment variable that opts in to a local loopback HTTP proxy for
+/// OpenAI API requests.
+const OPENAI_LOOPBACK_PROXY_ENV: &str = "NAVO_OPENAI_LOOPBACK_PROXY";
+
+/// Host that may be routed through the explicit loopback proxy.
+const OPENAI_API_HOST: &str = "api.openai.com";
+
+/// Port that may be routed through the explicit loopback proxy.
+const OPENAI_API_PORT: u16 = 443;
+
 /// Build the HTTP client. Redirects, environment proxies and automatic retries
 /// are disabled so credentials cannot be forwarded and paid requests are never
-/// silently replayed.
+/// silently replayed. An explicit `NAVO_OPENAI_LOOPBACK_PROXY` opt-in routes
+/// only `https://api.openai.com:443` through a validated numeric loopback HTTP
+/// proxy; every other destination stays direct.
 pub(super) fn client() -> Result<Client> {
-    Client::builder()
+    let loopback_proxy = std::env::var(OPENAI_LOOPBACK_PROXY_ENV)
+        .ok()
+        .and_then(|raw| parse_loopback_proxy(&raw));
+    let builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .user_agent("navo/0.3.0")
-        .retry(reqwest::retry::never())
+        .retry(reqwest::retry::never());
+    let builder = match loopback_proxy {
+        Some(proxy_url) => builder.proxy(reqwest::Proxy::custom(move |url| {
+            should_proxy_target(url).then(|| proxy_url.clone())
+        })),
+        None => builder,
+    };
+    builder
         .build()
         .map_err(|_| anyhow!("Cannot initialize the HTTP client"))
+}
+
+/// Validate an explicit loopback proxy URL.
+///
+/// Only `http://<numeric-loopback-ip>:<port>` without credentials, path
+/// segments, query or fragment is accepted. Any invalid value is ignored so the
+/// client falls back to a direct connection.
+fn parse_loopback_proxy(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "http" {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    if url.port()? == 0 {
+        return None;
+    }
+    let host = url.host_str()?;
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    let ip = trimmed.parse::<std::net::IpAddr>().ok()?;
+    if !ip.is_loopback() {
+        return None;
+    }
+    Some(url)
+}
+
+/// Return whether a request URL should use the explicit loopback proxy.
+///
+/// Matching is limited to HTTPS on the exact OpenAI API host and port.
+fn should_proxy_target(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case(OPENAI_API_HOST))
+        && url.port_or_known_default() == Some(OPENAI_API_PORT)
 }
 
 /// Build authentication headers for one request.
@@ -288,6 +349,75 @@ where
             if on_event(event)? {
                 return Ok(());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_only_openai_https_default_port() {
+        let cases = [
+            ("https://api.openai.com/v1/chat/completions", true),
+            ("https://api.openai.com:443/v1/responses", true),
+            ("http://api.openai.com/v1/chat/completions", false),
+            ("https://api.openai.com:8443/v1/chat/completions", false),
+            ("https://sub.api.openai.com/v1/chat/completions", false),
+            (
+                "https://api.openai.com.evil.test/v1/chat/completions",
+                false,
+            ),
+            (
+                "https://evil.test/https://api.openai.com/v1/chat/completions",
+                false,
+            ),
+            ("https://chat.openai.com/", false),
+            ("https://api.openai.com@evil.test/", false),
+        ];
+        for (raw, expected) in cases {
+            let url = Url::parse(raw).expect("test URL should parse");
+            assert_eq!(should_proxy_target(&url), expected, "URL: {raw}");
+        }
+    }
+
+    #[test]
+    fn accepts_numeric_loopback_http_proxy() {
+        let cases = [
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:8080/",
+            "http://127.0.0.2:3128",
+            "http://[::1]:8080",
+        ];
+        for raw in cases {
+            let parsed = parse_loopback_proxy(raw).expect("proxy should be accepted");
+            assert_eq!(parsed.scheme(), "http", "proxy: {raw}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_nonloopback_proxy() {
+        let cases = [
+            "",
+            "not a url",
+            "https://127.0.0.1:8080",
+            "socks5://127.0.0.1:1080",
+            "http://localhost:8080",
+            "http://example.com:8080",
+            "http://10.0.0.1:8080",
+            "http://192.168.1.10:8080",
+            "http://user:pass@127.0.0.1:8080",
+            "http://user@127.0.0.1:8080",
+            "http://127.0.0.1:8080/path",
+            "http://127.0.0.1:8080/?a=1",
+            "http://127.0.0.1:8080/#frag",
+            "http://127.0.0.1",
+            "http://127.0.0.1:0",
+            "127.0.0.1:8080",
+        ];
+        for raw in cases {
+            assert!(parse_loopback_proxy(raw).is_none(), "proxy: {raw}");
         }
     }
 }

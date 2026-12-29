@@ -29,6 +29,8 @@ const APP_JS: &str = concat!(
     "\n",
     include_str!("../../web/api.js"),
     "\n",
+    include_str!("../../web/model-picker.js"),
+    "\n",
     include_str!("../../web/connection-ui.js"),
     "\n",
     include_str!("../../web/api-files.js"),

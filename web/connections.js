@@ -18,6 +18,93 @@ const CONNECTION_PROTOCOLS = {
     defaultAuth: 'api_key',
   },
 };
+// Provider presets only fill connection settings. Models are intentionally
+// omitted because model IDs must be entered explicitly by the user.
+const CONNECTION_PROVIDER_PLACEHOLDER = 'Choose a provider…';
+const CONNECTION_PRESETS = {
+  openai: {
+    label: 'OpenAI',
+    name: 'OpenAI',
+    base_url: 'https://api.openai.com/v1',
+    protocol: 'openai_chat',
+    auth_mode: 'bearer',
+  },
+  anthropic: {
+    label: 'Anthropic',
+    name: 'Anthropic',
+    base_url: 'https://api.anthropic.com/v1',
+    protocol: 'anthropic_messages',
+    auth_mode: 'api_key',
+  },
+  deepseek: {
+    label: 'DeepSeek',
+    name: 'DeepSeek',
+    base_url: 'https://api.deepseek.com/v1',
+    protocol: 'openai_chat',
+    auth_mode: 'bearer',
+  },
+  ollama_cloud: {
+    label: 'Ollama Cloud',
+    name: 'Ollama Cloud',
+    base_url: 'https://ollama.com/v1',
+    protocol: 'anthropic_messages',
+    auth_mode: 'bearer',
+  },
+  ollama_local: {
+    label: 'Ollama local',
+    name: 'Ollama local',
+    base_url: 'http://127.0.0.1:11434/v1',
+    protocol: 'openai_chat',
+    auth_mode: 'none',
+  },
+  // Custom endpoints leave URL, protocol and authentication for manual entry.
+  custom: {
+    label: 'Custom endpoint',
+    name: '',
+    base_url: '',
+    protocol: '',
+    auth_mode: '',
+    manual: true,
+  },
+};
+
+function connectionPresetOptions() {
+  return [
+    { id: '', name: CONNECTION_PROVIDER_PLACEHOLDER, disabled: true },
+    ...Object.entries(CONNECTION_PRESETS).map(([id, preset]) => ({
+      id,
+      name: preset.label,
+    })),
+  ];
+}
+
+// Apply a provider preset to a draft without touching the stored connection.
+// Switching providers always clears typed secrets and key-removal intent.
+// An automatic name follows the preset; a user-entered name is preserved.
+function connectionPresetDraft(current, presetId, options = {}) {
+  const source = current && typeof current === 'object' ? current : {};
+  const preset = CONNECTION_PRESETS[presetId];
+  const currentName = typeof source.name === 'string' ? source.name : '';
+  const base = {
+    ...source,
+    name: currentName,
+    base_url: typeof source.base_url === 'string' ? source.base_url : '',
+    protocol: typeof source.protocol === 'string' ? source.protocol : '',
+    auth_mode: typeof source.auth_mode === 'string' ? source.auth_mode : '',
+    api_key: '',
+    remove_key: false,
+  };
+  if (!preset) return base;
+  const autoName =
+    options.nameAuto === true || (options.nameAuto !== false && currentName.trim() === '');
+  return {
+    ...base,
+    name: autoName ? preset.name : currentName,
+    base_url: preset.base_url,
+    protocol: preset.protocol,
+    auth_mode: preset.auth_mode,
+  };
+}
 const CONNECTION_AUTH_MODES = {
   bearer: { label: 'Bearer token' },
   api_key: { label: 'x-api-key' },
@@ -377,6 +464,10 @@ if (typeof module !== 'undefined')
     CONNECTION_PROTOCOLS,
     CONNECTION_AUTH_MODES,
     CONNECTION_TEST_GUIDANCE,
+    CONNECTION_PROVIDER_PLACEHOLDER,
+    CONNECTION_PRESETS,
+    connectionPresetOptions,
+    connectionPresetDraft,
     isLoopbackHostname,
     parseConnectionUrl,
     connectionEndpoint,

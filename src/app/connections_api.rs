@@ -2,8 +2,10 @@
 //!
 //! All routes are restricted to loopback browser origins with matching Host
 //! and Origin headers and JSON request bodies. Only `/api/connections/test`
-//! performs an outbound model request, and only after explicit validation.
+//! performs an outbound model request and `/api/connections/models` lists model
+//! metadata, both only after explicit validation.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use axum::extract::rejection::JsonRejection;
@@ -17,11 +19,18 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{ApiError, DesktopState};
-use crate::connections::{self, Connection, ConnectionError, SaveConnection, TestConnection};
+use crate::connections::{
+    self, Connection, ConnectionError, SaveConnection, TestCall, TestConnection,
+};
+use crate::providers::ModelsError;
 
 const PROBE_SYSTEM: &str = "Connectivity test.";
 const PROBE_PROMPT: &str = "Reply with the single word OK.";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Placeholder model accepted by `prepare_test` for model listing. It is never
+/// sent anywhere; `providers::list_models` only issues metadata GET requests.
+const MODELS_SENTINEL_MODEL: &str = "navo-models";
+const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ERROR_CHARS: usize = 500;
 
 /// Routes merged into the desktop router before `with_state`.
@@ -33,6 +42,7 @@ pub fn routes() -> Router<DesktopState> {
         )
         .route("/api/connections/delete", post(delete_connection))
         .route("/api/connections/test", post(test_connection))
+        .route("/api/connections/models", post(list_models))
         .layer(middleware::from_fn(guard))
 }
 
@@ -231,6 +241,45 @@ struct TestBody {
     model: String,
 }
 
+/// Request body for model listing: either `{id, revision}` referencing a saved
+/// connection, or flat draft fields like `/api/connections/test` without
+/// `model`. `name` is optional for drafts.
+#[derive(Debug, Deserialize)]
+struct ModelsBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    revision: Option<u64>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
+    auth_mode: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    stream: Option<bool>,
+}
+
+impl ModelsBody {
+    /// A body carrying any flat connection field is treated as a draft; a body
+    /// with only `id` and/or `revision` references a saved connection.
+    fn is_draft(&self) -> bool {
+        self.name.is_some()
+            || self.base_url.is_some()
+            || self.protocol.is_some()
+            || self.auth_mode.is_some()
+            || self.api_key.is_some()
+            || self.enabled.is_some()
+            || self.stream.is_some()
+    }
+}
+
 async fn list_connections(
     State(state): State<DesktopState>,
 ) -> Result<Json<Vec<Connection>>, ApiError> {
@@ -305,6 +354,158 @@ async fn test_connection(
             sanitize_error(&error.to_string(), call.key.as_deref()),
         )),
     }
+}
+
+fn map_connection_lookup_error(error: anyhow::Error) -> ApiError {
+    match error.downcast_ref::<ConnectionError>() {
+        Some(ConnectionError::Invalid(message)) => ApiError::bad_request(message.clone()),
+        Some(ConnectionError::NotFound(message)) => ApiError::not_found(message.clone()),
+        Some(ConnectionError::Conflict(message)) => ApiError::conflict(message.clone()),
+        Some(ConnectionError::Credential(message)) => ApiError::bad_request(message.clone()),
+        Some(ConnectionError::Internal(message)) => {
+            eprintln!("navo: connection storage error: {message}");
+            ApiError::internal("Connection storage operation failed.")
+        }
+        None => {
+            eprintln!("navo: connection lookup failed: {error}");
+            ApiError::internal("Connection storage operation failed.")
+        }
+    }
+}
+
+/// Resolve a saved reference or draft into the validated connection and key
+/// used for model listing. Saved references must match their pinned revision
+/// and enabled state; draft edits must not reuse credentials across revisions.
+fn resolve_models_call(data_dir: &Path, body: ModelsBody) -> Result<TestCall, ApiError> {
+    if !body.is_draft() {
+        let id = body
+            .id
+            .ok_or_else(|| ApiError::bad_request("id and revision are required"))?;
+        let revision = body
+            .revision
+            .ok_or_else(|| ApiError::bad_request("id and revision are required"))?;
+        let saved = connections::get(data_dir, &id).map_err(map_connection_lookup_error)?;
+        if saved.revision != revision {
+            return Err(ApiError::conflict(
+                "Connection changed. Reload before listing models.",
+            ));
+        }
+        if !saved.enabled {
+            return Err(ApiError::bad_request("Connection is disabled"));
+        }
+        let input = TestConnection {
+            fields: SaveConnection {
+                id: Some(saved.id.clone()),
+                revision: Some(saved.revision),
+                name: saved.name.clone(),
+                base_url: saved.base_url.clone(),
+                protocol: saved.protocol.clone(),
+                auth_mode: saved.auth_mode.clone(),
+                api_key: None,
+                enabled: saved.enabled,
+                stream: saved.stream,
+            },
+            model: MODELS_SENTINEL_MODEL.to_owned(),
+        };
+        let call = connections::prepare_test(data_dir, input).map_err(map_connection_error)?;
+        if call.connection.revision != revision {
+            return Err(ApiError::conflict(
+                "Connection changed. Reload before listing models.",
+            ));
+        }
+        return Ok(call);
+    }
+
+    let base_url = body
+        .base_url
+        .ok_or_else(|| ApiError::bad_request("base_url is required"))?;
+    let protocol = body
+        .protocol
+        .ok_or_else(|| ApiError::bad_request("protocol is required"))?;
+    let auth_mode = body
+        .auth_mode
+        .ok_or_else(|| ApiError::bad_request("auth_mode is required"))?;
+    let enabled = body.enabled.unwrap_or(true);
+    if !enabled {
+        return Err(ApiError::bad_request("Connection is disabled"));
+    }
+    if let Some(id) = body.id.as_deref() {
+        match connections::get(data_dir, id) {
+            Ok(saved) => {
+                if body.revision != Some(saved.revision) {
+                    return Err(ApiError::conflict(
+                        "Connection changed. Reload before listing models.",
+                    ));
+                }
+                if !saved.enabled {
+                    return Err(ApiError::bad_request("Connection is disabled"));
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ConnectionError>(),
+                    Some(ConnectionError::NotFound(_))
+                ) => {}
+            Err(error) => return Err(map_connection_lookup_error(error)),
+        }
+    }
+    let pinned_revision = body.revision;
+    let input = TestConnection {
+        fields: SaveConnection {
+            id: body.id,
+            revision: body.revision,
+            name: body.name.unwrap_or_default(),
+            base_url,
+            protocol,
+            auth_mode,
+            api_key: body.api_key,
+            enabled,
+            stream: body.stream.unwrap_or(false),
+        },
+        model: MODELS_SENTINEL_MODEL.to_owned(),
+    };
+    let call = connections::prepare_test(data_dir, input).map_err(map_connection_error)?;
+    if let Some(revision) = pinned_revision {
+        if call.connection.revision != revision {
+            return Err(ApiError::conflict(
+                "Connection changed. Reload before listing models.",
+            ));
+        }
+    }
+    Ok(call)
+}
+
+fn models_error_status(error: &ModelsError) -> StatusCode {
+    if error.is_timeout() {
+        return StatusCode::GATEWAY_TIMEOUT;
+    }
+    match error.upstream_status() {
+        Some(401) => StatusCode::UNAUTHORIZED,
+        Some(403) => StatusCode::FORBIDDEN,
+        Some(404) => StatusCode::NOT_FOUND,
+        Some(408) => StatusCode::GATEWAY_TIMEOUT,
+        Some(429) => StatusCode::TOO_MANY_REQUESTS,
+        Some(504) => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+fn map_models_error(error: ModelsError, key: Option<&str>) -> ApiError {
+    let status = models_error_status(&error);
+    ApiError(status, sanitize_error(error.message(), key))
+}
+
+async fn list_models(
+    State(state): State<DesktopState>,
+    payload: Result<Json<ModelsBody>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let body = parse_json(payload)?;
+    let call = resolve_models_call(&state.data_dir, body)?;
+    let models =
+        crate::providers::list_models(&call.connection, call.key.as_deref(), MODELS_TIMEOUT)
+            .await
+            .map_err(|error| map_models_error(error, call.key.as_deref()))?;
+    Ok(Json(json!({ "models": models })))
 }
 
 #[cfg(test)]
@@ -426,5 +627,210 @@ mod tests {
         assert!(!message.contains("test-secret-value"));
         assert!(!message.contains('\n'));
         assert!(message.contains("[redacted]"));
+    }
+
+    fn draft_body(base_url: &str, protocol: &str, auth_mode: &str) -> ModelsBody {
+        ModelsBody {
+            id: None,
+            revision: None,
+            name: None,
+            base_url: Some(base_url.into()),
+            protocol: Some(protocol.into()),
+            auth_mode: Some(auth_mode.into()),
+            api_key: None,
+            enabled: None,
+            stream: None,
+        }
+    }
+
+    fn saved_body(id: &str, revision: u64) -> ModelsBody {
+        ModelsBody {
+            id: Some(id.into()),
+            revision: Some(revision),
+            name: None,
+            base_url: None,
+            protocol: None,
+            auth_mode: None,
+            api_key: None,
+            enabled: None,
+            stream: None,
+        }
+    }
+
+    fn save_local(dir: &Path, enabled: bool) -> Connection {
+        connections::save(
+            dir,
+            SaveConnection {
+                id: None,
+                revision: None,
+                name: "Local gateway".into(),
+                base_url: "http://127.0.0.1:11434".into(),
+                protocol: "openai_chat".into(),
+                auth_mode: "none".into(),
+                api_key: None,
+                enabled,
+                stream: false,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resolves_saved_and_draft_model_listing_calls() {
+        let folder = tempfile::tempdir().unwrap();
+        let saved = save_local(folder.path(), true);
+        let call =
+            resolve_models_call(folder.path(), saved_body(&saved.id, saved.revision)).unwrap();
+        assert_eq!(call.model, MODELS_SENTINEL_MODEL);
+        assert_eq!(call.connection.endpoint, saved.endpoint);
+        assert!(call.key.is_none());
+
+        let draft = draft_body("http://127.0.0.1:11434/v1", "openai_chat", "none");
+        let call = resolve_models_call(folder.path(), draft).unwrap();
+        assert_eq!(
+            call.connection.endpoint,
+            "http://127.0.0.1:11434/v1/chat/completions"
+        );
+        assert_eq!(call.model, MODELS_SENTINEL_MODEL);
+        assert!(call.connection.name.is_empty());
+
+        // Editing a saved connection as a draft requires its pinned revision.
+        let mut edit = draft_body("http://127.0.0.1:11434", "openai_chat", "none");
+        edit.id = Some(saved.id.clone());
+        edit.revision = Some(saved.revision);
+        let call = resolve_models_call(folder.path(), edit).unwrap();
+        assert_eq!(call.connection.id, saved.id);
+    }
+
+    #[test]
+    fn rejects_stale_disabled_and_invalid_model_listing_requests() {
+        let folder = tempfile::tempdir().unwrap();
+        let saved = save_local(folder.path(), true);
+
+        let stale = resolve_models_call(folder.path(), saved_body(&saved.id, saved.revision + 1))
+            .err()
+            .expect("stale revision should be rejected");
+        assert_eq!(status(stale), StatusCode::CONFLICT);
+
+        let missing = resolve_models_call(folder.path(), saved_body("missing", 1))
+            .err()
+            .expect("missing connection should be rejected");
+        assert_eq!(status(missing), StatusCode::NOT_FOUND);
+
+        let empty = resolve_models_call(
+            folder.path(),
+            ModelsBody {
+                id: None,
+                revision: None,
+                name: None,
+                base_url: None,
+                protocol: None,
+                auth_mode: None,
+                api_key: None,
+                enabled: None,
+                stream: None,
+            },
+        )
+        .err()
+        .expect("empty request should be rejected");
+        assert_eq!(status(empty), StatusCode::BAD_REQUEST);
+
+        let mut missing_field = draft_body("http://127.0.0.1:11434", "openai_chat", "none");
+        missing_field.protocol = None;
+        let missing_field = resolve_models_call(folder.path(), missing_field)
+            .err()
+            .expect("missing protocol should be rejected");
+        assert_eq!(status(missing_field), StatusCode::BAD_REQUEST);
+
+        let key_required = resolve_models_call(
+            folder.path(),
+            draft_body("http://127.0.0.1:11434", "openai_chat", "bearer"),
+        )
+        .err()
+        .expect("missing API key should be rejected");
+        assert_eq!(status(key_required), StatusCode::BAD_REQUEST);
+
+        let mut disabled_draft = draft_body("http://127.0.0.1:11434", "openai_chat", "none");
+        disabled_draft.enabled = Some(false);
+        let disabled_draft = resolve_models_call(folder.path(), disabled_draft)
+            .err()
+            .expect("disabled draft should be rejected");
+        assert_eq!(status(disabled_draft), StatusCode::BAD_REQUEST);
+
+        let mut stale_edit = draft_body("http://127.0.0.1:11434", "openai_chat", "none");
+        stale_edit.id = Some(saved.id.clone());
+        stale_edit.revision = Some(saved.revision + 1);
+        let stale_edit = resolve_models_call(folder.path(), stale_edit)
+            .err()
+            .expect("stale edit should be rejected");
+        assert_eq!(status(stale_edit), StatusCode::CONFLICT);
+
+        let mut unversioned_edit = draft_body("http://127.0.0.1:11434", "openai_chat", "none");
+        unversioned_edit.id = Some(saved.id.clone());
+        let unversioned_edit = resolve_models_call(folder.path(), unversioned_edit)
+            .err()
+            .expect("unversioned edit should be rejected");
+        assert_eq!(status(unversioned_edit), StatusCode::CONFLICT);
+
+        let disabled = connections::save(
+            folder.path(),
+            SaveConnection {
+                id: Some(saved.id.clone()),
+                revision: Some(saved.revision),
+                name: "Local gateway".into(),
+                base_url: "http://127.0.0.1:11434".into(),
+                protocol: "openai_chat".into(),
+                auth_mode: "none".into(),
+                api_key: None,
+                enabled: false,
+                stream: false,
+            },
+        )
+        .unwrap();
+        let disabled_saved =
+            resolve_models_call(folder.path(), saved_body(&disabled.id, disabled.revision))
+                .err()
+                .expect("disabled saved connection should be rejected");
+        assert_eq!(status(disabled_saved), StatusCode::BAD_REQUEST);
+
+        let mut disabled_edit = draft_body("http://127.0.0.1:11434", "openai_chat", "none");
+        disabled_edit.id = Some(disabled.id.clone());
+        disabled_edit.revision = Some(disabled.revision);
+        let disabled_edit = resolve_models_call(folder.path(), disabled_edit)
+            .err()
+            .expect("disabled edit should be rejected");
+        assert_eq!(status(disabled_edit), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn maps_model_listing_errors_to_expected_statuses_and_sanitizes_messages() {
+        for (upstream, expected) in [
+            (401, StatusCode::UNAUTHORIZED),
+            (403, StatusCode::FORBIDDEN),
+            (404, StatusCode::NOT_FOUND),
+            (408, StatusCode::GATEWAY_TIMEOUT),
+            (429, StatusCode::TOO_MANY_REQUESTS),
+            (504, StatusCode::GATEWAY_TIMEOUT),
+            (400, StatusCode::BAD_GATEWAY),
+            (500, StatusCode::BAD_GATEWAY),
+        ] {
+            let error = ModelsError::upstream(upstream, format!("provider error {upstream}"));
+            assert_eq!(
+                status(map_models_error(error, None)),
+                expected,
+                "upstream {upstream}"
+            );
+        }
+        let timeout = ModelsError::timed_out("Provider request timed out");
+        assert_eq!(
+            status(map_models_error(timeout, None)),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        let bad = ModelsError::bad_gateway("Provider returned an invalid JSON response");
+        assert_eq!(status(map_models_error(bad, None)), StatusCode::BAD_GATEWAY);
+        let leaked = ModelsError::upstream(401, "bad key secret-value");
+        let api = map_models_error(leaked, Some("secret-value"));
+        assert_eq!(api.0, StatusCode::UNAUTHORIZED);
+        assert!(!api.1.contains("secret-value"));
     }
 }

@@ -63,9 +63,25 @@ pub(crate) fn string_args(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
 
+/// Build a `git` command with console window suppression on Windows.
+fn git_command() -> Command {
+    #[cfg(not(windows))]
+    {
+        Command::new("git")
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("git");
+        // Avoid flashing a console window whenever Git runs from the desktop app.
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        command
+    }
+}
+
 /// True when a usable `git` executable responds to `--version`.
 pub fn is_git_available() -> bool {
-    Command::new("git")
+    git_command()
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -92,7 +108,7 @@ pub(crate) fn run_git_os(
     // (for example creating worktree directories), so always pass ordinary
     // drive or UNC paths to Git itself.
     let cwd = git_path(cwd);
-    let mut command = Command::new("git");
+    let mut command = git_command();
     command
         .arg("--no-pager")
         .arg("-c")

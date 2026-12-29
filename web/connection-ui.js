@@ -25,6 +25,60 @@ function connectionModelsFor(connectionId) {
   return connectionModels(connectionId, connectionProfiles());
 }
 
+// Saved connections use {id, revision}; new or edited drafts send flat
+// connection fields like /api/connections/test without a model ID.
+function connectionSavedModelsKey(connection) {
+  return 'saved:' + connection.id + ':' + connection.revision;
+}
+
+function connectionCredentialsEdited(existing, draft) {
+  if (!existing) return true;
+  const current = draft && typeof draft === 'object' ? draft : {};
+  const nextUrl = typeof current.base_url === 'string' ? current.base_url.trim() : '';
+  const savedUrl = typeof existing.base_url === 'string' ? existing.base_url.trim() : '';
+  if (nextUrl !== savedUrl) return true;
+  if ((current.protocol || '') !== (existing.protocol || '')) return true;
+  if ((current.auth_mode || '') !== (existing.auth_mode || '')) return true;
+  if (typeof current.api_key === 'string' && current.api_key.trim() !== '') return true;
+  if (current.remove_key === true) return true;
+  return false;
+}
+
+// Only an unchanged enabled saved connection may load models automatically.
+function connectionModelsAutoRequest(existing, draft) {
+  if (!existing || typeof existing.id !== 'string' || !existing.id) return null;
+  if (existing.enabled === false) return null;
+  if (connectionCredentialsEdited(existing, draft)) return null;
+  return {
+    key: connectionSavedModelsKey(existing),
+    body: { id: existing.id, revision: existing.revision },
+  };
+}
+
+// Explicit Load models request: saved connection fields for an unchanged
+// connection, otherwise a validated flat draft. A connection name is optional
+// for model listing, matching the server contract.
+function connectionModelsLoadRequest(draft, existing) {
+  if (existing && existing.id && !connectionCredentialsEdited(existing, draft)) {
+    return {
+      ok: true,
+      body: { id: existing.id, revision: existing.revision },
+      key: connectionSavedModelsKey(existing),
+    };
+  }
+  const candidate = draft && typeof draft === 'object' ? draft : {};
+  const name = typeof candidate.name === 'string' ? candidate.name.trim() : '';
+  const validation = connectionDraftValidation(
+    { ...candidate, name: name || 'Model lookup' },
+    existing,
+  );
+  const errors = { ...validation.errors };
+  delete errors.name;
+  const errorKey = Object.values(errors)[0] || '';
+  if (errorKey) return { ok: false, errorKey };
+  return { ok: true, body: connectionSavePayload(candidate, existing) };
+}
+
 function renderConnectionTestResult(parent, model) {
   if (!parent) return;
   parent.replaceChildren();
@@ -66,9 +120,17 @@ function buildConnectionForm(parent, options = {}) {
   const wrap = node('div', '', 'connectionForm' + (options.inline ? ' inline' : ''), parent);
   let authManual = false;
   let testing = false;
+  let testSeq = 0;
+  let attempted = false;
+  let urlTouched = false;
+  let currentErrors = {};
+  let credentialsTouched = false;
+  let modelPicker = null;
+  let modelInput = options.modelInput || null;
+  let nameAuto = ![existing?.name, options.name].some((value) => String(value || '').trim());
 
-  const field = (title, tag = 'input', cls = '') => {
-    const label = node('div', '', 'connectionField ' + cls, wrap);
+  const field = (title, tag = 'input', cls = '', fieldParent = wrap) => {
+    const label = node('div', '', 'connectionField ' + cls, fieldParent);
     node('span', t(title), '', label);
     const input = node(tag, '', '', label);
     input.setAttribute('aria-label', t(title));
@@ -77,6 +139,23 @@ function buildConnectionForm(parent, options = {}) {
     return { label, input, error };
   };
 
+  // New connections start with a prominent provider preset selector. Existing
+  // connections keep their saved values without a preset shortcut.
+  let provider = null;
+  if (!existing) {
+    const providerField = field('Provider', 'select', 'connectionProvider');
+    provider = providerField.input;
+    fillConnectionOptions(
+      provider,
+      connectionPresetOptions().map((row) => ({
+        id: row.id,
+        name: t(row.name),
+        disabled: row.disabled,
+      })),
+    );
+    provider.value = '';
+  }
+
   const nameField = field('Connection name');
   const name = nameField.input;
   name.type = 'text';
@@ -84,15 +163,6 @@ function buildConnectionForm(parent, options = {}) {
   name.autocomplete = 'off';
   name.value = existing?.name || options.name || '';
   name.required = true;
-
-  const protocolField = field('Protocol', 'select');
-  const protocol = protocolField.input;
-  fillConnectionOptions(
-    protocol,
-    Object.entries(CONNECTION_PROTOCOLS).map(([id, item]) => ({ id, name: t(item.label) })),
-  );
-  protocol.value = existing?.protocol || options.protocol || 'openai_chat';
-  if (!CONNECTION_PROTOCOLS[protocol.value]) protocol.value = 'openai_chat';
 
   const urlField = field('Base URL');
   const baseUrl = urlField.input;
@@ -118,14 +188,51 @@ function buildConnectionForm(parent, options = {}) {
   endpointError.setAttribute('role', 'alert');
   endpointError.id = 'connectionEndpointError' + seq;
 
-  const authField = field('Authentication', 'select');
+  const detailsRow = node('div', '', 'connectionFieldRow', wrap);
+  const protocolField = field('Protocol', 'select', '', detailsRow);
+  const protocol = protocolField.input;
+  const protocolOptions = Object.entries(CONNECTION_PROTOCOLS).map(([id, item]) => ({
+    id,
+    name: t(item.label),
+  }));
+  if (!existing) {
+    protocolOptions.unshift({
+      id: '',
+      name: t('Choose a connection protocol.'),
+      disabled: true,
+    });
+  }
+  fillConnectionOptions(protocol, protocolOptions);
+  if (existing) {
+    protocol.value = existing.protocol || options.protocol || 'openai_chat';
+    if (!CONNECTION_PROTOCOLS[protocol.value]) protocol.value = 'openai_chat';
+  } else {
+    protocol.value =
+      options.protocol && CONNECTION_PROTOCOLS[options.protocol] ? options.protocol : '';
+  }
+
+  const authField = field('Authentication', 'select', '', detailsRow);
   const auth = authField.input;
-  fillConnectionOptions(
-    auth,
-    Object.entries(CONNECTION_AUTH_MODES).map(([id, item]) => ({ id, name: t(item.label) })),
-  );
-  auth.value =
-    existing?.auth_mode || options.authMode || CONNECTION_PROTOCOLS[protocol.value].defaultAuth;
+  const authOptions = Object.entries(CONNECTION_AUTH_MODES).map(([id, item]) => ({
+    id,
+    name: t(item.label),
+  }));
+  if (!existing) {
+    authOptions.unshift({
+      id: '',
+      name: t('Choose an authentication mode.'),
+      disabled: true,
+    });
+  }
+  fillConnectionOptions(auth, authOptions);
+  if (existing) {
+    auth.value =
+      existing.auth_mode || options.authMode || CONNECTION_PROTOCOLS[protocol.value].defaultAuth;
+  } else {
+    auth.value =
+      options.authMode ||
+      (options.protocol ? CONNECTION_PROTOCOLS[protocol.value]?.defaultAuth || '' : '');
+  }
 
   const keyField = field('API key');
   const key = keyField.input;
@@ -147,6 +254,44 @@ function buildConnectionForm(parent, options = {}) {
   const rebindHint = node('div', '', 'connectionHint', keyField.label);
   rebindHint.hidden = true;
 
+  // Model lookup sits next to the credentials and above the test button so it
+  // is visible on first registration and does not hide under the test result.
+  if (options.showModel !== false) {
+    const modelField = node('div', '', 'connectionField modelPickerField', wrap);
+    keyField.label.after(modelField);
+    node('span', t('Test model ID'), '', modelField);
+    modelPicker = createModelPicker(modelField, {
+      id: 'connectionModelList' + seq,
+      ariaLabel: t('Test model ID'),
+      value: options.model || '',
+      getAutoSource: () => {
+        if (credentialsTouched) return null;
+        return connectionModelsAutoRequest(existing, draft());
+      },
+      getLoadSource: () => connectionModelsLoadRequest(draft(), existing),
+      getFallback: () => (existing?.id ? connectionModelsFor(existing.id) : []),
+      onChange: () => {
+        showErrors({});
+        invalidateTest();
+        refresh();
+      },
+    });
+    modelInput = modelPicker.input;
+    modelInput.maxLength = 100;
+    modelInput.autocomplete = 'off';
+    modelInput.spellcheck = false;
+    modelInput.placeholder = 'Model ID supported by this endpoint';
+    modelInput.value = options.model || '';
+    node(
+      'small',
+      t(
+        'Type any model ID your provider supports. One connection can serve several agents, models and roles.',
+      ),
+      'fieldHint',
+      modelField,
+    );
+  }
+
   const optionRow = node('div', '', 'connectionChecks', wrap);
   const enabledLabel = node('label', '', 'connectionCheck', optionRow);
   const enabled = node('input', '', '', enabledLabel);
@@ -158,31 +303,6 @@ function buildConnectionForm(parent, options = {}) {
   stream.type = 'checkbox';
   stream.checked = existing?.stream ?? true;
   node('span', t('Stream responses when supported'), '', streamLabel);
-
-  let modelInput = options.modelInput || null;
-  let modelList = null;
-  if (options.showModel !== false) {
-    const modelField = field('Test model ID');
-    modelInput = modelField.input;
-    modelInput.type = 'text';
-    modelInput.maxLength = 100;
-    modelInput.autocomplete = 'off';
-    modelInput.spellcheck = false;
-    modelInput.placeholder = 'Model ID supported by this endpoint';
-    modelInput.value = options.model || '';
-    modelList = node('datalist', '', '', modelField.label);
-    modelList.id = 'connectionModelList' + seq;
-    modelInput.setAttribute('list', modelList.id);
-    node(
-      'small',
-      t(
-        'Model names are typed by hand. Choose a protocol yourself; the model name does not pick one.',
-      ),
-      'fieldHint',
-      modelField.label,
-    );
-    wireModelSuggestions(modelInput, modelList);
-  }
 
   const testRow = node('div', '', 'connectionTestRow', wrap);
   const testNote = node(
@@ -213,6 +333,7 @@ function buildConnectionForm(parent, options = {}) {
   }
 
   function showErrors(errors = {}) {
+    currentErrors = errors || {};
     for (const [nameKey, entry] of [
       ['name', nameField],
       ['protocol', protocolField],
@@ -220,12 +341,12 @@ function buildConnectionForm(parent, options = {}) {
       ['auth_mode', authField],
       ['api_key', keyField],
     ]) {
-      const message = errors[nameKey] || '';
+      const message = currentErrors[nameKey] || '';
       entry.error.textContent = message ? t(message) : '';
       entry.input.setAttribute('aria-invalid', message ? 'true' : 'false');
     }
-    if (errors.model) {
-      testNote.textContent = t(errors.model);
+    if (currentErrors.model) {
+      testNote.textContent = t(currentErrors.model);
       testNote.classList.add('error');
     } else {
       testNote.classList.remove('error');
@@ -235,15 +356,33 @@ function buildConnectionForm(parent, options = {}) {
     }
   }
 
+  // Invalidate any displayed or in-flight test when the connection settings
+  // change. The request already sent by the user is ignored when it returns;
+  // nothing is sent automatically.
+  function invalidateTest() {
+    testSeq += 1;
+    testing = false;
+    testResult.replaceChildren();
+  }
+
   function refresh() {
     const current = draft();
     const resolved = connectionEndpoint(current.base_url, current.protocol);
+    const hasUrl = current.base_url.trim() !== '';
+    const missingProtocol = !CONNECTION_PROTOCOLS[current.protocol];
+    // Show live URL errors only after the user interacts with the field and
+    // before validation. Once validation runs, field errors carry them.
+    const endpointProblem =
+      !attempted && urlTouched && hasUrl && !missingProtocol && resolved.errorKey
+        ? resolved.errorKey
+        : '';
     endpointCode.textContent =
       resolved.endpoint || t('Enter a base URL to see the request address.');
-    endpointError.textContent = resolved.errorKey ? t(resolved.errorKey) : '';
-    endpointError.hidden = !resolved.errorKey;
-    endpointBox.classList.toggle('invalid', !!resolved.errorKey);
-    baseUrl.setAttribute('aria-invalid', resolved.errorKey ? 'true' : 'false');
+    endpointError.textContent = endpointProblem ? t(endpointProblem) : '';
+    endpointError.hidden = !endpointProblem;
+    endpointBox.classList.toggle('invalid', !!endpointProblem);
+    const urlInvalid = !!currentErrors.base_url || !!endpointProblem || (attempted && !hasUrl);
+    baseUrl.setAttribute('aria-invalid', urlInvalid ? 'true' : 'false');
 
     const noAuth = current.auth_mode === 'none';
     key.disabled = noAuth;
@@ -271,41 +410,76 @@ function buildConnectionForm(parent, options = {}) {
     testButton.setAttribute('aria-busy', testing ? 'true' : 'false');
   }
 
-  function wireModelSuggestions(input, list) {
-    if (!input || !list) return;
-    const rows = existing?.id ? connectionModelsFor(existing.id) : [];
-    list.replaceChildren(
-      ...rows.map((value) => {
-        const opt = document.createElement('option');
-        opt.value = value;
-        return opt;
-      }),
-    );
+  // Invalidate displayed model suggestions and require an explicit reload
+  // whenever credentials, protocol or the address change.
+  function modelSourceChanged() {
+    credentialsTouched = true;
+    if (modelPicker) modelPicker.sourceChanged();
+    if (typeof options.onCredentialChange === 'function') options.onCredentialChange();
   }
 
+  if (provider) {
+    provider.onchange = () => {
+      const preset = connectionPresetDraft(draft(), provider.value, { nameAuto });
+      name.value = preset.name;
+      baseUrl.value = preset.base_url;
+      protocol.value = preset.protocol;
+      auth.value = preset.auth_mode;
+      // Never carry a typed or stored key into a different provider.
+      key.value = '';
+      removeKey.checked = false;
+      authManual = false;
+      nameAuto = nameAuto || name.value.trim() === '';
+      attempted = false;
+      urlTouched = false;
+      showErrors({});
+      modelSourceChanged();
+      invalidateTest();
+      refresh();
+    };
+  }
   protocol.onchange = () => {
-    if (!authManual) {
-      auth.value = CONNECTION_PROTOCOLS[protocol.value]?.defaultAuth || 'bearer';
+    if (!authManual && CONNECTION_PROTOCOLS[protocol.value]) {
+      auth.value = CONNECTION_PROTOCOLS[protocol.value].defaultAuth;
     }
+    attempted = false;
     showErrors({});
+    modelSourceChanged();
+    invalidateTest();
     refresh();
   };
   auth.onchange = () => {
     authManual = true;
     if (auth.value === 'none') removeKey.checked = false;
+    attempted = false;
     showErrors({});
+    modelSourceChanged();
+    invalidateTest();
     refresh();
   };
   for (const input of [name, baseUrl, key, removeKey, enabled, stream]) {
     input.addEventListener('input', () => {
-      if (input === key) showErrors({});
+      if (input === name) nameAuto = name.value.trim() === '';
+      if (input === key || input === baseUrl) {
+        attempted = false;
+        showErrors({});
+        modelSourceChanged();
+      }
+      invalidateTest();
       refresh();
     });
     input.addEventListener('change', () => {
-      if (input === removeKey) refresh();
+      if (input === removeKey || input === enabled || input === stream) {
+        if (input === removeKey) modelSourceChanged();
+        invalidateTest();
+        refresh();
+      }
     });
   }
-  if (modelInput) modelInput.addEventListener('input', () => showErrors({}));
+  baseUrl.addEventListener('blur', () => {
+    urlTouched = true;
+    refresh();
+  });
 
   async function runTest() {
     if (testing) return;
@@ -317,7 +491,9 @@ function buildConnectionForm(parent, options = {}) {
         ? options.getModel()
         : '';
     const modelError = connectionModelValidation(model);
+    attempted = true;
     showErrors({ ...result.errors, model: modelError });
+    refresh();
     if (!result.valid || modelError) return;
     const endpoint = result.endpoint;
     const trimmedModel = String(model).trim();
@@ -330,6 +506,7 @@ function buildConnectionForm(parent, options = {}) {
       )
     )
       return;
+    const runId = ++testSeq;
     testing = true;
     refresh();
     testResult.replaceChildren(node('div', t('Testing connection…'), 'meta', testResult));
@@ -338,6 +515,7 @@ function buildConnectionForm(parent, options = {}) {
         'connections/test',
         connectionTestPayload(current, existing, trimmedModel),
       );
+      if (runId !== testSeq) return;
       renderConnectionTestResult(
         testResult,
         connectionTestModel(response, null, {
@@ -346,32 +524,51 @@ function buildConnectionForm(parent, options = {}) {
         }),
       );
     } catch (error) {
+      if (runId !== testSeq) return;
       renderConnectionTestResult(
         testResult,
         connectionTestModel(null, error, { endpoint, stream: current.stream }),
       );
     } finally {
-      testing = false;
-      refresh();
+      if (runId === testSeq) {
+        testing = false;
+        refresh();
+      }
     }
   }
 
   function validate() {
     const result = connectionDraftValidation(draft(), existing);
+    attempted = true;
     showErrors(result.errors);
+    refresh();
     return result;
   }
 
   function clearSecret() {
     key.value = '';
     removeKey.checked = false;
+    invalidateTest();
   }
 
   refresh();
+  // Opening an unchanged enabled saved connection loads its models once.
+  if (modelPicker) modelPicker.autoSync();
 
   return {
     element: wrap,
-    inputs: { name, protocol, baseUrl, auth, key, removeKey, enabled, stream, model: modelInput },
+    inputs: {
+      provider,
+      name,
+      protocol,
+      baseUrl,
+      auth,
+      key,
+      removeKey,
+      enabled,
+      stream,
+      model: modelInput,
+    },
     testButton,
     testResult,
     draft,
@@ -379,26 +576,32 @@ function buildConnectionForm(parent, options = {}) {
     refresh,
     showErrors,
     clearSecret,
-    wireModelSuggestions,
-    setModelList(rows = []) {
-      if (!modelList) return;
-      modelList.replaceChildren(
-        ...rows.map((value) => {
-          const opt = document.createElement('option');
-          opt.value = value;
-          return opt;
-        }),
-      );
+    modelPicker,
+    // Place a caller-owned model field directly under the API key field.
+    attachModelSlot(element) {
+      if (!element) return;
+      if (element.parentNode !== wrap || element.previousElementSibling !== keyField.label) {
+        keyField.label.after(element);
+      }
+    },
+    destroy() {
+      if (modelPicker) modelPicker.destroy();
     },
     focus() {
-      (existing ? name : baseUrl).focus();
+      (existing ? name : provider || baseUrl).focus();
       if (options.focusTest && modelInput) modelInput.focus();
     },
   };
 }
 
 function fillConnectionOptions(select, rows) {
-  select.replaceChildren(...rows.map((row) => new Option(row.name, row.id)));
+  select.replaceChildren(
+    ...rows.map((row) => {
+      const option = new Option(row.name, row.id);
+      option.disabled = row.disabled === true;
+      return option;
+    }),
+  );
 }
 
 function replaceConnection(saved) {
@@ -427,6 +630,8 @@ function openConnectionDialog(existing = null, options = {}) {
   if (title) {
     title.textContent = t(existing ? 'Edit connection' : 'New connection');
   }
+  if (connectionDialogState?.formState?.destroy) connectionDialogState.formState.destroy();
+  connectionDialogState = null;
   body.replaceChildren();
   const intro = node(
     'div',
@@ -444,7 +649,8 @@ function openConnectionDialog(existing = null, options = {}) {
   const formState = buildConnectionForm(form, {
     existing,
     showModel: true,
-    model: options.model || connectionModelsFor(existing?.id)[0] || '',
+    // New connections never inherit or hardcode a model ID.
+    model: options.model || (existing?.id ? connectionModelsFor(existing.id)[0] : '') || '',
     focusTest: options.focusTest,
   });
   const errorBox = node('div', '', 'error connectionDialogError', form);
@@ -474,6 +680,7 @@ function openConnectionDialog(existing = null, options = {}) {
     try {
       const saved = await api('connections', payload);
       formState.clearSecret();
+      formState.destroy();
       replaceConnection(saved);
       connectionDialogState = null;
       dialog.close();
@@ -583,7 +790,23 @@ function connectionCard(parent, connection) {
     'meta connectionNote',
     card,
   );
+  // Only suggest creating an agent while this connection has no agents yet.
+  if (!affected.agents.length)
+    node(
+      'div',
+      t('Create an agent with a model ID to use this connection in chat.'),
+      'meta connectionNote',
+      card,
+    );
   const actions = node('div', '', 'actions connectionActions', card);
+  // Preselect this connection when opening the new-agent registration flow.
+  if (ready)
+    action(
+      actions,
+      'Create agent',
+      () => edit('profiles', null, { initialConnectionId: connection.id }),
+      'primary',
+    );
   action(actions, 'Test', () => openConnectionDialog(connection, { focusTest: true }), 'subtle');
   action(actions, 'Edit', () => openConnectionDialog(connection), 'subtle');
   const toggle = action(
@@ -708,8 +931,17 @@ if (typeof document !== 'undefined') {
   const dialog = el('connectionDialog');
   if (dialog)
     dialog.addEventListener('close', () => {
+      if (connectionDialogState?.formState?.destroy) connectionDialogState.formState.destroy();
       const body = el('connectionBody');
       if (body) body.replaceChildren();
       connectionDialogState = null;
     });
 }
+
+if (typeof module !== 'undefined')
+  module.exports = {
+    connectionSavedModelsKey,
+    connectionCredentialsEdited,
+    connectionModelsAutoRequest,
+    connectionModelsLoadRequest,
+  };

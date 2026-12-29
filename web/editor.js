@@ -2,7 +2,7 @@
 // failed or conflicting save leaves the current composer configuration intact.
 // Agents can be local CLI profiles or custom API profiles bound to a
 // connection; connection fields and keys live in their own section.
-function edit(type, existing) {
+function edit(type, existing, editorOptions = {}) {
   const dialog = el('editor'),
     form = el('editForm'),
     isAgent = type === 'profiles';
@@ -19,7 +19,11 @@ function edit(type, existing) {
         ? 'Register agent'
         : 'New workflow',
   );
-  action(heading, '×', () => dialog.close());
+  heading.classList.add('editorHeader');
+  const close = action(heading, '', () => dialog.close(), 'editorClose');
+  close.innerHTML = icon('close', 24);
+  close.title = t('Close');
+  close.setAttribute('aria-label', t('Close'));
   function field(title, tag, value) {
     const wrap = node('label', t(title), '', form),
       input = node(tag, '', '', wrap);
@@ -35,6 +39,7 @@ function edit(type, existing) {
   let engineSelect = null;
   let engineSection = null;
   let instructions, on, primary, secondary, brief, rounds;
+  let saveAndUse = null;
 
   if (isAgent) {
     const initialEngine = existing?.engine || 'api';
@@ -65,6 +70,8 @@ function edit(type, existing) {
         apiState = buildApiAgentSection(engineSection, {
           existing: existing?.engine === 'api' ? existing : null,
           profiles: catalog.profiles,
+          // Only new agents may start with a preselected connection.
+          initialConnectionId: existing ? '' : editorOptions.initialConnectionId,
         });
       } else {
         const modelField = node('label', t('Model ID (optional)'), '', engineSection);
@@ -171,9 +178,11 @@ function edit(type, existing) {
     }
   }
 
-  async function save(value, prepare) {
+  async function save(value, prepare, useAfterSave = false) {
+    // Only a new, enabled agent can be opened in the composer right away.
+    const useSavedRole = useAfterSave && isAgent && !existing && !!value && value.enabled === true;
     try {
-      submit.disabled = true;
+      setSaving(true);
       let { next, items } = nextRegistry(value);
       checkRegistry(value, next, items);
       if (prepare) {
@@ -188,9 +197,10 @@ function edit(type, existing) {
       selectors(lead.value, reviewer.value, flow.value);
       paint(true);
       warn(t('Settings saved'));
+      if (useSavedRole) await compose(id).catch((error) => warn(error));
     } catch (e) {
       err.textContent = e.message;
-      submit.disabled = false;
+      setSaving(false);
     }
   }
 
@@ -206,9 +216,26 @@ function edit(type, existing) {
 
   const submit = node('button', t('Save'), 'primary', actions);
   submit.type = 'submit';
-  form.onsubmit = (e) => {
-    e.preventDefault();
+  if (isAgent && !existing) {
+    saveAndUse = node('button', t('Save and use'), '', actions);
+    saveAndUse.type = 'button';
+    saveAndUse.onclick = () => submitForm(true);
+    on.onchange = () => setSaving(submit.disabled);
+    setSaving(false);
+  }
+
+  function setSaving(saving) {
+    submit.disabled = saving;
+    if (saveAndUse) {
+      const available = on.checked && !existing;
+      saveAndUse.hidden = !available;
+      saveAndUse.disabled = saving || !available;
+    }
+  }
+
+  function submitForm(useAfterSave = false) {
     if (submit.disabled) return;
+    if (useAfterSave && (!isAgent || existing || !on.checked)) return;
     err.textContent = '';
     const base = { name: name.value.trim(), id };
     if (!base.name) {
@@ -237,20 +264,28 @@ function edit(type, existing) {
         };
         // An inline new connection is created first; the returned id is
         // written into the same value before the registry is saved.
-        save(value, async () => {
-          value.connection_id = await apiState.prepare();
-        });
+        save(
+          value,
+          async () => {
+            value.connection_id = await apiState.prepare();
+          },
+          useAfterSave,
+        );
         return;
       }
-      save({
-        ...base,
-        engine: nextEngine,
-        model: (cliModel?.value || '').trim(),
-        instructions: instructions.value.trim(),
-        enabled: on.checked,
-        connection_id: '',
-        allow_edits: false,
-      });
+      save(
+        {
+          ...base,
+          engine: nextEngine,
+          model: (cliModel?.value || '').trim(),
+          instructions: instructions.value.trim(),
+          enabled: on.checked,
+          connection_id: '',
+          allow_edits: false,
+        },
+        undefined,
+        useAfterSave,
+      );
     } else {
       save({
         ...base,
@@ -260,6 +295,10 @@ function edit(type, existing) {
         brief: brief.value.trim(),
       });
     }
+  }
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    submitForm(false);
   };
   dialog.showModal();
   name.focus();

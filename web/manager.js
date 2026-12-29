@@ -84,7 +84,21 @@ flow.onchange = () => {
 async function compose(id, workflow) {
   if (!config || busy) return;
   await openSession('');
-  selectors(id || lead.value, reviewer.value, workflow);
+  if (id || workflow) {
+    // Explicit choices apply to this task only. They never overwrite the
+    // saved project default team, and openSession keeps any draft text.
+    if (typeof noteTeamManual === 'function') noteTeamManual();
+    if (workflow) {
+      selectors(id || lead.value, reviewer.value, workflow);
+    } else {
+      // Choosing one agent explicitly means a single agent: clear workflow
+      // and peer review for this task.
+      peer.checked = false;
+      selectors(id, '', '');
+    }
+  } else {
+    selectors(lead.value, reviewer.value, flow.value);
+  }
   task.focus();
 }
 function navigation() {
@@ -416,7 +430,7 @@ function cards(type) {
     action(buttons, 'Edit', () => edit(type, p));
     const run = action(
       buttons,
-      profiles ? 'Assign ↗' : 'Use workflow ↗',
+      profiles ? 'Use agent' : 'Use workflow ↗',
       () => (profiles ? compose(p.id) : compose(p.lead, p.id)),
       'subtle',
     );

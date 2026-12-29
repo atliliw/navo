@@ -225,6 +225,12 @@ async fn capture_process(
 
 const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Suppress the console window Windows would otherwise show for child CLIs.
+#[cfg(windows)]
+fn hide_console_window(command: &mut Command) {
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+}
+
 /// Owned subprocess invocation shared by normal and diagnostic turns.
 struct ProcessRequest {
     config: AgentCliConfig,
@@ -308,6 +314,8 @@ impl ProcessRequest {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        hide_console_window(&mut command);
 
         let mut child = command.spawn().with_context(|| {
             format!(
@@ -539,6 +547,30 @@ mod tests {
             "prompt",
             std::path::Path::new("."),
         ));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn agent_command_hides_console_window() {
+        let script = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class Native { [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); }'; [Native]::GetConsoleWindow().ToInt64()"#;
+        let mut command = Command::new("powershell");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_console_window(&mut command);
+        let output = command.output().await.expect("powershell should run");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "0",
+            "the child should not own a console window"
+        );
     }
 
     #[tokio::test]

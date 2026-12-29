@@ -94,24 +94,31 @@
 }
 .connectionDialogForm {
   display: grid;
-  gap: 13px;
+  gap: 11px;
   min-width: 0;
 }
 .connectionForm {
   display: grid;
-  gap: 13px;
+  gap: 11px;
   min-width: 0;
 }
 .connectionForm.inline {
-  padding: 12px;
+  gap: 10px;
+  padding: 10px 12px;
   border: 1px solid #33415f;
   border-radius: 12px;
   background: #0d1321;
 }
+.connectionFieldRow {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
 .connectionField,
 .apiAgentField {
   display: grid;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
   color: #bcc9e3;
   font-size: 13px;
@@ -130,7 +137,7 @@
   background: #0c101b;
   border-radius: 8px;
   border: 1px solid #384059;
-  padding: 9px 10px;
+  padding: 8px 10px;
   color: #e1eaff;
   font-size: 14px;
 }
@@ -142,8 +149,28 @@
   outline: 2px solid #709eff40;
 }
 .connectionField input[aria-invalid='true'],
+.connectionField select[aria-invalid='true'],
 .apiAgentField input[aria-invalid='true'] {
   border-color: #d77c8a;
+}
+/* New connections lead with the provider preset selector. */
+.connectionProvider {
+  padding: 9px 11px 10px;
+  border: 1px solid #48639b;
+  border-radius: 10px;
+  background: linear-gradient(120deg, #182849, #101a2f);
+}
+.connectionProvider > span {
+  color: #d5e3ff;
+  font-size: 12px;
+  letter-spacing: 0.03em;
+}
+.connectionProvider select {
+  padding: 10px 11px;
+  border-color: #5d7cbd;
+  background: #0b1324;
+  font-size: 15px;
+  font-weight: 600;
 }
 #editForm select {
   appearance: auto;
@@ -169,8 +196,8 @@
 }
 .endpointPreview {
   display: grid;
-  gap: 5px;
-  padding: 10px 12px;
+  gap: 4px;
+  padding: 8px 10px;
   border: 1px solid #30405e;
   border-radius: 10px;
   background: #0a1020;
@@ -633,6 +660,235 @@
   width: fit-content;
 }
 
+/* Searchable model ID picker */
+.modelPicker {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  width: 100%;
+}
+.modelPickerControl {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+.modelPickerInput {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.modelPickerToggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  padding: 0;
+  border: 1px solid #384059;
+  border-radius: 8px;
+  background: #101a2e;
+  color: #b9c9e6;
+  cursor: pointer;
+}
+.modelPickerToggle:hover,
+.modelPickerToggle:focus-visible {
+  border-color: #6b8bd0;
+  background: #182544;
+  color: #e6efff;
+}
+.modelPickerChevron {
+  display: block;
+  font-size: 12px;
+  line-height: 1;
+  transition: transform 0.16s ease;
+}
+.modelPickerToggle.open .modelPickerChevron {
+  transform: rotate(180deg);
+}
+.modelPickerLoad {
+  flex: none;
+  padding: 7px 10px;
+  border: 1px solid #415a8c;
+  border-radius: 8px;
+  background: #172542;
+  color: #cfe2ff;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.modelPickerLoad:hover:not(:disabled) {
+  background: #20345c;
+  border-color: #6a8cd0;
+}
+.modelPickerLoad:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.modelPicker.busy .modelPickerInput {
+  border-color: #5d7cbd;
+}
+/* The menu stays in normal flow so the scrollable dialog never clips it. */
+.modelPickerMenu {
+  display: grid;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  max-height: 230px;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid #344766;
+  border-radius: 10px;
+  background: #090f1c;
+  box-shadow: inset 0 1px 0 #ffffff08;
+}
+.modelPickerMenu[hidden] {
+  display: none;
+}
+.modelPickerStatus {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.modelPickerMessage {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #ffffff06;
+  color: #a9b9d6;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.modelPickerMessage.loading {
+  color: #bcd2ff;
+  background: #16233d;
+}
+.modelPickerMessage.loading::before {
+  content: '';
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 7px;
+  border: 2px solid #6f8dff55;
+  border-top-color: #9cb6ff;
+  border-radius: 50%;
+  vertical-align: -1px;
+  animation: modelPickerSpin 0.7s linear infinite;
+}
+.modelPickerMessage.empty {
+  color: #d7c2a1;
+  background: #2a2113;
+}
+.modelPickerMessage.hint {
+  color: #93a4c4;
+}
+.modelPickerMessage.error {
+  display: grid;
+  gap: 3px;
+  color: #ffb7c0;
+  background: #2a1922;
+}
+.modelPickerDetail {
+  color: #c9a9b0;
+  font-size: 10px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.modelPickerResults {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.modelPickerResults:empty {
+  display: none;
+}
+.modelPickerOption {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 9px;
+  border-radius: 7px;
+  color: #cbd9f0;
+  font-size: 12px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.modelPickerOption:hover,
+.modelPickerOption.active {
+  background: #708cff1c;
+  color: #eef4ff;
+}
+.modelPickerOption.selected {
+  background: #32c99718;
+  color: #9be9d0;
+}
+.modelPickerOption.selected::after {
+  content: '✓';
+  flex: none;
+  margin-left: auto;
+  color: #7de4c0;
+  font-size: 11px;
+}
+.modelPickerOptionValue {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.modelPickerFallback {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.modelPickerFallback:empty {
+  display: none;
+}
+.modelPickerFallbackLabel,
+.apiModelKnown > .fieldHint {
+  margin: 0;
+  color: #8294b5;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.apiModelKnown {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.apiModelKnown[hidden] {
+  display: none;
+}
+.apiModelKnown .apiModelChoices {
+  gap: 6px;
+}
+.apiModelKnown .apiModelChoice {
+  max-width: 100%;
+  padding: 5px 9px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.modelPicker .apiModelChoice[aria-pressed='true'] {
+  border-color: #3c7d6d;
+  background: #123229;
+  color: #9be9d0;
+}
+.modelPickerField {
+  gap: 5px;
+}
+@keyframes modelPickerSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .modelPickerMessage.loading::before {
+    animation: none;
+  }
+  .modelPickerChevron {
+    transition: none;
+  }
+}
+
 /* Approved files panel */
 #apiFiles {
   margin: 8px 0 10px;
@@ -929,5 +1185,42 @@
   }
   .apiFileContent {
     max-height: 140px;
+  }
+}
+
+@media (max-width: 480px) {
+  .connectionFieldRow {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 9px;
+  }
+  .connectionForm,
+  .connectionForm.inline {
+    gap: 9px;
+  }
+  .connectionForm.inline {
+    padding: 9px 10px;
+  }
+  .connectionProvider {
+    padding: 8px 9px 9px;
+  }
+  .connectionProvider select {
+    padding: 9px 10px;
+    font-size: 14px;
+  }
+  .connectionTestRow {
+    gap: 7px 10px;
+  }
+  .modelPickerControl {
+    gap: 5px;
+  }
+  .modelPickerToggle {
+    width: 30px;
+  }
+  .modelPickerLoad {
+    padding: 6px 8px;
+    font-size: 11px;
+  }
+  .modelPickerMenu {
+    max-height: 190px;
   }
 }
