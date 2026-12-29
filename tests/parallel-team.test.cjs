@@ -213,6 +213,7 @@ function createSandbox(options = {}) {
     'parallelIssue',
     'parallelNotice',
     'parallelDisclosure',
+    'parallelScopeNotice',
   ];
   const nodes = Object.fromEntries(ids.map((id) => [id, new FakeElement(id)]));
   nodes.lead.value = options.lead || 'claude';
@@ -224,6 +225,7 @@ function createSandbox(options = {}) {
   nodes.parallelBuilder.hidden = true;
   nodes.parallelCodingPipeline.hidden = true;
   nodes.parallelCodingNote.hidden = true;
+  nodes.parallelScopeNotice.hidden = true;
   const profiles = options.profiles || defaultProfiles();
   const connections = options.connections || defaultConnections();
   const calls = { noteTeamManual: 0, preferences: 0 };
@@ -467,19 +469,23 @@ test('parallel markup exposes the third mode, chips and context-only flow', () =
     'Parallel coding',
     'Automatic split',
     'Lead plans the subtasks',
+    'Automatic analysis',
+    'Lead reads filtered manifest and plans',
     'Concurrent analysis',
     'Workers run in parallel',
     'Lead synthesis',
     'Lead combines the results',
     'Isolated worktrees',
-    'Workers edit approved files',
+    'Workers read, edit or create safe files',
     'Merge and resolve',
     'Lead merges the results',
     'Verify before apply',
     'Review, apply and undo',
+    'Automatic project scope',
+    'Navo uses the isolated snapshot. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and model-selected source contents with the selected team, without absolute paths. The lead analyzes the filtered manifest and splits the task; each worker independently chooses reads, then edits or creates safe source and test files in its own worktree. No shell tools. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply.',
     'Workers (2–8)',
     'Context only: agents analyze the supplied task and references. No agent can read or change project files.',
-    'Separate worktrees and merge: each worker edits approved files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs are off.',
+    'No approved-file checkboxes: each worker reads from a filtered manifest of safe tracked files and edits or creates safe source and test files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs are off.',
   ]) {
     assert.ok(html.includes('data-t="' + label + '"'), label);
   }
@@ -489,6 +495,7 @@ test('parallel markup exposes the third mode, chips and context-only flow', () =
     '.parallelPipeline',
     '.parallelChip',
     '.parallelDest',
+    '.parallelScopeNotice',
     '#composer.parallel-active #apiNotice',
     '@media (max-width: 420px)',
   ]) {
@@ -782,7 +789,7 @@ function createWorkbenchSandbox(options = {}) {
   };
   const requests = [];
   let responseRecord = null;
-  const calls = { noteTeamManual: 0 };
+  const calls = { noteTeamManual: 0, confirmMessages: [] };
   const catalog = { revision: 1, profiles, workflows: [] };
   const sandbox = {
     document,
@@ -795,7 +802,10 @@ function createWorkbenchSandbox(options = {}) {
     sessionStorage: storage(),
     navigator: { language: 'en-US' },
     innerWidth: 1280,
-    confirm: () => true,
+    confirm: (message) => {
+      calls.confirmMessages.push(String(message || ''));
+      return true;
+    },
     zhCN: {},
     catalog,
     reviewer: reviewerNode,
@@ -1182,18 +1192,20 @@ test('parallel coding mode is switchable, explains worktrees and keeps ordinary 
   assert.equal(nodes.parallelPipeline.hidden, true);
   assert.equal(nodes.parallelCodingNote.hidden, false);
   assert.equal(nodes.parallelAnalysisNote.hidden, true);
+  assert.equal(nodes.parallelScopeNotice.hidden, false);
   assert.equal(nodes.repairs.value, '0');
   assert.equal(nodes.isolate.checked, true);
   assert.ok(nodes.composer.classList.contains('parallel-active'));
   assert.ok(nodes.composer.classList.contains('parallel-coding-active'));
-  assert.match(lib.parallelTeamSummary(), /edit approved files in separate worktrees/);
+  assert.match(lib.parallelTeamSummary(), /filtered project manifest/);
+  assert.match(lib.parallelTeamSummary(), /edit or create safe files/);
   assert.match(lib.parallelTeamIssue(), /Select Verify to run parallel coding/);
 
   // Selecting workers includes both CLI and custom API candidates.
   chipFor(nodes, 'codex').dispatchEvent({ type: 'click' });
   chipFor(nodes, 'api-one').dispatchEvent({ type: 'click' });
   assert.deepEqual(plain(lib.parallelTeamWorkers()), ['codex', 'api-one']);
-  assert.match(textOf(nodes.parallelNotice), /Edits approved files/);
+  assert.match(textOf(nodes.parallelNotice), /Automatic project scope/);
   assert.match(textOf(nodes.parallelNotice), /API One/);
 
   // Choosing ordinary parallel returns to context-only analysis.
@@ -1226,12 +1238,21 @@ test('parallel coding consent mentions approved files and worktrees; read-only c
       ),
     )
     .join('\n');
-  assert.match(text, /approved files/);
+  assert.match(text, /automatic project discovery/i);
+  assert.match(text, /filtered tracked relative paths/i);
+  assert.match(text, /project metadata excerpts/i);
+  assert.match(text, /model-selected source contents/i);
+  assert.match(text, /selected team/i);
+  assert.match(text, /no absolute paths/i);
+  assert.match(text, /No participant has shell tools/);
+  assert.match(text, /edit or create safe source and test files/);
   assert.match(text, /isolated Git worktrees/);
   assert.match(text, /lead merges the results/);
   assert.match(text, /Send this parallel coding request/);
+  assert.match(text, /Claude Code, Codex, API One/);
   assert.equal(model.reasons.coding, true);
-  // Ordinary parallel keeps its original header.
+  assert.equal(model.reasons.projectScope, true);
+  // Ordinary parallel keeps its original header and CLI-only requests stay unchecked.
   const ordinary = lib.parallelTeamConsentModel({
     leadProfile: byId('api-one'),
     workerProfiles: [byId('api-two')],
@@ -1239,6 +1260,17 @@ test('parallel coding consent mentions approved files and worktrees; read-only c
   });
   assert.match(ordinary.entries[0].key, /No agent can read or change project files/);
   assert.equal(ordinary.reasons.coding, false);
+  const cliCoding = lib.parallelTeamConsentModel({
+    leadProfile: byId('claude'),
+    workerProfiles: [byId('codex'), byId('helper')],
+    connections,
+    coding: true,
+  });
+  assert.equal(cliCoding.required, true, 'coding confirms even with local CLI participants');
+  assert.equal(cliCoding.participants.length, 0);
+  assert.match(cliCoding.entries[0].key, /filtered tracked relative paths/i);
+  assert.match(cliCoding.entries[0].values.names, /Claude Code, Codex, Helper/);
+  assert.match(cliCoding.entries.at(-1).key, /automatic project scope/);
 
   // Read-only API workers are disabled with an explanation in coding mode.
   profiles.find((person) => person.id === 'api-one').allow_edits = false;
@@ -1247,6 +1279,154 @@ test('parallel coding consent mentions approved files and worktrees; read-only c
   assert.equal(chip.disabled, true);
   assert.ok(chip.classList.contains('has-issue'));
   assert.match(chip.title, /read-only/i);
+});
+
+test('parallel coding auto-selects an unambiguous suite and respects later user changes', () => {
+  const harness = createSandbox({
+    tools: { claude: true, codex: true, api: true, node: true, cargo: false, python: false },
+  });
+  const { sandbox, nodes, lib } = harness;
+  assert.equal(
+    lib.detectedSuiteFromTools({ node: true, cargo: true, python: false }),
+    '',
+    'multiple available runners are ambiguous',
+  );
+  assert.equal(lib.detectedSuiteFromTools({ node: false, cargo: true, python: false }), 'cargo');
+  assert.equal(lib.parallelCodingSuiteFromPaths(['package.json', 'src/a.js'], {}), 'node');
+  assert.equal(
+    lib.parallelCodingSuiteFromPaths(['package.json', 'Cargo.toml'], {}),
+    '',
+    'conflicting project manifests are not auto-selected',
+  );
+  assert.equal(
+    lib.parallelCodingSuiteFromPaths(['pyproject.toml'], { python: false }),
+    '',
+    'a missing runner is not auto-selected',
+  );
+
+  nodes.teamModeParallelCoding.dispatchEvent({ type: 'click' });
+  assert.equal(lib.isParallelCodingActive(), true);
+  assert.equal(nodes.suite.value, 'node', 'the only available runner is selected');
+  assert.doesNotMatch(lib.parallelTeamIssue(), /Select Verify/);
+
+  // The user remains free to change or turn off the suite.
+  nodes.suite.value = '';
+  lib.syncParallelTeam();
+  assert.equal(nodes.suite.value, '');
+  assert.match(lib.parallelTeamIssue(), /Select Verify to run parallel coding/);
+  sandbox.busy = false;
+});
+
+test('parallel coding detects the suite from tracked manifests when runner tools are ambiguous', async () => {
+  const harness = createSandbox({
+    tools: { claude: true, codex: true, api: true, node: true, cargo: true, python: true },
+  });
+  const { sandbox, nodes, lib } = harness;
+  sandbox.api = async (path) => {
+    assert.match(path, /^sessions\/current\/files\?project=/);
+    return [{ path: 'package.json' }, { path: 'src/index.js' }];
+  };
+  nodes.teamModeParallelCoding.dispatchEvent({ type: 'click' });
+  assert.equal(lib.isParallelCodingActive(), true);
+  assert.equal(nodes.suite.value, '', 'ambiguous runner availability waits for project detection');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(nodes.suite.value, 'node', 'root manifest selects the project suite');
+  sandbox.busy = false;
+});
+
+test('parallel coding recognizes conventional test files and ignores generated directories', () => {
+  const { lib } = createSandbox();
+  assert.equal(lib.parallelCodingSuiteFromPaths(['cart.js', 'cart.test.js'], {}), 'node');
+  assert.equal(lib.parallelCodingSuiteFromPaths(['src/cart.test.mjs'], {}), 'node');
+  assert.equal(lib.parallelCodingSuiteFromPaths(['src\\cart.test.cjs'], {}), 'node');
+  assert.equal(lib.parallelCodingSuiteFromPaths(['test/helper.js'], {}), 'node');
+  assert.equal(lib.parallelCodingSuiteFromPaths(['tests/helper.js'], {}), '');
+  assert.equal(lib.parallelCodingSuiteFromPaths(['test_math.py'], {}), 'python');
+  assert.equal(lib.parallelCodingSuiteFromPaths(['pkg/math_test.py'], {}), 'python');
+  assert.equal(
+    lib.parallelCodingSuiteFromPaths(
+      [
+        'node_modules/pkg/cart.test.js',
+        'dist/cart.test.js',
+        'build/test_math.py',
+        'generated/math_test.py',
+        '.venv/test_app.py',
+        'vendor/lib/app_test.py',
+      ],
+      {},
+    ),
+    '',
+    'generated and dependency directories do not count as signals',
+  );
+  assert.equal(
+    lib.parallelCodingSuiteFromPaths(['cart.test.js', 'test_math.py'], {}),
+    '',
+    'conflicting test conventions are ambiguous',
+  );
+  assert.equal(
+    lib.parallelCodingSuiteFromPaths(['package.json', 'test_math.py'], {}),
+    '',
+    'a manifest conflicting with test files is ambiguous',
+  );
+  assert.equal(lib.parallelCodingSuiteFromPaths(['test_math.py'], { python: false }), '');
+});
+
+test('parallel coding inspects paths before runner availability and ignores stale workspace lookups', async () => {
+  const harness = createSandbox({
+    tools: { claude: true, codex: true, api: true, node: true, cargo: false, python: true },
+  });
+  const { sandbox, nodes, lib } = harness;
+  const requests = [];
+  sandbox.api = (path) =>
+    new Promise((resolve) => {
+      requests.push({ path, resolve });
+    });
+  nodes.teamModeParallelCoding.dispatchEvent({ type: 'click' });
+  assert.equal(nodes.suite.value, '', 'installed runners are not chosen before inspection');
+  assert.equal(requests.length, 1);
+  assert.equal(
+    requests[0].path,
+    'sessions/current/files?project=' + encodeURIComponent('C:/work'),
+    'file lookup matches the api-files endpoint and selected workspace',
+  );
+  sandbox.config.workspace = 'C:/other project';
+  lib.syncParallelTeam();
+  assert.equal(requests.length, 2);
+  assert.equal(
+    requests[1].path,
+    'sessions/current/files?project=' + encodeURIComponent('C:/other project'),
+  );
+  requests[0].resolve([{ path: 'package.json' }]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(nodes.suite.value, '', 'stale workspace result is ignored');
+  requests[1].resolve([{ path: 'test_cart.py' }]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(nodes.suite.value, 'python', 'path signals override runner availability');
+  sandbox.busy = false;
+});
+
+test('parallel coding preserves manual suite overrides across workspace changes', async () => {
+  const harness = createSandbox({
+    tools: { claude: true, codex: true, api: true, node: true, cargo: true, python: true },
+  });
+  const { sandbox, nodes, lib } = harness;
+  sandbox.api = async () => [{ path: 'package.json' }, { path: 'cart.test.js' }];
+  nodes.teamModeParallelCoding.dispatchEvent({ type: 'click' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(nodes.suite.value, 'node');
+  nodes.suite.value = 'cargo';
+  nodes.suite.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  sandbox.config.workspace = 'C:/other';
+  lib.syncParallelTeam();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(nodes.suite.value, 'cargo', 'manual selection is preserved');
+  nodes.suite.value = '';
+  nodes.suite.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  sandbox.config.workspace = 'C:/third';
+  lib.syncParallelTeam();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(nodes.suite.value, '', 'manual opt-out is preserved');
+  sandbox.busy = false;
 });
 
 test('parallel coding draft restore keeps coding mode and resets cleanly', () => {
@@ -1260,6 +1440,8 @@ test('parallel coding draft restore keeps coding mode and resets cleanly', () =>
   });
   assert.equal(restored, true);
   assert.equal(lib.isParallelCodingActive(), true);
+  lib.syncParallelTeam();
+  assert.equal(nodes.parallelScopeNotice.hidden, false);
   assert.equal(nodes.peer.checked, false);
   lib.syncParallelTeam();
   assert.equal(nodes.teamModeParallelCoding.getAttribute('aria-pressed'), 'true');
@@ -1278,7 +1460,7 @@ test('parallel coding draft restore keeps coding mode and resets cleanly', () =>
   sandbox.busy = false;
 });
 
-test('approved files stay required for parallel coding even with a CLI lead', () => {
+test('parallel coding hides manual file selection while regular API workflows keep the gate', () => {
   const source = read('web', 'api-files.js');
   const nodes = {
     suite: new FakeElement('suite'),
@@ -1287,7 +1469,15 @@ test('approved files stay required for parallel coding even with a CLI lead', ()
   nodes.suite.value = 'node';
   const states = {
     coding: false,
-    lead: { id: 'claude', name: 'Claude Code', engine: 'claude', enabled: true },
+    lead: {
+      id: 'api-one',
+      name: 'API One',
+      engine: 'api',
+      enabled: true,
+      model: 'gpt-4o',
+      connection_id: 'conn-one',
+      allow_edits: true,
+    },
   };
   const sandbox = {
     config: { workspace: 'C:/work' },
@@ -1306,6 +1496,7 @@ test('approved files stay required for parallel coding even with a CLI lead', ()
     apiFilesIssueMessage: api.apiFilesIssueMessage,
     connectionEndpoint: () => ({ endpoint: '' }),
     isParallelCodingActive: () => states.coding,
+    lead: { value: 'api-one' },
     profile: (id) => (id === states.lead.id ? states.lead : null),
     document: { documentElement: { lang: 'en' } },
     module: { exports: {} },
@@ -1316,14 +1507,9 @@ test('approved files stay required for parallel coding even with a CLI lead', ()
     'globalThis.__setApiFilesState = (next) => { apiFilesState = { ...apiFilesState, ...next }; };',
     context,
   );
-  // Ordinary CLI chat never shows the approved-file panel.
-  assert.equal(sandbox.apiFilesActive(), false);
-  assert.equal(sandbox.apiFilesIssueText(), '');
-  // Parallel coding requires approved files even though the lead is a CLI agent.
-  states.coding = true;
+  // Regular verified API work still requires the previewed approval gate.
   assert.equal(sandbox.apiFilesActive(), true);
   assert.equal(sandbox.apiFilesIssueText(), api.apiFilesIssueMessage('api_files_none'));
-  assert.deepEqual(plain(sandbox.apiFilesPayloadCurrent()), []);
   sandbox.__setApiFilesState({
     workspace: 'C:/work',
     paths: ['shipping.js'],
@@ -1340,24 +1526,37 @@ test('approved files stay required for parallel coding even with a CLI lead', ()
   });
   assert.equal(sandbox.apiFilesIssueText(), '');
   assert.deepEqual(plain(sandbox.apiFilesPayloadCurrent()), [{ path: 'shipping.js', sha256: sha }]);
-  assert.match(sandbox.apiFilesSendConfirmation(), /parallel team/);
-  assert.match(sandbox.apiFilesSendConfirmation(), /isolated worktrees/);
+  assert.match(sandbox.apiFilesSendConfirmation(), /approved file/);
+
+  // Parallel coding never shows checkboxes, never gates on a preview and never
+  // sends a manual api_files payload.
+  states.coding = true;
+  assert.equal(sandbox.apiFilesActive(), false);
+  assert.equal(sandbox.apiFilesIssueText(), '');
+  assert.deepEqual(plain(sandbox.apiFilesPayloadCurrent()), []);
+  assert.equal(sandbox.apiFilesSendConfirmation(), '');
+  sandbox.renderApiFilesPanel();
+  assert.equal(nodes.apiFiles.hidden, true);
+  assert.equal(nodes.apiFiles.children.length, 0);
+
+  // Returning to a regular verified API task restores the manual gate.
+  states.coding = false;
+  assert.equal(sandbox.apiFilesActive(), true);
+  assert.equal(sandbox.apiFilesIssueText(), '');
 });
 
-test('parallel coding submit sends verified isolated delivery with approved files for CLI and API', async () => {
+test('parallel coding submit sends project_scope with verified isolated delivery for CLI and API', async () => {
   const harness = createWorkbenchSandbox();
-  const { sandbox, getNode, workbench, requests, setFetchRecord } = harness;
+  const { sandbox, getNode, workbench, requests, calls, setFetchRecord } = harness;
   workbench.setState({ config: WORKBENCH_CONFIG, selected: '', current: null });
   sandbox.restoreParallelTeamDraft({
     parallel: true,
     parallelCoding: true,
     parallelWorkers: ['codex', 'api-one'],
   });
-  const files = [{ path: 'shipping.js', sha256: 'c'.repeat(64) }];
-  sandbox.apiFilesPayloadCurrent = () => files;
-  sandbox.apiFilesIssueCode = () => '';
-  sandbox.apiFilesSendConfirmation = () => 'Confirm approved files?';
-  sandbox.apiFilesIssueMessage = api.apiFilesIssueMessage;
+  // Even if a stale manual selection exists, parallel coding must not send it.
+  sandbox.apiFilesPayloadCurrent = () => [{ path: 'shipping.js', sha256: 'c'.repeat(64) }];
+  sandbox.apiFilesIssueCode = () => 'api_files_preview';
   sandbox.planIssue = () => '';
   sandbox.ensurePreflight = async () => null;
   getNode('suite').value = 'node';
@@ -1388,7 +1587,8 @@ test('parallel coding submit sends verified isolated delivery with approved file
   assert.deepEqual(body.parallel_ids, ['codex', 'api-one']);
   assert.deepEqual(body.delivery, { suite: 'node', repairs: 0 });
   assert.equal(body.isolate, true);
-  assert.deepEqual(body.api_files, files);
+  assert.equal(body.project_scope, true);
+  assert.equal(Object.hasOwn(body, 'api_files'), false);
   assert.equal(body.peer_review, false);
   assert.equal(body.reviewer_id, null);
   assert.equal(body.workflow_id, null);
@@ -1396,8 +1596,15 @@ test('parallel coding submit sends verified isolated delivery with approved file
   assert.deepEqual(body.connection_revisions, { 'conn-one': 3 });
   assert.equal(sandbox.isParallelCodingActive(), true);
   assert.equal(getNode('lead').value, 'claude');
+  // The confirmation explains automatic project scope and names participants.
+  assert.equal(calls.confirmMessages.length, 1);
+  assert.match(calls.confirmMessages[0], /automatic project discovery/i);
+  assert.match(calls.confirmMessages[0], /filtered tracked relative paths/i);
+  assert.match(calls.confirmMessages[0], /no absolute paths/i);
+  assert.match(calls.confirmMessages[0], /Claude Code, Codex, API One/);
+  assert.match(calls.confirmMessages[0], /API One/);
 
-  // Missing Verify or missing approved files blocks submission before fetch.
+  // Missing Verify blocks submission before fetch; no approved-file gate applies.
   const blocked = createWorkbenchSandbox();
   blocked.workbench.setState({ config: WORKBENCH_CONFIG, selected: '', current: null });
   blocked.sandbox.restoreParallelTeamDraft({
@@ -1407,7 +1614,6 @@ test('parallel coding submit sends verified isolated delivery with approved file
   });
   blocked.sandbox.apiFilesPayloadCurrent = () => [];
   blocked.sandbox.apiFilesIssueCode = () => 'api_files_none';
-  blocked.sandbox.apiFilesIssueMessage = api.apiFilesIssueMessage;
   blocked.sandbox.planIssue = () => '';
   blocked.sandbox.ensurePreflight = async () => null;
   blocked.getNode('task').value = 'Edit files.';
@@ -1415,8 +1621,13 @@ test('parallel coding submit sends verified isolated delivery with approved file
   await blocked.workbench.submitRun();
   assert.equal(blocked.requests.length, 0, 'coding requires Verify');
   blocked.getNode('suite').value = 'node';
+  blocked.setFetchRecord(record);
   await blocked.workbench.submitRun();
-  assert.equal(blocked.requests.length, 0, 'coding requires approved files even with CLI workers');
+  assert.equal(blocked.requests.length, 1, 'coding no longer requires manually approved files');
+  const cliBody = JSON.parse(blocked.requests[0].init.body);
+  assert.equal(cliBody.project_scope, true);
+  assert.equal(Object.hasOwn(cliBody, 'api_files'), false);
+  assert.equal(blocked.calls.confirmMessages.length, 1, 'CLI-only coding still confirms scope');
 });
 
 test('parallel coding history restores coding mode, workers and verification from events', () => {
@@ -1558,7 +1769,8 @@ test('suite changes refresh parallel summary and hero without losing workers or 
   assert.match(sub.textContent, /Parallel coding/);
   assert.ok(!summary.classList.contains('is-error'));
   assert.doesNotMatch(summary.textContent, /Select Verify/);
-  assert.match(summary.textContent, /edit approved files in separate worktrees/);
+  assert.match(summary.textContent, /filtered project manifest/);
+  assert.match(summary.textContent, /edit or create safe files/);
   assert.equal(issue.hidden, true);
 
   // Turning Verify back off restores the error without resetting the team.

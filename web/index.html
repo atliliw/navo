@@ -273,8 +273,8 @@
                     <div class="parallelStep">
                       <span class="parallelStepNum" aria-hidden="true">1</span>
                       <span class="parallelStepText">
-                        <strong data-t="Automatic split"></strong>
-                        <small data-t="Lead plans the subtasks"></small>
+                        <strong data-t="Automatic analysis"></strong>
+                        <small data-t="Lead reads filtered manifest and plans"></small>
                       </span>
                     </div>
                     <span class="parallelArrow" aria-hidden="true">→</span>
@@ -282,7 +282,7 @@
                       <span class="parallelStepNum" aria-hidden="true">2</span>
                       <span class="parallelStepText">
                         <strong data-t="Isolated worktrees"></strong>
-                        <small data-t="Workers edit approved files"></small>
+                        <small data-t="Workers read, edit or create safe files"></small>
                       </span>
                     </div>
                     <span class="parallelArrow" aria-hidden="true">→</span>
@@ -301,6 +301,12 @@
                         <small data-t="Review, apply and undo"></small>
                       </span>
                     </div>
+                  </div>
+                  <div class="parallelScopeNotice" id="parallelScopeNotice" role="note" hidden>
+                    <strong data-t="Automatic project scope"></strong>
+                    <span
+                      data-t="Navo uses the isolated snapshot. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and model-selected source contents with the selected team, without absolute paths. The lead analyzes the filtered manifest and splits the task; each worker independently chooses reads, then edits or creates safe source and test files in its own worktree. No shell tools. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply."
+                    ></span>
                   </div>
                   <div class="parallelWorkersHead">
                     <span class="parallelWorkersLabel" data-t="Workers (2–8)"></span>
@@ -326,7 +332,7 @@
                     ></span>
                     <span
                       id="parallelCodingNote"
-                      data-t="Separate worktrees and merge: each worker edits approved files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs are off."
+                      data-t="No approved-file checkboxes: each worker reads from a filtered manifest of safe tracked files and edits or creates safe source and test files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs are off."
                       hidden
                     ></span>
                   </div>

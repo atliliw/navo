@@ -1,18 +1,20 @@
-//! Parallel coding orchestration (P1-06).
+//! Parallel coding orchestration (P1-06 manual approvals, P1-07 project scope).
 //!
-//! The lead plans independent subtasks from the exact approved file contents.
-//! Workers run concurrently and each applies its structured JSON patch to a
+//! In the original manual mode the lead plans independent subtasks from the
+//! exact approved file contents. In explicit project scope the lead and each
+//! worker independently choose safe tracked files from a filtered manifest,
+//! then edit selected files and create new source/test files. In both modes
+//! workers run concurrently and each applies its structured JSON patch to a
 //! private `Tree`; the resulting file contents are merged three-way in memory
 //! in deterministic worker/file order. Real conflicts are resolved by the lead
 //! through another structured JSON patch that must integrate both sides, and
-//! the final merged files are applied once to the candidate workspace via
-//! `delivery::api_patch` using the original approved digests. No `Finished`
-//! event is emitted here; verified delivery owns completion.
+//! the final merged files are applied once to the candidate workspace. No
+//! `Finished` event is emitted here; verified delivery owns completion.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
@@ -31,6 +33,9 @@ use super::{
     PHASE_WORKER, STATE_COMPLETED, STATE_FAILED, STATE_QUEUED, STATE_RUNNING,
 };
 
+mod changes;
+mod discover;
+mod integration;
 mod patch;
 mod prompts;
 
@@ -45,10 +50,27 @@ struct WorkerDone {
     id: String,
     /// Logical private worktree label included in prompts and events.
     label: String,
-    /// Final content of every approved file in this worker's private tree.
+    /// Manual mode: content of every approved file. Project mode: only changed
+    /// existing paths and newly created paths mapped to their final content.
     contents: HashMap<String, String>,
-    /// Approved file paths this worker actually changed.
+    /// Deterministic sorted list of changed or created file paths.
     changed: Vec<String>,
+    /// Project mode selected files with their original digests, preserved for
+    /// union validation before merging worker outputs.
+    selected: Vec<ApprovedFile>,
+}
+
+/// Merged project-scope result ready to apply to the candidate workspace.
+struct ProjectMerge {
+    /// Original approved bases for changed existing files and empty bases for
+    /// newly created files (empty digest and empty content).
+    bases: Vec<ApprovedFile>,
+    /// Final merged content aligned with `bases`.
+    contents: Vec<String>,
+    /// Deterministic paths changed or created by the team.
+    final_changed: Vec<String>,
+    /// Human-readable conflict resolution notes for synthesis.
+    conflicts_resolved: Vec<String>,
 }
 
 /// Run one parallel coding turn against the candidate workspace in `hub`.
@@ -68,7 +90,17 @@ pub(crate) async fn implement(
     let sink = super::serialize_sink(sink);
     validate_coding_inputs(hub, task, lead, workers, files)?;
     let task = task.trim();
+    let project_scope = hub.project_scope;
     let candidate = hub.workspace.clone();
+    // Build the filtered safe manifest once for the whole run.
+    let project_index_base = if project_scope {
+        Some(
+            discover::Index::build(&hub.workspace, task)
+                .context("Cannot build the project file index")?,
+        )
+    } else {
+        None
+    };
 
     // Capture budget and usage callbacks before spawning tasks that lose
     // task-local state. Every worker rescopes both inside its own task.
@@ -81,16 +113,70 @@ pub(crate) async fn implement(
         .map(|(index, worker)| prompts::worktree_label(index, worker))
         .collect();
 
-    let plan_turn = 1;
-    let mut next_turn = workers.len() + 2;
+    // Project mode adds one selection call for the lead and one before each
+    // worker edit, so every actual call gets its own unique turn.
+    let lead_select_turn = 1;
+    let plan_turn = if project_scope { 2 } else { 1 };
+    let worker_select_turn = |index: usize| (plan_turn + 1) + index * 2;
+    let worker_edit_turn = |index: usize| {
+        if project_scope {
+            worker_select_turn(index) + 1
+        } else {
+            index + 2
+        }
+    };
+    let mut next_turn = if project_scope {
+        (plan_turn + 1) + workers.len() * 2
+    } else {
+        workers.len() + 2
+    };
 
-    // Phase 1: the lead splits the approved files into one task per worker.
-    let plan = run_plan(
+    // Project mode: the lead independently selects the files it wants to read
+    // from the filtered manifest before planning. This extra call is metered
+    // and budgeted like any other agent call.
+    let selected_files: Vec<ApprovedFile> = if let Some(index) = project_index_base.as_ref() {
+        emit_turn_started(&sink, lead_select_turn, &lead.id);
+        let started = Instant::now();
+        let goal = prompts::selection_goal(task, None);
+        let selected = crate::runtime::budget::parallel_scope(
+            parent_budget.clone(),
+            lead.id.clone(),
+            PHASE_PLAN.to_string(),
+            index.select(hub, lead, &goal),
+        )
+        .await
+        .map_err(|err| err.context(format!("Lead '{}' file selection failed", lead.id)))?;
+        let duration = started.elapsed();
+        let paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
+        let trace = prompts::selection_trace_summary(&format!("Lead {}", lead.id), &paths);
+        emit_turn_finished(&sink, lead_select_turn, &lead.id, &trace, duration);
+        selected
+    } else {
+        files.to_vec()
+    };
+
+    // Phase 1: the lead plans one task per worker from the exact selected
+    // files (and, in project scope, the filtered manifest).
+    let planner_prompt = if project_scope {
+        prompts::project_planner_prompt(
+            lead,
+            workers,
+            task,
+            &selected_files,
+            project_index_base
+                .as_ref()
+                .map(discover::Index::manifest)
+                .unwrap_or(""),
+        )
+    } else {
+        prompts::planner_prompt(lead, workers, task, files)
+    };
+    let plan = run_plan_prompt(
         hub,
-        task,
         lead,
         workers,
-        files,
+        task,
+        planner_prompt,
         plan_turn,
         parent_budget.clone(),
         &sink,
@@ -99,7 +185,7 @@ pub(crate) async fn implement(
 
     // Queue every worker in deterministic request order before spawning.
     for (index, (worker, assignment)) in workers.iter().zip(plan.iter()).enumerate() {
-        let turn = index + 2;
+        let turn = worker_edit_turn(index);
         let event_task = prompts::worker_event_task(&labels[index], &assignment.task);
         emit_parallel(&sink, PHASE_WORKER, STATE_QUEUED, worker, &event_task, turn);
     }
@@ -115,16 +201,18 @@ pub(crate) async fn implement(
         .map(|(index, (worker, assignment))| WorkerEventMeta {
             worker: worker.clone(),
             task: prompts::worker_event_task(&labels[index], &assignment.task),
-            turn: index + 2,
+            turn: worker_edit_turn(index),
         })
         .collect();
     let mut set: JoinSet<Result<WorkerDone>> = JoinSet::new();
     for (index, (worker, assignment)) in workers.iter().zip(plan.iter()).enumerate() {
-        let turn = index + 2;
+        let edit_turn = worker_edit_turn(index);
+        let select_turn = worker_select_turn(index);
         let label = labels[index].clone();
         let subtask = assignment.task.clone();
         let event_task = worker_meta[index].task.clone();
-        let worker_prompt = prompts::worker_prompt(worker, task, &subtask, &label, files);
+        let task_text = task.to_string();
+        let project_index = project_index_base.clone();
         let hub = hub.clone();
         let candidate = candidate.clone();
         let worker = worker.clone();
@@ -138,26 +226,52 @@ pub(crate) async fn implement(
             let scope_id = worker.id.clone();
             let call = async move {
                 let id = worker.id.clone();
-                emit_worker_running(&sink, &states, &worker, &event_task, turn);
-                emit_turn_started(&sink, turn, &id);
-                match run_worker(&hub, &candidate, &worker, worker_prompt, &files).await {
-                    Ok((contents, changed, duration)) => {
-                        let trace = prompts::worker_trace_summary(&id, &changed);
-                        emit_turn_finished(&sink, turn, &id, &trace, duration);
+                emit_worker_running(&sink, &states, &worker, &event_task, edit_turn);
+                let outcome = if project_scope {
+                    let project_index = project_index.expect("project index is built");
+                    run_project_worker(
+                        &hub,
+                        &candidate,
+                        &worker,
+                        &project_index,
+                        &task_text,
+                        &subtask,
+                        &label,
+                        select_turn,
+                        edit_turn,
+                        &sink,
+                    )
+                    .await
+                } else {
+                    let worker_prompt =
+                        prompts::worker_prompt(&worker, &task_text, &subtask, &label, &files);
+                    emit_turn_started(&sink, edit_turn, &id);
+                    match run_worker(&hub, &candidate, &worker, worker_prompt, &files).await {
+                        Ok((contents, changed, duration)) => {
+                            let trace = prompts::worker_trace_summary(&id, &changed);
+                            emit_turn_finished(&sink, edit_turn, &id, &trace, duration);
+                            Ok(WorkerDone {
+                                id: id.clone(),
+                                label: label.clone(),
+                                contents,
+                                changed,
+                                selected: Vec::new(),
+                            })
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+                match outcome {
+                    Ok(done) => {
                         emit_worker_terminal(
                             &sink,
                             &states,
                             STATE_COMPLETED,
                             &worker,
                             &event_task,
-                            turn,
+                            edit_turn,
                         );
-                        Ok(WorkerDone {
-                            id,
-                            label,
-                            contents,
-                            changed,
-                        })
+                        Ok(done)
                     }
                     Err(err) => {
                         emit_worker_terminal(
@@ -166,7 +280,7 @@ pub(crate) async fn implement(
                             STATE_FAILED,
                             &worker,
                             &event_task,
-                            turn,
+                            edit_turn,
                         );
                         Err(err.context(format!("Parallel worker '{id}' failed")))
                     }
@@ -221,104 +335,134 @@ pub(crate) async fn implement(
         ordered.push(done);
     }
 
-    // Phase 3: deterministic in-memory three-way merge per approved file. A
-    // conflict is resolved immediately by the lead before later contributions
-    // merge against the updated result.
-    let mut final_contents: Vec<String> = files.iter().map(|file| file.content.clone()).collect();
+    // Phase 3: deterministic in-memory three-way merge. A conflict is resolved
+    // immediately by the lead before later contributions merge against the
+    // updated result. Manual mode merges one full-content map per approved
+    // file; project scope merges sparse changed-only maps plus new files.
+    let mut final_contents: Vec<String> = Vec::new();
+    let mut project_merge: Option<ProjectMerge> = None;
     let mut conflicts_resolved: Vec<String> = Vec::new();
-    for (file_index, file) in files.iter().enumerate() {
-        for (worker_index, worker) in workers.iter().enumerate() {
-            let done = &ordered[worker_index];
-            let theirs = done.contents.get(&file.path).ok_or_else(|| {
-                anyhow!(
-                    "Missing worktree result for {} from worker '{}'",
-                    file.path,
-                    worker.id
-                )
-            })?;
-            if theirs.as_str() == file.content.as_str() {
-                continue;
-            }
-            let current = final_contents[file_index].clone();
-            let event_task = prompts::merge_task(&file.path, worker, &done.label);
-            let turn = take_turn(&mut next_turn);
-            emit_parallel(&sink, PHASE_MERGE, STATE_QUEUED, lead, &event_task, turn);
-            emit_parallel(&sink, PHASE_MERGE, STATE_RUNNING, lead, &event_task, turn);
-            let outcome = if theirs.as_str() == current.as_str() {
-                Ok(Some(current.clone()))
-            } else if current.as_str() == file.content.as_str() {
-                Ok(Some(theirs.clone()))
-            } else {
-                trees::merge(file.content.as_str(), current.as_str(), theirs.as_str()).with_context(
-                    || format!("Cannot merge {} from worker '{}'", file.path, worker.id),
-                )
-            };
-            match outcome {
-                Ok(Some(content)) => {
-                    final_contents[file_index] = content;
-                    emit_parallel(&sink, PHASE_MERGE, STATE_COMPLETED, lead, &event_task, turn);
-                }
-                Ok(None) => {
-                    // Keep the merge step running while the lead resolves the
-                    // real conflict, then close it with the resolution outcome.
-                    let conflict_turn = take_turn(&mut next_turn);
-                    let resolved = match resolve_conflict(
-                        hub,
-                        task,
-                        lead,
-                        workers,
-                        &plan,
-                        &labels,
-                        file,
-                        &current,
-                        theirs,
-                        worker,
-                        &done.label,
-                        conflict_turn,
-                        parent_budget.clone(),
-                        &sink,
+    let final_changed: Vec<String> = if project_scope {
+        let merged = merge_project(
+            hub,
+            task,
+            lead,
+            workers,
+            &plan,
+            &labels,
+            &ordered,
+            &candidate,
+            &mut next_turn,
+            parent_budget.clone(),
+            &sink,
+        )
+        .await?;
+        let changed = merged.final_changed.clone();
+        conflicts_resolved = merged.conflicts_resolved.clone();
+        project_merge = Some(merged);
+        changed
+    } else {
+        final_contents = files.iter().map(|file| file.content.clone()).collect();
+        for (file_index, file) in files.iter().enumerate() {
+            for (worker_index, worker) in workers.iter().enumerate() {
+                let done = &ordered[worker_index];
+                let theirs = done.contents.get(&file.path).ok_or_else(|| {
+                    anyhow!(
+                        "Missing worktree result for {} from worker '{}'",
+                        file.path,
+                        worker.id
                     )
-                    .await
-                    {
-                        Ok(resolved) => resolved,
-                        Err(err) => {
-                            emit_parallel(
-                                &sink,
-                                PHASE_MERGE,
-                                STATE_FAILED,
-                                lead,
-                                &event_task,
-                                turn,
-                            );
-                            return Err(err);
-                        }
-                    };
-                    final_contents[file_index] = resolved;
-                    conflicts_resolved.push(format!(
-                        "Resolved conflict in {} from worker {} ({})",
-                        file.path, worker.id, done.label
-                    ));
-                    emit_parallel(&sink, PHASE_MERGE, STATE_COMPLETED, lead, &event_task, turn);
+                })?;
+                if theirs.as_str() == file.content.as_str() {
+                    continue;
                 }
-                Err(err) => {
-                    emit_parallel(&sink, PHASE_MERGE, STATE_FAILED, lead, &event_task, turn);
-                    return Err(err);
+                let current = final_contents[file_index].clone();
+                let event_task = prompts::merge_task(&file.path, worker, &done.label);
+                let turn = take_turn(&mut next_turn);
+                emit_parallel(&sink, PHASE_MERGE, STATE_QUEUED, lead, &event_task, turn);
+                emit_parallel(&sink, PHASE_MERGE, STATE_RUNNING, lead, &event_task, turn);
+                let outcome = if theirs.as_str() == current.as_str() {
+                    Ok(Some(current.clone()))
+                } else if current.as_str() == file.content.as_str() {
+                    Ok(Some(theirs.clone()))
+                } else {
+                    trees::merge(file.content.as_str(), current.as_str(), theirs.as_str())
+                        .with_context(|| {
+                            format!("Cannot merge {} from worker '{}'", file.path, worker.id)
+                        })
+                };
+                match outcome {
+                    Ok(Some(content)) => {
+                        final_contents[file_index] = content;
+                        emit_parallel(&sink, PHASE_MERGE, STATE_COMPLETED, lead, &event_task, turn);
+                    }
+                    Ok(None) => {
+                        // Keep the merge step running while the lead resolves the
+                        // real conflict, then close it with the resolution outcome.
+                        let conflict_turn = take_turn(&mut next_turn);
+                        let resolved = match resolve_conflict(
+                            hub,
+                            task,
+                            lead,
+                            workers,
+                            &plan,
+                            &labels,
+                            file,
+                            &current,
+                            theirs,
+                            worker,
+                            &done.label,
+                            conflict_turn,
+                            parent_budget.clone(),
+                            &sink,
+                        )
+                        .await
+                        {
+                            Ok(resolved) => resolved,
+                            Err(err) => {
+                                emit_parallel(
+                                    &sink,
+                                    PHASE_MERGE,
+                                    STATE_FAILED,
+                                    lead,
+                                    &event_task,
+                                    turn,
+                                );
+                                return Err(err);
+                            }
+                        };
+                        final_contents[file_index] = resolved;
+                        conflicts_resolved.push(format!(
+                            "Resolved conflict in {} from worker {} ({})",
+                            file.path, worker.id, done.label
+                        ));
+                        emit_parallel(&sink, PHASE_MERGE, STATE_COMPLETED, lead, &event_task, turn);
+                    }
+                    Err(err) => {
+                        emit_parallel(&sink, PHASE_MERGE, STATE_FAILED, lead, &event_task, turn);
+                        return Err(err);
+                    }
                 }
             }
         }
-    }
-
-    let final_changed: Vec<String> = files
-        .iter()
-        .zip(final_contents.iter())
-        .filter(|(file, content)| content.as_str() != file.content.as_str())
-        .map(|(file, _)| file.path.clone())
-        .collect();
+        let final_changed: Vec<String> = files
+            .iter()
+            .zip(final_contents.iter())
+            .filter(|(file, content)| content.as_str() != file.content.as_str())
+            .map(|(file, _)| file.path.clone())
+            .collect();
+        if final_changed.is_empty() {
+            bail!("Parallel coding produced no approved file changes");
+        }
+        final_changed
+    };
     if final_changed.is_empty() {
-        bail!("Parallel coding produced no approved file changes");
+        bail!("Parallel coding produced no file changes");
     }
 
     // Phase 4: the lead writes a plain-text summary of the integrated work.
+    // Project scope instead uses this same call for the integration review of
+    // the merged changed files and returns strict JSON with a summary and edits.
     let worker_changes: Vec<Vec<String>> =
         ordered.iter().map(|done| done.changed.clone()).collect();
     let synthesis_turn = take_turn(&mut next_turn);
@@ -339,16 +483,31 @@ pub(crate) async fn implement(
         synthesis_turn,
     );
     emit_turn_started(&sink, synthesis_turn, &lead.id);
-    let synthesis_prompt = prompts::synthesis_prompt(
-        lead,
-        task,
-        workers,
-        &plan,
-        &labels,
-        &worker_changes,
-        &final_changed,
-        &conflicts_resolved,
-    );
+    // Project scope uses the synthesis call for the lead's final integration
+    // review of the merged files before anything is written to the candidate.
+    let synthesis_prompt = if let Some(merged) = project_merge.as_ref() {
+        integration::review_prompt(
+            lead,
+            task,
+            workers,
+            &plan,
+            &labels,
+            &worker_changes,
+            &conflicts_resolved,
+            merged,
+        )
+    } else {
+        prompts::synthesis_prompt(
+            lead,
+            task,
+            workers,
+            &plan,
+            &labels,
+            &worker_changes,
+            &final_changed,
+            &conflicts_resolved,
+        )
+    };
     let synthesis = crate::runtime::budget::parallel_scope(
         parent_budget,
         lead.id.clone(),
@@ -357,33 +516,46 @@ pub(crate) async fn implement(
     )
     .await;
     let summary = match synthesis {
-        Ok((output, duration)) => match prompts::validate_summary(&output) {
-            Ok(summary) => {
-                emit_turn_finished(&sink, synthesis_turn, &lead.id, &summary, duration);
-                emit_parallel(
-                    &sink,
-                    PHASE_SYNTHESIS,
-                    STATE_COMPLETED,
-                    lead,
-                    task,
-                    synthesis_turn,
-                );
-                summary
+        Ok((output, duration)) => {
+            let reviewed = if let Some(merged) = project_merge.as_mut() {
+                integration::apply_review(merged, &output).map(|outcome| {
+                    let trace = integration::trace_summary(&lead.id, &outcome);
+                    (outcome.summary, trace)
+                })
+            } else {
+                prompts::validate_summary(&output).map(|summary| (summary.clone(), summary))
+            };
+            match reviewed {
+                Ok((summary, trace)) => {
+                    emit_turn_finished(&sink, synthesis_turn, &lead.id, &trace, duration);
+                    emit_parallel(
+                        &sink,
+                        PHASE_SYNTHESIS,
+                        STATE_COMPLETED,
+                        lead,
+                        task,
+                        synthesis_turn,
+                    );
+                    summary
+                }
+                Err(err) => {
+                    emit_parallel(
+                        &sink,
+                        PHASE_SYNTHESIS,
+                        STATE_FAILED,
+                        lead,
+                        task,
+                        synthesis_turn,
+                    );
+                    let label = if project_merge.is_some() {
+                        "Invalid integration review from lead"
+                    } else {
+                        "Invalid synthesis summary from lead"
+                    };
+                    return Err(err.context(format!("{label} '{}'", lead.id)));
+                }
             }
-            Err(err) => {
-                emit_parallel(
-                    &sink,
-                    PHASE_SYNTHESIS,
-                    STATE_FAILED,
-                    lead,
-                    task,
-                    synthesis_turn,
-                );
-                return Err(
-                    err.context(format!("Invalid synthesis summary from lead '{}'", lead.id))
-                );
-            }
-        },
+        }
         Err(err) => {
             emit_parallel(
                 &sink,
@@ -400,22 +572,28 @@ pub(crate) async fn implement(
         }
     };
 
-    // Phase 5: apply every merged file once to the candidate workspace using
-    // the original approved digests.
-    let answer = final_patch_answer(files, &final_contents)?;
-    api_patch::apply(candidate.as_path(), files, &answer)
-        .context("Cannot apply merged parallel changes to the candidate workspace")?;
+    // Phase 5: apply every merged file once to the candidate workspace. Manual
+    // mode uses the strict approved-file patch; project scope also creates new
+    // files and validates every base digest before writing.
+    if let Some(merged) = project_merge.as_ref() {
+        changes::apply_final(candidate.as_path(), &merged.bases, &merged.contents)
+            .context("Cannot apply merged parallel changes to the candidate workspace")?;
+    } else {
+        let answer = final_patch_answer(files, &final_contents)?;
+        api_patch::apply(candidate.as_path(), files, &answer)
+            .context("Cannot apply merged parallel changes to the candidate workspace")?;
+    }
     Ok(summary)
 }
 
-/// Run the lead planning call and validate the structured assignment JSON.
+/// Run one lead planning call with an already-built prompt.
 #[allow(clippy::too_many_arguments)]
-async fn run_plan(
+async fn run_plan_prompt(
     hub: &HubConfig,
-    task: &str,
     lead: &Profile,
     workers: &[Profile],
-    files: &[ApprovedFile],
+    task: &str,
+    planner_prompt: String,
     turn: usize,
     budget: Option<crate::runtime::budget::Budget>,
     sink: &EventSink,
@@ -423,7 +601,6 @@ async fn run_plan(
     emit_parallel(sink, PHASE_PLAN, STATE_QUEUED, lead, task, turn);
     emit_parallel(sink, PHASE_PLAN, STATE_RUNNING, lead, task, turn);
     emit_turn_started(sink, turn, &lead.id);
-    let planner_prompt = prompts::planner_prompt(lead, workers, task, files);
     let result = crate::runtime::budget::parallel_scope(
         budget,
         lead.id.clone(),
@@ -490,6 +667,301 @@ async fn run_worker(
         );
     }
     Ok((contents, changed, duration))
+}
+
+/// Invoke one project-scope worker: independently select files, create its
+/// private worktree, apply edits/creations, and report only changed/new paths.
+#[allow(clippy::too_many_arguments)]
+async fn run_project_worker(
+    hub: &HubConfig,
+    candidate: &Path,
+    worker: &Profile,
+    index: &discover::Index,
+    task: &str,
+    subtask: &str,
+    label: &str,
+    select_turn: usize,
+    edit_turn: usize,
+    sink: &EventSink,
+) -> Result<WorkerDone> {
+    let id = worker.id.clone();
+    emit_turn_started(sink, select_turn, &id);
+    let select_started = Instant::now();
+    let goal = prompts::selection_goal(task, Some(subtask));
+    let selected = index
+        .select(hub, worker, &goal)
+        .await
+        .map_err(|err| err.context(format!("Worker '{}' file selection failed", worker.id)))?;
+    let select_duration = select_started.elapsed();
+    let selected_paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
+    let select_trace = prompts::selection_trace_summary(&format!("Worker {id}"), &selected_paths);
+    emit_turn_finished(sink, select_turn, &id, &select_trace, select_duration);
+
+    let tree = Tree::create(candidate, &selected)
+        .with_context(|| format!("Cannot create worktree for worker '{}'", worker.id))?;
+    let prompt = prompts::project_worker_prompt(worker, task, subtask, label, &selected);
+    emit_turn_started(sink, edit_turn, &id);
+    let (output, edit_duration) = runner::call_agent(hub, worker, prompt).await?;
+    let contents = changes::apply_worker(tree.root(), candidate, &selected, &output)
+        .with_context(|| format!("Worker '{}' returned invalid changes", worker.id))?;
+    if contents.is_empty() {
+        bail!(
+            "Worker '{}' response did not change or create any files",
+            worker.id
+        );
+    }
+    let mut changed: Vec<String> = contents.keys().cloned().collect();
+    changed.sort();
+    let trace = prompts::project_worker_trace_summary(&id, &selected_paths, &changed);
+    emit_turn_finished(sink, edit_turn, &id, &trace, edit_duration);
+    Ok(WorkerDone {
+        id,
+        label: label.to_string(),
+        contents,
+        changed,
+        selected,
+    })
+}
+
+/// Merge sparse project-scope worker maps. Missing paths are unchanged; new
+/// files use empty baselines and conflicting additions are resolved by lead.
+#[allow(clippy::too_many_arguments)]
+async fn merge_project(
+    hub: &HubConfig,
+    task: &str,
+    lead: &Profile,
+    workers: &[Profile],
+    plan: &[Assignment],
+    labels: &[String],
+    ordered: &[WorkerDone],
+    candidate: &Path,
+    next_turn: &mut usize,
+    budget: Option<crate::runtime::budget::Budget>,
+    sink: &EventSink,
+) -> Result<ProjectMerge> {
+    let union = project_union_bases(ordered, candidate)?;
+    let mut bases: Vec<ApprovedFile> = Vec::new();
+    let mut contents: Vec<String> = Vec::new();
+    let mut final_changed: Vec<String> = Vec::new();
+    let mut conflicts_resolved: Vec<String> = Vec::new();
+
+    for (path, base) in union {
+        let is_new = base.sha256.is_empty();
+        let mut current: Option<String> = if is_new {
+            None
+        } else {
+            Some(base.content.clone())
+        };
+        let mut contributed = false;
+        for (worker_index, worker) in workers.iter().enumerate() {
+            let done = &ordered[worker_index];
+            let Some(theirs) = done.contents.get(&path) else {
+                continue;
+            };
+            if !is_new && theirs == &base.content {
+                continue;
+            }
+            let event_task = prompts::merge_task(&path, worker, &done.label);
+            let turn = take_turn(next_turn);
+            emit_parallel(sink, PHASE_MERGE, STATE_QUEUED, lead, &event_task, turn);
+            emit_parallel(sink, PHASE_MERGE, STATE_RUNNING, lead, &event_task, turn);
+            let outcome = if is_new {
+                match current.as_deref() {
+                    None => Ok(Some(theirs.clone())),
+                    Some(existing) if existing == theirs => Ok(Some(existing.to_string())),
+                    // Two workers created the same new path differently; the
+                    // lead must integrate both additions.
+                    Some(_) => Ok(None),
+                }
+            } else {
+                let existing = current.as_deref().unwrap_or(base.content.as_str());
+                if theirs.as_str() == existing {
+                    Ok(Some(existing.to_string()))
+                } else if existing == base.content.as_str() {
+                    Ok(Some(theirs.clone()))
+                } else {
+                    trees::merge(base.content.as_str(), existing, theirs.as_str())
+                        .with_context(|| format!("Cannot merge {path} from worker '{}'", worker.id))
+                }
+            };
+            match outcome {
+                Ok(Some(content)) => {
+                    current = Some(content);
+                    contributed = true;
+                    emit_parallel(sink, PHASE_MERGE, STATE_COMPLETED, lead, &event_task, turn);
+                }
+                Ok(None) => {
+                    let existing = current.clone().unwrap_or_default();
+                    let conflict_turn = take_turn(next_turn);
+                    let resolved = match resolve_conflict(
+                        hub,
+                        task,
+                        lead,
+                        workers,
+                        plan,
+                        labels,
+                        &base,
+                        &existing,
+                        theirs,
+                        worker,
+                        &done.label,
+                        conflict_turn,
+                        budget.clone(),
+                        sink,
+                    )
+                    .await
+                    {
+                        Ok(resolved) => resolved,
+                        Err(err) => {
+                            emit_parallel(sink, PHASE_MERGE, STATE_FAILED, lead, &event_task, turn);
+                            return Err(err);
+                        }
+                    };
+                    current = Some(resolved);
+                    contributed = true;
+                    conflicts_resolved.push(format!(
+                        "Resolved conflict in {} from worker {} ({})",
+                        path, worker.id, done.label
+                    ));
+                    emit_parallel(sink, PHASE_MERGE, STATE_COMPLETED, lead, &event_task, turn);
+                }
+                Err(err) => {
+                    emit_parallel(sink, PHASE_MERGE, STATE_FAILED, lead, &event_task, turn);
+                    return Err(err);
+                }
+            }
+        }
+        if !contributed {
+            continue;
+        }
+        let final_content = current.unwrap_or_default();
+        if !is_new && final_content == base.content {
+            continue;
+        }
+        final_changed.push(path);
+        bases.push(base);
+        contents.push(final_content);
+    }
+    Ok(ProjectMerge {
+        bases,
+        contents,
+        final_changed,
+        conflicts_resolved,
+    })
+}
+
+/// Validate sparse worker outputs and build union bases for every changed or
+/// created path, checking preserved original digests across workers.
+fn project_union_bases(
+    ordered: &[WorkerDone],
+    candidate: &Path,
+) -> Result<BTreeMap<String, ApprovedFile>> {
+    // Every selected path must carry a valid original digest, and workers that
+    // selected the same path must agree on the original digest and content.
+    let mut selected: HashMap<String, ApprovedFile> = HashMap::new();
+    for done in ordered {
+        for file in &done.selected {
+            let normalized = api_patch::validate_path(&file.path).map_err(|err| {
+                anyhow!(
+                    "Worker '{}' selected invalid path '{}': {err:#}",
+                    done.id,
+                    file.path
+                )
+            })?;
+            if normalized != file.path {
+                bail!(
+                    "Worker '{}' selected unnormalized path: {}",
+                    done.id,
+                    file.path
+                );
+            }
+            if !is_sha256(&file.sha256) {
+                bail!(
+                    "Worker '{}' selected '{}' without a valid original digest",
+                    done.id,
+                    file.path
+                );
+            }
+            if let Some(existing) = selected.get(&file.path) {
+                if !existing.sha256.eq_ignore_ascii_case(&file.sha256)
+                    || existing.content != file.content
+                {
+                    bail!(
+                        "Workers selected conflicting original digests for {}",
+                        file.path
+                    );
+                }
+            } else {
+                selected.insert(file.path.clone(), file.clone());
+            }
+        }
+    }
+
+    let mut bases: BTreeMap<String, ApprovedFile> = BTreeMap::new();
+    for done in ordered {
+        for path in done.contents.keys() {
+            let normalized = api_patch::validate_path(path).map_err(|err| {
+                anyhow!(
+                    "Worker '{}' changed invalid path '{}': {err:#}",
+                    done.id,
+                    path
+                )
+            })?;
+            if normalized != *path {
+                bail!("Worker '{}' changed unnormalized path: {}", done.id, path);
+            }
+            if let Some(base) = selected.get(path) {
+                let own = done
+                    .selected
+                    .iter()
+                    .find(|file| &file.path == path)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Worker '{}' attempted to create existing file {}",
+                            done.id,
+                            path
+                        )
+                    })?;
+                if !own.sha256.eq_ignore_ascii_case(&base.sha256) || own.content != base.content {
+                    bail!(
+                        "Worker '{}' changed {} from a different original digest",
+                        done.id,
+                        path
+                    );
+                }
+                bases.entry(path.clone()).or_insert_with(|| base.clone());
+            } else {
+                if bases.contains_key(path) {
+                    continue;
+                }
+                let target = candidate.join(path);
+                match std::fs::symlink_metadata(&target) {
+                    Ok(_) => bail!(
+                        "New file {} already exists in the candidate workspace",
+                        path
+                    ),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(anyhow!("Cannot inspect candidate path {}: {err}", path))
+                    }
+                }
+                bases.insert(
+                    path.clone(),
+                    ApprovedFile {
+                        path: path.clone(),
+                        sha256: String::new(),
+                        content: String::new(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(bases)
+}
+
+/// Whether a value is a 64-character hexadecimal SHA-256 digest.
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Ask the lead to resolve one real conflict with a structured JSON patch.
@@ -628,6 +1100,11 @@ fn validate_coding_inputs(
 ) -> Result<()> {
     super::validate_inputs(hub, task, lead, workers)?;
     validate_edit_permissions(lead, workers).map_err(anyhow::Error::msg)?;
+    if hub.project_scope {
+        // Project scope discovers the filtered safe manifest itself, so no
+        // pre-approved api_files are required or validated here.
+        return Ok(());
+    }
     if files.is_empty() {
         bail!("Parallel coding requires at least one approved file");
     }

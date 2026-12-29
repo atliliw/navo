@@ -190,9 +190,12 @@ function renderPlanFacts(facts, model, state) {
     node('span', dest?.model || t('Model missing'), '', modelLine);
     const accessLine = node('div', '', 'planLine', facts);
     node('strong', t('Permissions'), '', accessLine);
+    const parallelCoding = typeof isParallelCodingActive === 'function' && isParallelCodingActive();
     node(
       'span',
-      t(leadProfile.allow_edits ? 'Can edit approved files' : 'Read-only'),
+      parallelCoding
+        ? t('Automatic project scope')
+        : t(leadProfile.allow_edits ? 'Can edit approved files' : 'Read-only'),
       'apiPlanAccess',
       accessLine,
     );
@@ -540,7 +543,7 @@ function renderPlan() {
     node(
       'div',
       t(
-        'Each worker edits approved files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply.',
+        'Automatic project discovery: the lead analyzes a filtered manifest of safe tracked source files and splits the task; workers independently choose reads and edit or create safe source and test files in isolated worktrees. No shell tools. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply.',
       ),
       'planNote',
       facts,

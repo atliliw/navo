@@ -193,7 +193,7 @@ fn cli_configs_remove_tools_use_read_only_codex_and_explicit_models() {
     assert!(config
         .args
         .windows(2)
-        .any(|pair| pair[0] == "--tools" && pair[1] == ""));
+        .any(|pair| pair[0] == "--tools" && pair[1].is_empty()));
     // `--strict-mcp-config` must be directly followed by `--mcp-config` and
     // the disabled-server JSON so no MCP servers can be loaded.
     assert!(config
@@ -267,7 +267,7 @@ fn validates_worker_roster_bounds_uniqueness_and_api_registration() {
     let w2 = api_profile("w2");
     let hub = hub_with(&[lead.clone(), w1.clone(), w2.clone()]);
 
-    assert!(validate_inputs(&hub, "task", &lead, &[w1.clone()]).is_err());
+    assert!(validate_inputs(&hub, "task", &lead, std::slice::from_ref(&w1)).is_err());
     assert!(validate_inputs(&hub, "", &lead, &[w1.clone(), w2.clone()]).is_err());
 
     let too_many: Vec<Profile> = (0..9).map(|i| api_profile(&format!("w{i}"))).collect();
@@ -291,7 +291,7 @@ fn validates_worker_roster_bounds_uniqueness_and_api_registration() {
     // CLI workers do not need API registration.
     let cli_lead = profile("claude", "claude");
     let cli_worker = profile("codex", "codex");
-    let cli_hub = hub_with(&[w1.clone()]);
+    let cli_hub = hub_with(std::slice::from_ref(&w1));
     assert!(validate_inputs(&cli_hub, "task", &cli_lead, &[w1, cli_worker]).is_ok());
 }
 

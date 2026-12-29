@@ -1,5 +1,6 @@
 //! Focused unit tests for parallel coding helpers.
 
+use std::collections::HashMap;
 use std::fs;
 
 use crate::config::HubConfig;
@@ -8,7 +9,8 @@ use crate::registry::Profile;
 
 use super::super::planner::Assignment;
 use super::{
-    final_patch_answer, prompts, take_turn, validate_coding_inputs, PHASE_CONFLICT, PHASE_MERGE,
+    final_patch_answer, merge_project, project_union_bases, prompts, take_turn,
+    validate_coding_inputs, WorkerDone, PHASE_CONFLICT, PHASE_MERGE,
 };
 
 fn cli_profile(id: &str, allow_edits: bool) -> Profile {
@@ -330,4 +332,269 @@ fn allocates_unique_turns_for_successive_phase_steps() {
     assert_eq!(take_turn(&mut next), 4);
     assert_eq!(take_turn(&mut next), 5);
     assert_eq!(next, 6);
+}
+
+#[test]
+fn project_scope_skips_approved_files_but_keeps_edit_permissions() {
+    let (dir, _files) = temp_project();
+    let mut hub = HubConfig::new(dir.path());
+    hub.project_scope = true;
+    let lead = cli_profile("lead", false);
+    let workers = vec![cli_profile("w1", false), cli_profile("w2", false)];
+    assert!(validate_coding_inputs(&hub, "Implement a feature", &lead, &workers, &[]).is_ok());
+
+    let read_only_api = api_profile("api-worker", false);
+    hub.api_profiles
+        .insert(read_only_api.id.clone(), read_only_api.clone());
+    let err = validate_coding_inputs(
+        &hub,
+        "Implement a feature",
+        &lead,
+        &[cli_profile("w1", false), read_only_api],
+        &[],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("allow edits"), "{err}");
+}
+
+#[test]
+fn project_prompts_include_selected_files_manifest_and_create_format() {
+    let (_dir, files) = temp_project();
+    let lead = cli_profile("lead", true);
+    let w1 = cli_profile("w1", true);
+    let w2 = cli_profile("w2", true);
+    let workers = vec![w1.clone(), w2.clone()];
+    let manifest = "src/a.js\nsrc/b.js\n";
+
+    let plan_prompt =
+        prompts::project_planner_prompt(&lead, &workers, "Raise both values", &files, manifest);
+    assert!(plan_prompt.contains("export const alpha = 1;"));
+    assert!(plan_prompt.contains("export const beta = 1;"));
+    assert!(plan_prompt.contains(manifest.trim()));
+    assert!(plan_prompt.contains("\"assignments\""));
+    assert!(plan_prompt.contains("independently selects"));
+
+    let worker_prompt = prompts::project_worker_prompt(
+        &w1,
+        "Raise both values",
+        "Update alpha and add a test",
+        "worktree-1-w1",
+        &files,
+    );
+    assert!(worker_prompt.contains("export const alpha = 1;"));
+    assert!(worker_prompt.contains("\"edits\""));
+    assert!(worker_prompt.contains("\"creates\""));
+    assert!(worker_prompt.contains("Update alpha and add a test"));
+    assert!(worker_prompt.contains("worktree-1-w1"));
+    assert!(!worker_prompt.contains("worktree-2-w2"));
+
+    assert_eq!(prompts::selection_goal("Fix it", None), "Fix it");
+    let goal = prompts::selection_goal("Fix it", Some("Update src/a.js"));
+    assert!(goal.contains("Fix it"));
+    assert!(goal.contains("Update src/a.js"));
+}
+
+#[test]
+fn project_trace_summaries_identify_reads_and_changes_without_raw_content() {
+    let selected = vec!["src/a.js".to_string(), "src/b.js".to_string()];
+    let changed = vec!["src/a.js".to_string(), "tests/new.test.js".to_string()];
+    let selection = prompts::selection_trace_summary("Worker w1", &selected);
+    assert!(selection.contains("Worker w1"));
+    assert!(selection.contains("src/a.js"));
+    assert!(selection.contains("src/b.js"));
+    assert!(!selection.contains("export const"));
+
+    let worker = prompts::project_worker_trace_summary("w1", &selected, &changed);
+    assert!(worker.contains("w1"));
+    assert!(worker.contains("src/b.js"));
+    assert!(worker.contains("tests/new.test.js"));
+    assert!(!worker.contains("export const"));
+}
+
+#[test]
+fn project_union_bases_keeps_original_digests_and_new_file_baselines() {
+    let (dir, files) = temp_project();
+    let mut contents = HashMap::new();
+    contents.insert(
+        "src/a.js".to_string(),
+        "export const alpha = 2;\n".to_string(),
+    );
+    contents.insert(
+        "tests/new.test.js".to_string(),
+        "test('ok', () => {});\n".to_string(),
+    );
+    let done = WorkerDone {
+        id: "w1".into(),
+        label: "worktree-1-w1".into(),
+        changed: vec!["src/a.js".into(), "tests/new.test.js".into()],
+        contents,
+        selected: files.clone(),
+    };
+    let bases = project_union_bases(&[done], dir.path()).unwrap();
+    assert_eq!(bases.len(), 2);
+    let existing = bases.get("src/a.js").unwrap();
+    assert_eq!(existing.sha256, files[0].sha256);
+    assert_eq!(existing.content, "export const alpha = 1;\n");
+    let created = bases.get("tests/new.test.js").unwrap();
+    assert!(created.sha256.is_empty());
+    assert!(created.content.is_empty());
+    assert!(!bases.contains_key("src/b.js"));
+}
+
+#[test]
+fn project_union_bases_rejects_digest_mismatch_and_existing_new_collision() {
+    let (dir, files) = temp_project();
+    let changed_a = HashMap::from([(
+        "src/a.js".to_string(),
+        "export const alpha = 2;\n".to_string(),
+    )]);
+
+    let mut other_digest = files[0].clone();
+    other_digest.sha256 = "0".repeat(64);
+    let first = WorkerDone {
+        id: "w1".into(),
+        label: "worktree-1-w1".into(),
+        contents: changed_a.clone(),
+        changed: vec!["src/a.js".into()],
+        selected: files.clone(),
+    };
+    let second = WorkerDone {
+        id: "w2".into(),
+        label: "worktree-2-w2".into(),
+        contents: changed_a.clone(),
+        changed: vec!["src/a.js".into()],
+        selected: vec![other_digest],
+    };
+    let err = project_union_bases(&[first, second], dir.path())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("conflicting original digests"), "{err}");
+
+    // A worker that did not select an existing path cannot create it.
+    let selecting = WorkerDone {
+        id: "w1".into(),
+        label: "worktree-1-w1".into(),
+        contents: HashMap::new(),
+        changed: Vec::new(),
+        selected: files.clone(),
+    };
+    let creating = WorkerDone {
+        id: "w2".into(),
+        label: "worktree-2-w2".into(),
+        contents: changed_a.clone(),
+        changed: vec!["src/a.js".into()],
+        selected: Vec::new(),
+    };
+    let err = project_union_bases(&[selecting, creating], dir.path())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("attempted to create existing file"), "{err}");
+
+    // A new path colliding with the candidate workspace is rejected.
+    let collision = WorkerDone {
+        id: "w1".into(),
+        label: "worktree-1-w1".into(),
+        contents: HashMap::from([(
+            "src/b.js".to_string(),
+            "export const beta = 2;\n".to_string(),
+        )]),
+        changed: vec!["src/b.js".into()],
+        selected: Vec::new(),
+    };
+    let err = project_union_bases(&[collision], dir.path())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already exists"), "{err}");
+}
+
+#[tokio::test]
+async fn project_merge_combines_sparse_edits_and_new_files_then_applies_final() {
+    let (dir, files) = temp_project();
+    let hub = HubConfig::new(dir.path());
+    let lead = cli_profile("lead", true);
+    let w1 = cli_profile("w1", true);
+    let w2 = cli_profile("w2", true);
+    let workers = vec![w1.clone(), w2.clone()];
+    let plan = vec![
+        Assignment {
+            agent_id: "w1".into(),
+            task: "Update alpha".into(),
+        },
+        Assignment {
+            agent_id: "w2".into(),
+            task: "Update beta and add test".into(),
+        },
+    ];
+    let labels = vec![
+        prompts::worktree_label(0, &w1),
+        prompts::worktree_label(1, &w2),
+    ];
+    let first = WorkerDone {
+        id: "w1".into(),
+        label: labels[0].clone(),
+        contents: HashMap::from([(
+            "src/a.js".to_string(),
+            "export const alpha = 2;\n".to_string(),
+        )]),
+        changed: vec!["src/a.js".into()],
+        selected: files.clone(),
+    };
+    let second = WorkerDone {
+        id: "w2".into(),
+        label: labels[1].clone(),
+        contents: HashMap::from([
+            (
+                "src/b.js".to_string(),
+                "export const beta = 2;\n".to_string(),
+            ),
+            (
+                "tests/new.test.js".to_string(),
+                "test('ok', () => {});\n".to_string(),
+            ),
+        ]),
+        changed: vec!["src/b.js".into(), "tests/new.test.js".into()],
+        selected: files.clone(),
+    };
+    let sink: crate::orchestrator::EventSink =
+        std::sync::Arc::new(|_: crate::orchestrator::CollaborationEvent| {});
+    let mut next_turn = 7;
+    let merged = merge_project(
+        &hub,
+        "Raise both values",
+        &lead,
+        &workers,
+        &plan,
+        &labels,
+        &[first, second],
+        dir.path(),
+        &mut next_turn,
+        None,
+        &sink,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        merged.final_changed,
+        vec!["src/a.js", "src/b.js", "tests/new.test.js"]
+    );
+    assert_eq!(merged.bases.len(), 3);
+    assert_eq!(merged.contents.len(), 3);
+    assert_eq!(merged.bases[2].path, "tests/new.test.js");
+    assert!(merged.bases[2].sha256.is_empty());
+    assert!(merged.bases[2].content.is_empty());
+
+    super::changes::apply_final(dir.path(), &merged.bases, &merged.contents).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src").join("a.js")).unwrap(),
+        "export const alpha = 2;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src").join("b.js")).unwrap(),
+        "export const beta = 2;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("tests").join("new.test.js")).unwrap(),
+        "test('ok', () => {});\n"
+    );
 }

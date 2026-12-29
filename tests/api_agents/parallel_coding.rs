@@ -1006,3 +1006,531 @@ async fn parallel_coding_validates_delivery_scope_approval_and_edit_permissions(
         "rejected parallel coding sessions must make no provider request"
     );
 }
+
+const PROJECT_TASK: &str = "PARALLEL_PROJECT_SCOPE_TASK update fee and cart total and add a label";
+const PROJECT_W1_TASK: &str = "Update the shipping fee boundary";
+const PROJECT_W2_TASK: &str = "Update the cart total helper and add a label module";
+const PROJECT_NEW_PATH: &str = "extra.js";
+const PROJECT_NEW_CONTENT: &str = "exports.label = 'created';\n";
+/// W1 edits only the file it independently selected to read.
+const PROJECT_W1_PATCH: &str = r#"{"summary":"Update fee boundary","edits":[{"path":"shipping.js","before":"n > 100 ? 0 : 5","after":"n >= 100 ? 0 : 5"}],"creates":[]}"#;
+/// W2 edits cart.js and creates one new normal source file.
+const PROJECT_W2_PATCH: &str = r#"{"summary":"Normalize cart total and add label","edits":[{"path":"cart.js","before":"exports.total = n => n;","after":"exports.total = n => n * 1;"}],"creates":[{"path":"extra.js","content":"exports.label = 'created';\n"}]}"#;
+
+#[derive(Clone)]
+struct ProjectCodingProviderState {
+    requests: Arc<Mutex<Vec<Captured>>>,
+    /// Reused by both workers so selection calls overlap and so do patches.
+    workers: Arc<tokio::sync::Barrier>,
+}
+
+impl ProjectCodingProviderState {
+    fn new() -> Self {
+        Self {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            workers: Arc::new(tokio::sync::Barrier::new(2)),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<Captured> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+}
+
+/// Deterministic mock provider for project-scope parallel coding.
+///
+/// The lead chooses reads, plans, and synthesizes; both workers independently
+/// choose different files to read, rendezvous concurrently, and then return
+/// structured edits and creates.
+async fn project_coding_provider_handler(
+    State(state): State<ProjectCodingProviderState>,
+    uri: Uri,
+    headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response {
+    let path = uri.path().to_string();
+    let raw = String::from_utf8_lossy(&body_bytes).to_string();
+    let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let mut header_map = serde_json::Map::new();
+    for (name, value) in headers.iter() {
+        header_map.insert(
+            name.as_str().to_owned(),
+            Value::String(value.to_str().unwrap_or_default().to_owned()),
+        );
+    }
+    state
+        .requests
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push(Captured {
+            path: path.clone(),
+            authorization: header_text(&headers, "authorization"),
+            x_api_key: header_text(&headers, "x-api-key"),
+            anthropic_version: header_text(&headers, "anthropic-version"),
+            headers: Value::Object(header_map),
+            body: body.clone(),
+            raw: raw.clone(),
+        });
+    let protocol = if path.ends_with("/chat/completions") {
+        "chat"
+    } else if path.ends_with("/responses") {
+        "responses"
+    } else if path.ends_with("/messages") {
+        "messages"
+    } else {
+        return (StatusCode::NOT_FOUND, "{}").into_response();
+    };
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let prompt_text = body.to_string();
+    let is_select = prompt_text.contains("selecting project files");
+    let is_plan = prompt_text.contains("Workers to assign")
+        || prompt_text.contains("planning a project-scope");
+    let text = if model == LEAD_MODEL {
+        if is_select {
+            json!({"read": ["shipping.js", "cart.js"]}).to_string()
+        } else if is_plan {
+            json!({
+                "assignments": [
+                    {"agent": "w1", "task": PROJECT_W1_TASK},
+                    {"agent": "w2", "task": PROJECT_W2_TASK}
+                ]
+            })
+            .to_string()
+        } else if prompt_text.contains("resolving a merge conflict") {
+            "PROJECT_CONFLICT_UNRESOLVED".to_string()
+        } else {
+            // Project-scope integration review expects structured JSON with
+            // an empty edits list so the reviewed candidate stays unchanged.
+            json!({"summary": "PROJECT_SCOPE_SYNTHESIS", "edits": []}).to_string()
+        }
+    } else if model == W1_MODEL || model == W2_MODEL {
+        // Both workers must overlap for selection and again for editing.
+        let reached = tokio::time::timeout(Duration::from_secs(10), state.workers.wait()).await;
+        if reached.is_err() {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{\"error\":\"project coding worker barrier timeout\"}",
+            )
+                .into_response();
+        }
+        if is_select {
+            if model == W1_MODEL {
+                json!({"read": ["shipping.js"]}).to_string()
+            } else {
+                json!({"read": ["cart.js"]}).to_string()
+            }
+        } else if model == W1_MODEL {
+            PROJECT_W1_PATCH.to_string()
+        } else {
+            PROJECT_W2_PATCH.to_string()
+        }
+    } else {
+        "UNKNOWN_PROJECT_CODING_MODEL".to_string()
+    };
+    let (status, content_type, payload) = parallel_provider_payload(protocol, &text);
+    Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .body(Body::from(payload))
+        .unwrap()
+}
+
+async fn spawn_project_coding_provider() -> (String, ProjectCodingProviderState) {
+    let state = ProjectCodingProviderState::new();
+    let router = Router::<ProjectCodingProviderState>::new()
+        .fallback(project_coding_provider_handler)
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind project coding mock provider");
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://127.0.0.1:{port}"), state)
+}
+
+struct ProjectCodingFixture {
+    workspace: TestDir,
+    _data: TestDir,
+    base: String,
+    provider: ProjectCodingProviderState,
+    lead_connection: (String, u64),
+    w1_connection: (String, u64),
+    w2_connection: (String, u64),
+    head: String,
+}
+
+impl ProjectCodingFixture {
+    fn revisions(&self) -> HashMap<String, u64> {
+        [
+            self.lead_connection.clone(),
+            self.w1_connection.clone(),
+            self.w2_connection.clone(),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    /// Project-scope parallel coding request without digest-pinned api_files.
+    fn session_request(&self, task: &str) -> Value {
+        json!({
+            "task": task,
+            "profile_id": "lead",
+            "parallel_ids": ["w1", "w2"],
+            "peer_review": false,
+            "reviewer_id": null,
+            "workflow_id": null,
+            "delivery": {"suite": "node", "repairs": 0, "check_only": false},
+            "isolate": true,
+            "project_scope": true,
+            "connection_revisions": self.revisions(),
+            "limits": {"max_agent_calls": 20}
+        })
+    }
+}
+
+/// Wire the same three API profiles as the manual fixture without approving
+/// files up front; project scope discovers the filtered manifest itself.
+async fn setup_project_coding_fixture(client: &Client, label: &str) -> ProjectCodingFixture {
+    let workspace = TestDir::new(&format!("{label}-ws"));
+    let data = TestDir::new(&format!("{label}-data"));
+    std::fs::write(workspace.join("shipping.js"), SHIPPING_SOURCE).unwrap();
+    std::fs::write(workspace.join("cart.js"), CODING_CART_SOURCE).unwrap();
+    std::fs::write(workspace.join("shipping.test.js"), CODING_TEST).unwrap();
+    std::fs::write(workspace.join(".env"), CODING_FILE_SECRET).unwrap();
+    init_repo(&workspace);
+    let head = git_stdout(&workspace, &["rev-parse", "HEAD"]);
+    let (provider_url, provider) = spawn_project_coding_provider().await;
+    let base = spawn_desktop(&workspace, &data).await;
+    let gateway = format!("{provider_url}/gw/v1");
+    let lead_connection = create_parallel_connection(
+        client,
+        &base,
+        "Project Lead Conn",
+        &gateway,
+        "openai_chat",
+        "bearer",
+        LEAD_KEY,
+    )
+    .await;
+    let w1_connection = create_parallel_connection(
+        client,
+        &base,
+        "Project Worker One Conn",
+        &gateway,
+        "openai_responses",
+        "bearer",
+        W1_KEY,
+    )
+    .await;
+    let w2_connection = create_parallel_connection(
+        client,
+        &base,
+        "Project Worker Two Conn",
+        &gateway,
+        "anthropic_messages",
+        "api_key",
+        W2_KEY,
+    )
+    .await;
+    let (status, mut registry) = get_json(client, format!("{base}/api/registry")).await;
+    assert_eq!(status, StatusCode::OK, "{registry}");
+    {
+        let profiles = registry["profiles"]
+            .as_array_mut()
+            .expect("registry profiles");
+        for (id, name, model, connection, instructions) in [
+            (
+                "lead",
+                "Project Lead",
+                LEAD_MODEL,
+                &lead_connection.0,
+                "lead_ROLE_ONLY",
+            ),
+            (
+                "w1",
+                "Project Worker One",
+                W1_MODEL,
+                &w1_connection.0,
+                "w1_ROLE_ONLY",
+            ),
+            (
+                "w2",
+                "Project Worker Two",
+                W2_MODEL,
+                &w2_connection.0,
+                "w2_ROLE_ONLY",
+            ),
+        ] {
+            profiles.push(json!({
+                "id": id,
+                "name": name,
+                "engine": "api",
+                "model": model,
+                "instructions": instructions,
+                "enabled": true,
+                "connection_id": connection,
+                "allow_edits": true
+            }));
+        }
+    }
+    let (status, saved) = post_json(client, format!("{base}/api/registry"), registry).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    ProjectCodingFixture {
+        workspace,
+        _data: data,
+        base,
+        provider,
+        lead_connection,
+        w1_connection,
+        w2_connection,
+        head,
+    }
+}
+
+#[tokio::test]
+async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies_undoes() {
+    let client = Client::new();
+    let fixture = setup_project_coding_fixture(&client, "project-scope").await;
+    let (status, created) = post_json(
+        &client,
+        format!("{}/api/sessions", fixture.base),
+        fixture.session_request(PROJECT_TASK),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["isolate"], true, "{created}");
+    let session_id = created["id"].as_str().expect("session id").to_owned();
+    let done = wait_session(&client, &fixture.base, &session_id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+
+    // The project root stays untouched until the user applies the candidate.
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("shipping.js")).unwrap(),
+        SHIPPING_SOURCE
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("cart.js")).unwrap(),
+        CODING_CART_SOURCE
+    );
+    assert!(
+        !fixture.workspace.join(PROJECT_NEW_PATH).exists(),
+        "new file must only exist in the candidate before apply"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join(".env")).unwrap(),
+        CODING_FILE_SECRET
+    );
+
+    let changes_url = format!("{}/api/sessions/{}/changes", fixture.base, session_id);
+    let (status, changes) = get_json(&client, changes_url.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{changes}");
+    assert_eq!(changes["status"], "review_ready", "{changes}");
+    assert_eq!(changes["base_commit"], fixture.head.as_str(), "{changes}");
+    let fingerprint = changes["fingerprint"]
+        .as_str()
+        .expect("candidate fingerprint")
+        .to_owned();
+    let diff = changes["diff"].as_str().unwrap_or_default();
+    assert!(diff.contains("shipping.js"), "{diff}");
+    assert!(diff.contains("cart.js"), "{diff}");
+    assert!(diff.contains(PROJECT_NEW_PATH), "{diff}");
+    let files = changes["files"].as_array().expect("changed files");
+    for path in ["shipping.js", "cart.js", PROJECT_NEW_PATH] {
+        assert!(
+            files.iter().any(|file| file["path"] == path),
+            "expected {path} in candidate changes: {changes}"
+        );
+    }
+    assert!(
+        changes["blocked_reasons"]
+            .as_array()
+            .expect("blocked reasons")
+            .is_empty(),
+        "{changes}"
+    );
+
+    let (status, applied) = post_json(
+        &client,
+        format!("{}/api/sessions/{}/apply", fixture.base, session_id),
+        json!({"fingerprint": fingerprint}),
+    )
+    .await;
+    assert!(status.is_success(), "apply failed: {status} {applied}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("shipping.js")).unwrap(),
+        CODING_SHIPPING_FIXED
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("cart.js")).unwrap(),
+        CODING_CART_FIXED
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join(PROJECT_NEW_PATH)).unwrap(),
+        PROJECT_NEW_CONTENT
+    );
+    let (_, applied_changes) = get_json(&client, changes_url.clone()).await;
+    assert_eq!(applied_changes["status"], "applied", "{applied_changes}");
+
+    let (status, undone) = post_json(
+        &client,
+        format!("{}/api/sessions/{}/undo", fixture.base, session_id),
+        json!({"fingerprint": fingerprint}),
+    )
+    .await;
+    assert!(status.is_success(), "undo failed: {status} {undone}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("shipping.js")).unwrap(),
+        SHIPPING_SOURCE
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("cart.js")).unwrap(),
+        CODING_CART_SOURCE
+    );
+    assert!(
+        !fixture.workspace.join(PROJECT_NEW_PATH).exists(),
+        "undo must remove the created file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join(".env")).unwrap(),
+        CODING_FILE_SECRET
+    );
+    let (_, reverted) = get_json(&client, changes_url).await;
+    assert_eq!(reverted["status"], "reverted", "{reverted}");
+
+    // Real discovery calls: the lead chooses reads before planning, and each
+    // worker independently chooses its own read set before patching.
+    let requests = fixture.provider.snapshot();
+    for request in &requests {
+        for secret in [LEAD_KEY, W1_KEY, W2_KEY, CODING_FILE_SECRET, ".env"] {
+            assert!(
+                !request.raw.contains(secret),
+                "request leaked {secret}: {}",
+                request.raw
+            );
+        }
+    }
+    let lead_requests: Vec<&Captured> = requests
+        .iter()
+        .filter(|request| request.body["model"].as_str() == Some(LEAD_MODEL))
+        .collect();
+    let lead_select = lead_requests
+        .iter()
+        .find(|request| request.raw.contains("selecting project files"))
+        .expect("lead must independently request project files to read");
+    assert!(
+        lead_select.raw.contains("shipping.js"),
+        "{}",
+        lead_select.raw
+    );
+    assert!(lead_select.raw.contains("cart.js"), "{}", lead_select.raw);
+    assert!(
+        lead_select.raw.contains("shipping.test.js"),
+        "manifest should include tracked test files: {}",
+        lead_select.raw
+    );
+    assert!(
+        !lead_select.raw.contains(CODING_FILE_SECRET),
+        "manifest must not expose secret contents: {}",
+        lead_select.raw
+    );
+    assert!(
+        lead_requests.iter().any(|request| {
+            request.raw.contains(PROJECT_TASK) && request.raw.contains("Workers to assign")
+        }),
+        "lead must plan after its discovery read: {lead_requests:?}"
+    );
+
+    // The final lead integration review must see the actual changed and new
+    // code produced by both workers so it can verify the merged result.
+    let final_lead = lead_requests
+        .iter()
+        .find(|request| {
+            !request.raw.contains("selecting project files")
+                && !(request.raw.contains(PROJECT_TASK)
+                    && request.raw.contains("Workers to assign"))
+        })
+        .expect("lead must run an integration review after the workers finish");
+    for needle in [
+        "shipping.js",
+        "cart.js",
+        PROJECT_NEW_PATH,
+        CODING_SHIPPING_FIXED.trim(),
+        CODING_CART_FIXED.trim(),
+        PROJECT_NEW_CONTENT.trim(),
+    ] {
+        assert!(
+            final_lead.raw.contains(needle),
+            "final lead integration review must include {needle}: {}",
+            final_lead.raw
+        );
+    }
+
+    let worker_requests = |model: &str| -> Vec<&Captured> {
+        requests
+            .iter()
+            .filter(|request| request.body["model"].as_str() == Some(model))
+            .collect()
+    };
+    let w1 = worker_requests(W1_MODEL);
+    let w2 = worker_requests(W2_MODEL);
+    assert_eq!(w1.len(), 2, "worker one selects then patches: {w1:?}");
+    assert_eq!(w2.len(), 2, "worker two selects then patches: {w2:?}");
+    let w1_select = w1
+        .iter()
+        .find(|request| request.raw.contains("selecting project files"))
+        .expect("worker one read selection");
+    let w2_select = w2
+        .iter()
+        .find(|request| request.raw.contains("selecting project files"))
+        .expect("worker two read selection");
+    assert!(w1_select.raw.contains("shipping.js"), "{}", w1_select.raw);
+    assert!(w2_select.raw.contains("cart.js"), "{}", w2_select.raw);
+    let w1_patch = w1
+        .iter()
+        .find(|request| !request.raw.contains("selecting project files"))
+        .expect("worker one patch");
+    let w2_patch = w2
+        .iter()
+        .find(|request| !request.raw.contains("selecting project files"))
+        .expect("worker two patch");
+    assert!(
+        w1_patch.raw.contains("exports.fee = n => n > 100 ? 0 : 5;"),
+        "worker one prompt should include its selected content: {}",
+        w1_patch.raw
+    );
+    assert!(
+        !w1_patch.raw.contains("exports.total = n => n;"),
+        "worker one must not receive files it did not select: {}",
+        w1_patch.raw
+    );
+    assert!(
+        w2_patch.raw.contains("exports.total = n => n;"),
+        "worker two prompt should include its selected content: {}",
+        w2_patch.raw
+    );
+    assert!(
+        w2_patch.raw.contains("creates"),
+        "worker prompt must allow safe new files: {}",
+        w2_patch.raw
+    );
+    for request in requests.iter() {
+        assert!(
+            !request.raw.contains(".env"),
+            ".env path must stay out of prompts: {}",
+            request.raw
+        );
+        assert!(
+            !request.raw.contains("CODING_FILE_SECRET"),
+            "secret content must stay out of prompts: {}",
+            request.raw
+        );
+    }
+}

@@ -24,12 +24,51 @@
     header:
       'Parallel team sends your task, references and selected context to the API destinations below. No agent can read or change project files.',
     codingHeader:
-      'Parallel coding sends your task, references, selected context and approved files to the API destinations below. Workers edit approved files in separate isolated Git worktrees; the lead merges the results, and project files stay unchanged until you apply the verified patch.',
+      'Parallel coding uses automatic project discovery. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and model-selected source contents with the selected team: {names}. No participant has shell tools and no absolute paths are shared. Workers edit or create safe source and test files in separate isolated Git worktrees; the lead merges the results, and project files stay unchanged until you apply the verified patch.',
     lead: 'Lead API destination: {name} · {host} · {model}',
     worker: 'Worker API destination: {name} · {host} · {model}',
     footer: 'Send this request to every API destination above?',
-    codingFooter: 'Send this parallel coding request to every API destination above?',
+    codingFooter:
+      'Send this parallel coding request with automatic project scope to every selected participant?',
   };
+  const SUITE_KEYS = ['node', 'cargo', 'python'];
+  // Top-level manifests are reliable signals for the default test runner.
+  const SUITE_MARKERS = {
+    node: new Set(['package.json']),
+    cargo: new Set(['cargo.toml']),
+    python: new Set(['pyproject.toml', 'setup.py', 'setup.cfg', 'requirements.txt']),
+  };
+  // Dependency, build and generated directories are not project test signals.
+  const SUITE_IGNORED_DIRS = new Set([
+    'node_modules',
+    'bower_components',
+    'vendor',
+    'dist',
+    'build',
+    'out',
+    'target',
+    'generated',
+    'gen',
+    'coverage',
+    '.git',
+    '.next',
+    '.nuxt',
+    '.cache',
+    '.pytest_cache',
+    '.tox',
+    '.mypy_cache',
+    '__pycache__',
+    '.venv',
+    'venv',
+    'env',
+    'site-packages',
+  ]);
+  let suiteLookup = { workspace: '', status: 'idle', paths: [], ticket: 0 };
+  let suiteLookupTicket = 0;
+  // Track whether the current suite came from auto-selection or the user so
+  // workspace changes only refresh automatic choices.
+  let autoSuite = null;
+  let manualSuite = false;
   let parallelActive = false;
   let parallelCoding = false;
   let selectedWorkers = [];
@@ -202,14 +241,75 @@
       );
     if (key === 'codingHeader')
       return t(
-        'Parallel coding sends your task, references, selected context and approved files to the API destinations below. Workers edit approved files in separate isolated Git worktrees; the lead merges the results, and project files stay unchanged until you apply the verified patch.',
+        'Parallel coding uses automatic project discovery. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and model-selected source contents with the selected team: {names}. No participant has shell tools and no absolute paths are shared. Workers edit or create safe source and test files in separate isolated Git worktrees; the lead merges the results, and project files stay unchanged until you apply the verified patch.',
       );
     if (key === 'lead') return t('Lead API destination: {name} · {host} · {model}');
     if (key === 'worker') return t('Worker API destination: {name} · {host} · {model}');
     if (key === 'footer') return t('Send this request to every API destination above?');
     if (key === 'codingFooter')
-      return t('Send this parallel coding request to every API destination above?');
+      return t(
+        'Send this parallel coding request with automatic project scope to every selected participant?',
+      );
     return CONSENT_FALLBACK[key] || '';
+  }
+
+  // Unambiguous runner availability is only a fallback after project paths
+  // have been inspected and contain no suite signals.
+  function detectedSuiteFromTools(tools) {
+    const map = tools && typeof tools === 'object' ? tools : {};
+    const available = SUITE_KEYS.filter((suite) => map[suite] === true);
+    return available.length === 1 ? available[0] : '';
+  }
+
+  // Normalize repository-relative paths from the file listing endpoint.
+  function normalizeSuitePath(path) {
+    if (typeof path !== 'string') return '';
+    return path
+      .replace(/\\/g, '/')
+      .replace(/^(?:\.\/)+/, '')
+      .replace(/^\/+/, '');
+  }
+
+  // Collect suite signals from manifests and conventional test file names,
+  // skipping dependency, build and generated directories.
+  function suiteSignalsFromPaths(paths) {
+    const found = new Set();
+    const list = Array.isArray(paths) ? paths : [];
+    for (const raw of list) {
+      const normalized = normalizeSuitePath(raw);
+      if (!normalized || normalized.endsWith('/')) continue;
+      const segments = normalized.split('/').filter(Boolean);
+      if (!segments.length) continue;
+      const dirs = segments.slice(0, -1).map((part) => part.toLowerCase());
+      if (dirs.some((part) => SUITE_IGNORED_DIRS.has(part))) continue;
+      const name = segments[segments.length - 1].toLowerCase();
+      if (!dirs.length) {
+        for (const suite of SUITE_KEYS) {
+          if (SUITE_MARKERS[suite].has(name)) found.add(suite);
+        }
+      }
+      if (/\.test\.(?:js|mjs|cjs)$/.test(name)) found.add('node');
+      if (dirs.length === 1 && dirs[0] === 'test' && name.endsWith('.js')) found.add('node');
+      if (/^(?:test_.+|.+_test)\.py$/.test(name)) found.add('python');
+    }
+    return found;
+  }
+
+  // Decide a suite from paths, distinguishing ambiguous/missing-runner signals
+  // from paths that carry no suite information at all.
+  function suiteDecisionFromPaths(paths, tools = {}) {
+    const found = suiteSignalsFromPaths(paths);
+    if (!found.size) return { suite: '', hasSignal: false };
+    if (found.size !== 1) return { suite: '', hasSignal: true };
+    const suite = [...found][0];
+    if (tools && tools[suite] === false) return { suite: '', hasSignal: true };
+    return { suite, hasSignal: true };
+  }
+
+  // Inspect project manifests and conventional test files, and choose a suite
+  // only when exactly one project type is present and its runner is available.
+  function parallelCodingSuiteFromPaths(paths, tools = {}) {
+    return suiteDecisionFromPaths(paths, tools).suite;
   }
 
   function fallbackDestination(person, connections) {
@@ -289,8 +389,14 @@
       if (person && person.engine === 'api')
         participants.push(consentParticipant('worker', person, connections));
     }
-    const reasons = { contextOnly: !coding, coding: !!coding };
-    if (!participants.length) {
+    const workers = Array.isArray(workerProfiles) ? workerProfiles : [];
+    const selected = [leadProfile, ...workers].filter(Boolean);
+    const reasons = { contextOnly: !coding, coding: !!coding, projectScope: !!coding };
+    // Ordinary parallel analysis only contacts API participants. Parallel
+    // coding always confirms because project relative paths, metadata excerpts
+    // and model-selected file contents reach every selected team member,
+    // including local CLI agents.
+    if (!participants.length && !(coding && selected.length)) {
       return {
         required: false,
         participants: [],
@@ -298,8 +404,10 @@
         reasons,
       };
     }
+    const names = selected.map((person) => person.name || person.id || '').filter(Boolean);
+    const headerValues = coding ? { names: names.join(', ') || '—' } : {};
     const entries = [
-      { key: consentTemplate('header', coding), values: {} },
+      { key: consentTemplate('header', coding), values: headerValues },
       ...participants.map((participant) => ({
         key: consentTemplate(participant.role === 'lead' ? 'lead' : 'worker'),
         values: {
@@ -542,7 +650,7 @@
     if (!model.participants.length) return;
     const head = node('div', '', 'parallelNoticeHead', box);
     node('strong', t('API destinations for this parallel team'), '', head);
-    const accessLabel = parallelCoding ? t('Edits approved files') : t('Read-only analysis');
+    const accessLabel = parallelCoding ? t('Automatic project scope') : t('Read-only analysis');
     node('span', accessLabel, 'badge apiAccess ' + (parallelCoding ? 'edit' : 'read'), head);
     for (const participant of model.participants) {
       const row = node('div', '', 'parallelDest ' + participant.role, box);
@@ -597,6 +705,8 @@
       if (analysisNote) analysisNote.hidden = parallelCoding;
       const codingNote = el('parallelCodingNote');
       if (codingNote) codingNote.hidden = !parallelCoding;
+      const scopeNotice = el('parallelScopeNotice');
+      if (scopeNotice) scopeNotice.hidden = !parallelCoding;
       if (!parallelActive) {
         const issueBox = el('parallelIssue');
         if (issueBox) {
@@ -618,6 +728,7 @@
       renderParallelCount();
       renderParallelIssue();
       renderParallelNotice();
+      if (parallelCoding) autoSelectParallelSuite();
     } finally {
       uiSyncing = false;
     }
@@ -670,12 +781,87 @@
     refreshParallelComposer();
   }
 
+  function currentWorkspace() {
+    return typeof config !== 'undefined' && config ? config.workspace || '' : '';
+  }
+
+  function applyAutoSuite(suite, workspace = currentWorkspace()) {
+    const input = el('suite');
+    if (!input || input.value || !suite) return false;
+    input.value = suite;
+    autoSuite = { workspace, suite };
+    if (typeof checkNotice === 'function') checkNotice();
+    refreshParallelComposer();
+    if (typeof syncTeamBuilder === 'function') syncTeamBuilder();
+    return true;
+  }
+
+  // Use path signals first; only fall back to unambiguous runner availability
+  // when the project contains no suite signals at all.
+  function applySuiteFromPaths(paths, tools, workspace) {
+    const decision = suiteDecisionFromPaths(paths, tools);
+    if (decision.hasSignal)
+      return decision.suite ? applyAutoSuite(decision.suite, workspace) : false;
+    const fallback = detectedSuiteFromTools(tools);
+    return fallback ? applyAutoSuite(fallback, workspace) : false;
+  }
+
+  // Auto-select the verification suite for parallel coding only when project
+  // inspection is unambiguous. The user can still change or turn it off.
+  function autoSelectParallelSuite(force = false) {
+    if (!parallelCoding) return false;
+    const input = el('suite');
+    if (!input) return false;
+    const workspace = currentWorkspace();
+    if (!input.value && autoSuite && !manualSuite) {
+      // The value was changed outside the change listener, so treat it as a
+      // deliberate user override rather than refilling the field.
+      manualSuite = true;
+      return false;
+    }
+    if (input.value) {
+      const isAuto = autoSuite && autoSuite.suite === input.value && !manualSuite;
+      if (!isAuto || autoSuite.workspace === workspace) return false;
+      // The automatic choice came from a previous workspace; detect again.
+      input.value = '';
+      autoSuite = null;
+    } else if (manualSuite) {
+      return false;
+    }
+    const tools = currentTools();
+    if (!workspace || typeof api !== 'function')
+      return applyAutoSuite(detectedSuiteFromTools(tools), workspace);
+    if (suiteLookup.workspace === workspace && suiteLookup.status === 'ready')
+      return applySuiteFromPaths(suiteLookup.paths, tools, workspace);
+    if (suiteLookup.workspace === workspace && suiteLookup.status === 'loading') return false;
+    if (!force && suiteLookup.workspace === workspace && suiteLookup.status === 'error')
+      return false;
+    const ticket = ++suiteLookupTicket;
+    suiteLookup = { workspace, status: 'loading', paths: [], ticket };
+    Promise.resolve(api('sessions/current/files?project=' + encodeURIComponent(workspace)))
+      .then((rows) => {
+        if (suiteLookup.ticket !== ticket || suiteLookup.workspace !== workspace) return;
+        const paths = (Array.isArray(rows) ? rows : [])
+          .map((row) => (row && typeof row.path === 'string' ? row.path : ''))
+          .filter(Boolean);
+        suiteLookup = { workspace, status: 'ready', paths, ticket };
+        if (!parallelCoding || currentWorkspace() !== workspace) return;
+        applySuiteFromPaths(paths, currentTools(), workspace);
+      })
+      .catch(() => {
+        if (suiteLookup.ticket === ticket && suiteLookup.workspace === workspace)
+          suiteLookup = { workspace, status: 'error', paths: [], ticket };
+      });
+    return false;
+  }
+
   function chooseParallelCodingMode() {
     const button = el('teamModeParallelCoding');
     if (button && button.disabled) return;
     if (composerLocked()) return;
     if (parallelActive && parallelCoding) return;
     if (!enterParallelTeam(true)) return;
+    autoSelectParallelSuite(true);
     refreshParallelComposer();
   }
 
@@ -689,6 +875,8 @@
     parallelActive = false;
     parallelCoding = false;
     selectedWorkers = [];
+    autoSuite = null;
+    manualSuite = false;
   }
 
   function restoreParallelTeamDraft(draft) {
@@ -725,7 +913,7 @@
     const lead = leadPerson();
     if (parallelCoding) {
       return format(
-        'Parallel coding: {lead} splits the task, {count} workers edit approved files in separate worktrees, then {lead} merges and resolves conflicts.',
+        'Parallel coding: {lead} analyzes the filtered project manifest, splits the task, {count} workers read and edit or create safe files in separate worktrees, then {lead} merges and resolves conflicts.',
         { lead: lead?.name || t('Lead'), count: selectedWorkers.length },
       );
     }
@@ -762,6 +950,9 @@
     if (suiteInput && !suiteInput.dataset.parallelBound) {
       suiteInput.dataset.parallelBound = 'true';
       suiteInput.addEventListener('change', () => {
+        // Any explicit user selection, including clearing, is preserved.
+        manualSuite = true;
+        autoSuite = null;
         if (!parallelActive) return;
         // Refresh the issue, team summary and hero paragraph in both
         // directions without resetting workers, suite or approved files.
@@ -778,6 +969,9 @@
     MAX_WORKERS,
     parallelWorkerCandidates,
     parallelNormalizeWorkerIds,
+    detectedSuiteFromTools,
+    parallelCodingSuiteFromPaths,
+    autoSelectParallelSuite,
     parallelTeamIssueModel,
     parallelTeamConsentModel,
     parallelTeamConnectionRevisions,

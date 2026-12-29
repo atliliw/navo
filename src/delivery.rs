@@ -246,7 +246,13 @@ fn validate_parallel_coding(
     if coding.workers.is_empty() {
         bail!("Parallel coding requires at least one worker profile");
     }
-    if hub.api_files.is_empty() {
+    if hub.project_scope {
+        // Project-scope parallel coding reads the filtered tracked snapshot
+        // instead of digest-pinned approved files.
+        if !hub.api_files.is_empty() {
+            bail!("Parallel project_scope cannot include approved api_files");
+        }
+    } else if hub.api_files.is_empty() {
         bail!("Parallel coding requires at least one approved file");
     }
     Ok(())
@@ -729,7 +735,9 @@ async fn execute(
                 profile.name
             );
         }
-        if run.hub.api_files.is_empty() {
+        // Project-scope parallel coding supplies its own filtered manifest, so
+        // digest-pinned approved files are not required for that mode.
+        if run.hub.api_files.is_empty() && !(run.hub.project_scope && coding.is_some()) {
             bail!("API implementation requires at least one approved file");
         }
     } else if !matches!(lead.as_str(), "claude" | "codex") {
@@ -1461,6 +1469,41 @@ mod tests {
         let error =
             validate_parallel_coding(&hub, plan, Some(&cli_coding(true, true))).unwrap_err();
         assert!(error.to_string().contains("reviewer"), "{error:#}");
+    }
+
+    #[test]
+    fn parallel_coding_project_scope_validates_without_approved_files() {
+        let mut hub = HubConfig::new(".");
+        hub.peer_review = false;
+        hub.reviewer_agent = None;
+        hub.project_scope = true;
+        let plan = Plan {
+            suite: Suite::Node,
+            repairs: 0,
+            check_only: false,
+        };
+        let coding = ParallelCoding {
+            lead: coding_profile("lead", false),
+            workers: vec![coding_profile("worker", false)],
+        };
+        assert!(validate_parallel_coding(&hub, plan, Some(&coding)).is_ok());
+
+        hub.api_files.push(api_patch::ApprovedFile {
+            path: "app.js".into(),
+            sha256: "abc".into(),
+            content: "x".into(),
+        });
+        let error = validate_parallel_coding(&hub, plan, Some(&coding)).unwrap_err();
+        assert!(error.to_string().contains("api_files"), "{error:#}");
+
+        // API edit permissions are still enforced in project-scope mode.
+        hub.api_files.clear();
+        let read_only = ParallelCoding {
+            lead: coding_api_profile("lead", true),
+            workers: vec![coding_api_profile("worker", false)],
+        };
+        let error = validate_parallel_coding(&hub, plan, Some(&read_only)).unwrap_err();
+        assert!(error.to_string().contains("edits"), "{error:#}");
     }
 
     #[tokio::test]

@@ -2,6 +2,8 @@
 // previews the exact payload through /api/api-files, and the server pins each
 // file hash when the session is submitted. Changing the selection requires a
 // fresh preview so stale content can never be sent silently.
+// Parallel coding uses automatic project scope (project_scope) instead: it
+// never shows checkboxes or a preview gate in this mode.
 let apiFilesState = {
   workspace: '',
   paths: [],
@@ -58,8 +60,9 @@ function apiFilesCurrentProfile() {
   return typeof profile === 'function' ? profile(lead.value) : null;
 }
 
-// Parallel coding shares approved files across CLI and API participants, so
-// the selector is active even when the lead is a local CLI agent.
+// Parallel coding uses automatic project scope, so manual file selection is
+// disabled only while that mode is active. Regular API workflows keep the
+// existing digest-based selection and preview flow.
 function apiFilesParallelCodingActive() {
   return typeof isParallelCodingActive === 'function' && isParallelCodingActive();
 }
@@ -67,24 +70,13 @@ function apiFilesParallelCodingActive() {
 function apiFilesActive() {
   if (typeof config === 'undefined' || !config) return false;
   if (typeof el !== 'function') return false;
-  if (apiFilesParallelCodingActive()) return true;
+  if (apiFilesParallelCodingActive()) return false;
   const suite = el('suite')?.value || '';
   return !!suite && isApiProfile(apiFilesCurrentProfile());
 }
 
 function apiFilesIssueCode() {
   if (!apiFilesActive()) return '';
-  if (apiFilesParallelCodingActive()) {
-    const paths = Array.isArray(apiFilesState.paths) ? apiFilesState.paths : [];
-    if (!paths.length) return 'api_files_none';
-    const previews = Array.isArray(apiFilesState.previews) ? apiFilesState.previews : [];
-    if (
-      !previews.length ||
-      apiFilesState.previewKey !== apiFilesKey(apiFilesState.workspace, paths)
-    )
-      return 'api_files_preview';
-    return '';
-  }
   return apiFilesIssue(apiFilesCurrentProfile(), apiFilesState);
 }
 
@@ -169,30 +161,18 @@ function invalidateApiPreview(noticeKey = '') {
 }
 
 function apiFilesPayloadCurrent() {
-  if (apiFilesParallelCodingActive()) {
-    const paths = Array.isArray(apiFilesState.paths) ? apiFilesState.paths : [];
-    const previews = Array.isArray(apiFilesState.previews) ? apiFilesState.previews : [];
-    if (!paths.length || !previews.length) return [];
-    if (apiFilesState.previewKey !== apiFilesKey(apiFilesState.workspace, paths)) return [];
-    return apiFilesPayload(previews);
-  }
+  // Parallel coding sends project_scope instead of an approved file payload.
+  if (apiFilesParallelCodingActive()) return [];
   const current = apiFilesCurrentProfile();
   if (apiFilesIssue(current, apiFilesState)) return [];
   return apiFilesPayload(apiFilesState.previews);
 }
 
 function apiFilesSendConfirmation() {
+  // Parallel coding scope confirmation comes from the parallel consent model.
+  if (apiFilesParallelCodingActive()) return '';
   const previews = apiFilesState.previews;
   const bytes = previews.reduce((sum, file) => sum + apiByteLength(file.content), 0);
-  if (apiFilesParallelCodingActive()) {
-    return format(
-      'Send this task and {n} approved file(s) ({bytes} bytes) to the parallel team? Workers edit approved files in separate isolated worktrees and the lead merges the results. Project files stay unchanged until verification passes and you apply the patch.',
-      {
-        n: previews.length,
-        bytes: bytes.toLocaleString(document.documentElement.lang),
-      },
-    );
-  }
   const current = apiFilesCurrentProfile();
   const dest = apiDestination(current, typeof apiConnections !== 'undefined' ? apiConnections : []);
   return format(
@@ -318,26 +298,19 @@ function renderApiFilesPanel() {
   }
   box.hidden = false;
   const bodyProfile = apiFilesCurrentProfile();
-  if (!config || (!bodyProfile && !apiFilesParallelCodingActive())) return;
-  const coding = apiFilesParallelCodingActive();
+  if (!config || !bodyProfile) return;
   const listScroll = box.querySelector('.apiFileList')?.scrollTop;
   if (typeof listScroll === 'number') apiFilesState.scrollTop = listScroll;
   box.replaceChildren();
   const head = node('div', '', 'apiFilesHead', box);
   const title = node('div', '', '', head);
-  let titleLabel = t('Files the API agent may edit');
-  let noteLabel = t(
+  const titleLabel = t('Files the API agent may edit');
+  const noteLabel = t(
     'Only checked files are sent with the task. Keep secrets and protected test files unchecked. The API agent proposes candidate patches; project files stay unchanged until you apply them.',
   );
-  if (coding) {
-    titleLabel = t('Files the parallel team may edit');
-    noteLabel = t(
-      'Checked files are shared with every participant. Only these files may be changed in each isolated worktree; the lead merges changes before verification. Project files stay unchanged until you apply the patch.',
-    );
-  }
   node('strong', titleLabel, '', title);
   node('div', noteLabel, 'meta apiFilesNote', title);
-  if (!coding && bodyProfile.allow_edits !== true) {
+  if (bodyProfile.allow_edits !== true) {
     const warning = node('div', '', 'apiFilesBlocked', box);
     warning.setAttribute('role', 'alert');
     node('strong', t('Read-only API agent'), '', warning);

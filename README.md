@@ -74,11 +74,13 @@ Follow the overlapping timelines in chat or open **Activity → Execution trace*
 
 ### Parallel coding
 
-In a trusted Git project with a commit, choose **New task → Parallel coding**. Select a lead, 2–8 workers and a verification suite. Preview the existing text files the team may change. Every participant receives the approved contents, so check the destinations before sending. Each custom API profile needs file editing enabled.
+In a trusted Git project with a commit, choose **New task → Parallel coding**. Select a lead and 2–8 workers, check the verification suite and describe the behavior you want. Each custom API profile needs file editing enabled. You can leave file selection and task assignment to the team.
 
-The lead assigns one change per worker. Navo applies each worker's structured edits in a separate detached Git worktree populated with the approved files. It merges the changes in selection order using the same starting content. If a three-way merge conflicts, the lead receives the base and both versions and proposes a resolution. Follow each worker, merge and conflict in the run trace.
+Review the selected providers before sending. Project access shares filtered relative paths, short excerpts from root manifests and the README, and the source files each model selects from an isolated Git snapshot. The index is limited to 1,500 paths or 40 KiB, whichever comes first. Each participant can select up to 16 files totaling 1 MiB. Keep secrets out of project files and only use providers you trust with the code. Commit local changes first if the team needs to see them.
 
-Review the combined diff and test results before choosing **Apply**. Invalid edits, unresolved conflicts or failed verification block automatic acceptance. The team cannot create or rename files in this mode. Verification runs project code locally, so only use repositories and test commands you trust.
+The lead inspects the project and assigns one subtask per worker, including any shared module interfaces. Workers independently select files, propose edits and create new source or test files in separate detached Git worktrees. Navo merges their changes in selection order. If a three-way merge conflicts, the lead receives the base and both versions and proposes a resolution. The lead then checks the merged code for integration errors and can correct the changed files before verification. Large changes are excerpted for review. Follow each worker, merge and conflict in the run trace.
+
+Review the combined diff, including new files, and test results before choosing **Apply**. Invalid edits, unresolved conflicts or failed verification block acceptance. Verification runs project code locally, so only use repositories and test commands you trust.
 
 ### Custom API agents
 

@@ -134,6 +134,9 @@ pub struct HubConfig {
     pub data_dir: PathBuf,
     /// Approved files an API implementer may patch during this run.
     pub api_files: Vec<crate::delivery::api_patch::ApprovedFile>,
+    /// Explicit authorization for parallel coding to read the filtered tracked
+    /// project snapshot and edit or create safe source and test files.
+    pub project_scope: bool,
     /// Pinned connection revisions validated for this run, keyed by connection id.
     pub connection_revisions: HashMap<String, u64>,
 }
@@ -166,6 +169,7 @@ impl HubConfig {
             api_profiles: HashMap::new(),
             data_dir,
             api_files: Vec::new(),
+            project_scope: false,
             connection_revisions: HashMap::new(),
         }
     }

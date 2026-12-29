@@ -568,29 +568,15 @@ function sessionRequest(text) {
     };
     if (coding) {
       // Parallel coding always runs a verified, isolated delivery with no
-      // repair attempts. Approved files are required even when every
-      // participant is a local CLI agent.
+      // repair attempts. Automatic project scope grants access to safe tracked
+      // files in the isolated candidate without a manual list of approved files.
       const suite = el('suite').value;
       if (!suite) throw Error(t('Select Verify to run parallel coding.'));
       const planProblem = typeof planIssue === 'function' ? planIssue() : '';
       if (planProblem) throw Error(planProblem);
-      const files = typeof apiFilesPayloadCurrent === 'function' ? apiFilesPayloadCurrent() : [];
-      if (!files.length) {
-        const code =
-          typeof apiFilesIssueCode === 'function'
-            ? apiFilesIssueCode() || 'api_files_preview'
-            : 'api_files_preview';
-        throw Error(
-          t(
-            typeof apiFilesIssueMessage === 'function'
-              ? apiFilesIssueMessage(code)
-              : 'Preview the exact file text before sending.',
-          ),
-        );
-      }
       const limits = typeof readPlanLimits === 'function' ? readPlanLimits() : null;
       request.delivery = { suite, repairs: 0 };
-      request.api_files = files;
+      request.project_scope = true;
       if (typeof sessionRequestExtras === 'function') {
         Object.assign(
           request,

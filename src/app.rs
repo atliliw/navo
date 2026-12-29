@@ -634,6 +634,12 @@ pub struct CreateSessionRequest {
     /// Approved file selections for an isolated API implementer.
     #[serde(default)]
     pub api_files: Option<Vec<ApiFileRef>>,
+    /// Explicitly authorize parallel coding to inspect the filtered tracked
+    /// project snapshot and edit or create safe source and test files instead
+    /// of sending digest-pinned api_files. Only valid for isolated parallel
+    /// coding with repairs 0 and no api_files.
+    #[serde(default)]
+    pub project_scope: bool,
     /// Exact connection revisions pinned by the client for API agents.
     #[serde(default)]
     pub connection_revisions: Option<HashMap<String, u64>>,
@@ -677,8 +683,9 @@ fn validate_parallel_worker_ids(ids: &[String]) -> Result<(), String> {
 /// Without a delivery plan parallel chat is read-only analysis. With a
 /// non-check delivery plan the same roster performs parallel coding inside an
 /// isolated verified candidate. Coding requires an isolated task, zero repair
-/// attempts, approved files for every participant, no reviewer, no workflow
-/// and no handoff or candidate continuation.
+/// attempts, no reviewer, no workflow and no handoff or candidate continuation.
+/// Participants either use digest-pinned api_files (legacy manual protocol) or
+/// explicitly opt into project_scope instead of api_files (P1-07).
 fn validate_parallel_options(
     request: &CreateSessionRequest,
     default_peer_review: bool,
@@ -709,8 +716,15 @@ fn validate_parallel_options(
     if request.lead_agent.is_some() {
         return Err("Omit lead_agent when selecting parallel participants with profile_id".into());
     }
+    let has_api_files = request
+        .api_files
+        .as_ref()
+        .is_some_and(|files| !files.is_empty());
     match request.delivery {
         None => {
+            if request.project_scope {
+                return Err("Parallel chat does not support project_scope".into());
+            }
             if request.isolate {
                 return Err("Parallel chat cannot run in an isolated delivery workspace".into());
             }
@@ -720,16 +734,15 @@ fn validate_parallel_options(
             if request.new_baseline {
                 return Err("Parallel chat does not use test baselines".into());
             }
-            if request
-                .api_files
-                .as_ref()
-                .is_some_and(|files| !files.is_empty())
-            {
+            if has_api_files {
                 return Err("Parallel chat cannot include api_files".into());
             }
             Ok(())
         }
         Some(plan) if plan.check_only => {
+            if request.project_scope {
+                return Err("Parallel project_scope requires a verified delivery".into());
+            }
             Err("Parallel coding does not support local test runs".into())
         }
         Some(plan) => {
@@ -744,11 +757,13 @@ fn validate_parallel_options(
                     "Parallel coding does not support handoff or candidate continuation".into(),
                 );
             }
-            if request
-                .api_files
-                .as_ref()
-                .is_none_or(|files| files.is_empty())
-            {
+            if request.project_scope {
+                if has_api_files {
+                    return Err("Parallel project_scope cannot include api_files".into());
+                }
+                return Ok(());
+            }
+            if !has_api_files {
                 return Err(
                     "Parallel coding requires approved api_files for every participant".into(),
                 );
@@ -1280,6 +1295,13 @@ async fn create_session(
     }
     let parallel_requested = request.parallel_ids.is_some();
     let parallel_coding = parallel_requested && plan.is_some_and(|p| !p.check_only);
+    let project_scope = request.project_scope;
+    if project_scope && !parallel_coding {
+        // Project-scope edits are only exposed to isolated parallel coding.
+        return Err(ApiError::bad_request(
+            "project_scope requires isolated parallel coding",
+        ));
+    }
     let parallel_ids = request.parallel_ids.take().unwrap_or_default();
     let check_only = plan.is_some_and(|p| p.check_only);
     if check_only
@@ -1426,15 +1448,21 @@ async fn create_session(
                 .is_some_and(|reviewer| reviewer.engine == "api")
     }) || parallel_workers.iter().any(|worker| worker.engine == "api");
     let api_edits = if parallel_coding {
-        // Parallel coding stages the same digest-pinned file selection for
-        // every participant, including local CLI profiles.
-        if api_files_requested.is_empty() {
-            return Err(ApiError::bad_request(
-                "Parallel coding requires approved api_files for every participant",
-            ));
+        if project_scope {
+            // Project-scope parallel coding builds a filtered manifest from the
+            // isolated candidate instead of using digest-pinned api_files.
+            false
+        } else {
+            // Legacy parallel coding stages the same digest-pinned file
+            // selection for every participant, including local CLI profiles.
+            if api_files_requested.is_empty() {
+                return Err(ApiError::bad_request(
+                    "Parallel coding requires approved api_files for every participant",
+                ));
+            }
+            approve_selected_files(&project, &api_files_requested)?;
+            true
         }
-        approve_selected_files(&project, &api_files_requested)?;
-        true
     } else {
         match api_lead {
             Some(lead) if plan.is_some_and(|p| !p.check_only) => {
@@ -1596,6 +1624,7 @@ async fn create_session(
     hub.workspace = project;
     hub.data_dir = data_dir.clone();
     hub.api_files.clear();
+    hub.project_scope = project_scope;
     hub.connection_revisions = validated_revisions;
     let parallel_lead = if parallel_requested {
         assignment.as_ref().map(|a| a.lead.clone())
@@ -1769,6 +1798,7 @@ async fn create_session(
                     }
                     let execution_root = prepared.execution;
                     execution_hub.workspace = execution_root.clone();
+                    execution_hub.project_scope = project_scope;
                     // Selected files are re-approved from the prepared candidate
                     // worktree and must match the previewed digests. Parallel
                     // coding stages the same selection for CLI and API profiles.
@@ -2294,6 +2324,7 @@ mod tests {
             resume_candidate: false,
             new_baseline: false,
             api_files: None,
+            project_scope: false,
             connection_revisions: None,
             parallel_ids: Some(workers.iter().map(|id| (*id).to_owned()).collect()),
         }
@@ -2433,6 +2464,85 @@ mod tests {
             mutate(&mut request);
             assert!(validate_parallel_options(&request, false).is_err());
         }
+    }
+
+    #[test]
+    fn parallel_coding_project_scope_replaces_api_files_only_for_isolated_coding() {
+        let mut request = parallel_coding_request();
+        request.api_files = None;
+        request.project_scope = true;
+        assert!(validate_parallel_options(&request, true).is_ok());
+
+        // An explicitly empty api_files list is the same as no selection.
+        let mut request = parallel_coding_request();
+        request.api_files = Some(Vec::new());
+        request.project_scope = true;
+        assert!(validate_parallel_options(&request, true).is_ok());
+
+        // project_scope and digest-pinned approvals are mutually exclusive.
+        let mut request = parallel_coding_request();
+        request.project_scope = true;
+        assert!(validate_parallel_options(&request, true)
+            .unwrap_err()
+            .contains("api_files"));
+
+        // Project scope never relaxes isolation, repair, reviewer or handoff rules.
+        let mut request = parallel_coding_request();
+        request.api_files = None;
+        request.project_scope = true;
+        request.isolate = false;
+        assert!(validate_parallel_options(&request, true)
+            .unwrap_err()
+            .contains("isolated"));
+        let mut request = parallel_coding_request();
+        request.api_files = None;
+        request.project_scope = true;
+        request.delivery = Some(crate::delivery::Plan {
+            suite: crate::delivery::Suite::Node,
+            repairs: 1,
+            check_only: false,
+        });
+        assert!(validate_parallel_options(&request, true)
+            .unwrap_err()
+            .contains("repairs"));
+        let mut request = parallel_coding_request();
+        request.api_files = None;
+        request.project_scope = true;
+        request.reviewer_id = Some("a".into());
+        assert!(validate_parallel_options(&request, true).is_err());
+        let mut request = parallel_coding_request();
+        request.api_files = None;
+        request.project_scope = true;
+        request.parent_id = Some("parent".into());
+        assert!(validate_parallel_options(&request, true).is_err());
+
+        // Project scope is only available to isolated parallel coding.
+        let mut request = parallel_coding_request();
+        request.api_files = None;
+        request.project_scope = true;
+        request.delivery = Some(crate::delivery::Plan {
+            suite: crate::delivery::Suite::Node,
+            repairs: 0,
+            check_only: true,
+        });
+        assert!(validate_parallel_options(&request, true)
+            .unwrap_err()
+            .contains("project_scope"));
+        let mut request = parallel_request(Some("lead"), &["a", "b"]);
+        request.project_scope = true;
+        assert!(validate_parallel_options(&request, true)
+            .unwrap_err()
+            .contains("project_scope"));
+    }
+
+    #[test]
+    fn project_scope_defaults_to_false_for_requests_and_hub_configuration() {
+        let request: CreateSessionRequest = serde_json::from_value(serde_json::json!({
+            "task": "Implement the change"
+        }))
+        .unwrap();
+        assert!(!request.project_scope);
+        assert!(!HubConfig::new(".").project_scope);
     }
 
     #[test]
