@@ -305,7 +305,7 @@
                   <div class="parallelScopeNotice" id="parallelScopeNotice" role="note" hidden>
                     <strong data-t="Automatic project scope"></strong>
                     <span
-                      data-t="Navo uses the isolated snapshot. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and model-selected source contents with the selected team, without absolute paths. The lead analyzes the filtered manifest and splits the task; each worker independently chooses reads, then edits or creates safe source and test files in its own worktree. No shell tools. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply."
+                      data-t="Navo uses the isolated snapshot. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and file snippets with the selected team, without absolute paths. Each project-scope lead and worker independently uses iterative search and read requests inside its current budget scope and can search beyond the initial manifest; search results and opened file snippets are shared with the team. No shell tools. The lead analyzes the filtered manifest and splits the task; each worker then edits or creates safe source and test files in its own worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply."
                     ></span>
                   </div>
                   <div class="parallelWorkersHead">
@@ -332,7 +332,7 @@
                     ></span>
                     <span
                       id="parallelCodingNote"
-                      data-t="No approved-file checkboxes: each worker reads from a filtered manifest of safe tracked files and edits or creates safe source and test files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs are off."
+                      data-t="No approved-file checkboxes: each participant independently uses iterative search and read requests on safe tracked files inside its current budget scope, beyond the initial manifest, and snippets from opened files are shared with the team. Each worker edits or creates safe source and test files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs are off."
                       hidden
                     ></span>
                   </div>

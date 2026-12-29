@@ -482,10 +482,10 @@ test('parallel markup exposes the third mode, chips and context-only flow', () =
     'Verify before apply',
     'Review, apply and undo',
     'Automatic project scope',
-    'Navo uses the isolated snapshot. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and model-selected source contents with the selected team, without absolute paths. The lead analyzes the filtered manifest and splits the task; each worker independently chooses reads, then edits or creates safe source and test files in its own worktree. No shell tools. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply.',
+    'Navo uses the isolated snapshot. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and file snippets with the selected team, without absolute paths. Each project-scope lead and worker independently uses iterative search and read requests inside its current budget scope and can search beyond the initial manifest; search results and opened file snippets are shared with the team. No shell tools. The lead analyzes the filtered manifest and splits the task; each worker then edits or creates safe source and test files in its own worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply.',
     'Workers (2–8)',
     'Context only: agents analyze the supplied task and references. No agent can read or change project files.',
-    'No approved-file checkboxes: each worker reads from a filtered manifest of safe tracked files and edits or creates safe source and test files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs are off.',
+    'No approved-file checkboxes: each participant independently uses iterative search and read requests on safe tracked files inside its current budget scope, beyond the initial manifest, and snippets from opened files are shared with the team. Each worker edits or creates safe source and test files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs are off.',
   ]) {
     assert.ok(html.includes('data-t="' + label + '"'), label);
   }
@@ -1197,7 +1197,7 @@ test('parallel coding mode is switchable, explains worktrees and keeps ordinary 
   assert.equal(nodes.isolate.checked, true);
   assert.ok(nodes.composer.classList.contains('parallel-active'));
   assert.ok(nodes.composer.classList.contains('parallel-coding-active'));
-  assert.match(lib.parallelTeamSummary(), /filtered project manifest/);
+  assert.match(lib.parallelTeamSummary(), /searches and reads project files/);
   assert.match(lib.parallelTeamSummary(), /edit or create safe files/);
   assert.match(lib.parallelTeamIssue(), /Select Verify to run parallel coding/);
 
@@ -1241,7 +1241,11 @@ test('parallel coding consent mentions approved files and worktrees; read-only c
   assert.match(text, /automatic project discovery/i);
   assert.match(text, /filtered tracked relative paths/i);
   assert.match(text, /project metadata excerpts/i);
-  assert.match(text, /model-selected source contents/i);
+  assert.match(text, /file snippets/i);
+  assert.match(text, /iterative search and read requests/i);
+  assert.match(text, /current budget scope/i);
+  assert.match(text, /search beyond the initial manifest/i);
+  assert.match(text, /opened file snippets are shared/i);
   assert.match(text, /selected team/i);
   assert.match(text, /no absolute paths/i);
   assert.match(text, /No participant has shell tools/);
@@ -1769,7 +1773,7 @@ test('suite changes refresh parallel summary and hero without losing workers or 
   assert.match(sub.textContent, /Parallel coding/);
   assert.ok(!summary.classList.contains('is-error'));
   assert.doesNotMatch(summary.textContent, /Select Verify/);
-  assert.match(summary.textContent, /filtered project manifest/);
+  assert.match(summary.textContent, /searches and reads project files/);
   assert.match(summary.textContent, /edit or create safe files/);
   assert.equal(issue.hidden, true);
 

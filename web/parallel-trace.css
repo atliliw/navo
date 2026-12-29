@@ -219,6 +219,146 @@
   color: #a8b8d4;
 }
 
+/* Compact per-agent exploration progress shown before plan lanes exist. */
+.parallelExplore {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid #ffffff12;
+  border-radius: 10px;
+  background: #ffffff04;
+}
+.parallelExploreHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #8394b4;
+  font-size: 10px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.parallelExploreLabel {
+  padding-left: 2px;
+}
+.parallelExploreList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.parallelExploreItem {
+  margin: 0;
+  padding: 0;
+  border-radius: 8px;
+}
+.parallelExploreItem[open] {
+  background: #ffffff05;
+}
+.parallelExploreRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  padding: 5px 6px;
+  list-style: none;
+  cursor: pointer;
+  border-radius: 8px;
+  transition: background 140ms ease;
+}
+.parallelExploreRow::-webkit-details-marker {
+  display: none;
+}
+.parallelExploreRow:hover {
+  background: #ffffff07;
+}
+.parallelExploreRow:focus-visible {
+  outline: 2px solid #79baffaa;
+  outline-offset: 1px;
+}
+.parallelExploreName {
+  overflow: hidden;
+  max-width: 140px;
+  color: #f1f5ff;
+  font-size: 11.5px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.parallelExploreState {
+  margin-left: 0;
+}
+.parallelExploreLatest {
+  overflow: hidden;
+  min-width: 0;
+  max-width: 280px;
+  color: #c7d2e8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.parallelExploreCounts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.parallelExploreCount {
+  padding: 1px 6px;
+  border: 1px solid #ffffff14;
+  border-radius: 999px;
+  background: #ffffff08;
+  color: #a9b8d4;
+  font-size: 9px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.parallelExploreHistory {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 150px;
+  margin: 0;
+  padding: 2px 8px 8px 14px;
+  overflow: auto;
+  list-style: none;
+}
+.parallelExploreEntry {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  color: #b6c4df;
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+.parallelExploreEntry::before {
+  content: '';
+  flex: none;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #4b5b78;
+  transform: translateY(-1px);
+}
+.parallelExploreTime {
+  flex: none;
+  color: #8394b4;
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+}
+.parallelExploreAction {
+  min-width: 0;
+  color: #cbd6ec;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
 .parallelChart {
   display: flex;
   flex-direction: column;
@@ -656,6 +796,11 @@
   border-left-color: #e5b56745;
   border-right-color: #e5b56745;
 }
+.parallelStripExplore {
+  gap: 3px;
+  border-left-color: #6fd3c73d;
+  border-right-color: #6fd3c73d;
+}
 .parallelStripGroupItem {
   display: inline-flex;
   min-width: 0;
@@ -735,6 +880,14 @@
   font-weight: 600;
   text-overflow: ellipsis;
 }
+.parallelStripAction {
+  overflow: hidden;
+  max-width: 150px;
+  color: #9ce2da;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9.5px;
+  text-overflow: ellipsis;
+}
 .parallelStripState {
   flex: none;
   color: #9aa8c3;
@@ -812,6 +965,12 @@
   }
   .parallelDetail {
     padding-left: 22px;
+  }
+  .parallelExploreLatest {
+    max-width: 100%;
+  }
+  .parallelExploreCounts {
+    margin-left: 0;
   }
   .parallelStripInner {
     width: calc(100% - 24px);

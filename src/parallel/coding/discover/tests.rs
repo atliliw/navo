@@ -1,4 +1,5 @@
-//! Focused unit tests for the filtered project index and read parser.
+//! Focused unit tests for the filtered project index, exploration prompt and
+//! final working-set selection.
 
 use super::*;
 
@@ -43,6 +44,19 @@ fn write_file(root: &Path, relative: &str, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
+fn test_profile() -> Profile {
+    Profile {
+        id: "lead".into(),
+        name: "Lead".into(),
+        engine: "claude".into(),
+        model: "test-model".into(),
+        instructions: "Follow project conventions.".into(),
+        enabled: true,
+        connection_id: String::new(),
+        allow_edits: true,
+    }
+}
+
 #[test]
 fn index_excludes_secret_unsafe_binary_and_oversized_paths() {
     let repo = tempfile::tempdir().unwrap();
@@ -84,9 +98,13 @@ fn index_excludes_secret_unsafe_binary_and_oversized_paths() {
             "manifest must not contain {excluded}: {manifest}"
         );
     }
-    assert_eq!(index.entries, vec!["src/good.js".to_string()]);
-    assert!(index.by_path.contains_key("src/good.js"));
-    assert!(!index.by_path.contains_key("src/leak.js"));
+    assert!(index.catalog.contains("src/good.js"));
+    for excluded in [".env", "src/private.pem", "node_modules/pkg/index.js"] {
+        assert!(
+            !index.catalog.contains(excluded),
+            "catalog must not contain unsafe path {excluded}"
+        );
+    }
     assert!(manifest.len() <= MAX_MANIFEST_BYTES);
 }
 
@@ -116,17 +134,25 @@ fn index_ranks_task_relevant_paths_deterministically() {
 }
 
 #[test]
-fn index_bounds_manifest_path_count_and_bytes() {
+fn index_bounds_manifest_sample_and_keeps_full_catalog() {
     let repo = tempfile::tempdir().unwrap();
     init_repo(repo.path());
-    for number in 0..(MAX_INDEX_PATHS + 5) {
+    let total = MAX_INDEX_PATHS + 5;
+    for number in 0..total {
         write_file(repo.path(), &format!("a/{number:04}.js"), b"x\n");
     }
     add_all(repo.path());
     let index = Index::build(repo.path(), "no matching tokens").unwrap();
-    assert_eq!(index.entries.len(), MAX_INDEX_PATHS);
-    assert!(index.manifest().len() <= MAX_MANIFEST_BYTES);
-    assert_eq!(index.manifest().matches("- a/").count(), MAX_INDEX_PATHS);
+    let manifest = index.manifest();
+    let entries = manifest.matches("- a/").count();
+    assert!(entries > 0);
+    assert!(entries <= MAX_INDEX_PATHS);
+    assert!(entries < total);
+    assert!(manifest.len() <= MAX_MANIFEST_BYTES - MAX_METADATA_TOTAL_BYTES);
+    let last = format!("a/{:04}.js", total - 1);
+    assert!(!manifest.contains(&last));
+    assert!(index.catalog.contains("a/0000.js"));
+    assert!(index.catalog.contains(&last));
 
     let long_repo = tempfile::tempdir().unwrap();
     init_repo(long_repo.path());
@@ -136,9 +162,14 @@ fn index_bounds_manifest_path_count_and_bytes() {
     }
     add_all(long_repo.path());
     let long_index = Index::build(long_repo.path(), "no matching tokens").unwrap();
-    assert!(long_index.manifest().len() <= MAX_MANIFEST_BYTES);
-    assert!(long_index.entries.len() < 400);
-    assert!(!long_index.entries.is_empty());
+    let long_manifest = long_index.manifest();
+    let long_entries = long_manifest.matches("- src/").count();
+    assert!(long_entries > 0);
+    assert!(long_entries < 400);
+    assert!(long_manifest.len() <= MAX_MANIFEST_BYTES - MAX_METADATA_TOTAL_BYTES);
+    let last_name = format!("src/file_0399_{}.js", "x".repeat(80));
+    assert!(!long_manifest.contains(&last_name));
+    assert!(long_index.catalog.contains(&last_name));
 }
 
 #[test]
@@ -183,63 +214,161 @@ fn index_includes_bounded_read_only_metadata_and_skips_unsafe_metadata() {
             "metadata should be tracked as read-only: {read_only}"
         );
         assert!(
-            !index.by_path.contains_key(read_only),
-            "metadata must not be selectable: {read_only}"
+            !index.catalog.contains(read_only),
+            "metadata must not be searchable as a source file: {read_only}"
         );
     }
+    assert!(index.catalog.contains("src/app.js"));
     assert!(manifest.len() <= MAX_MANIFEST_BYTES);
 }
 
 #[test]
-fn parse_read_selection_accepts_fenced_and_prose_json_and_dedupes() {
-    assert_eq!(
-        parse_read_selection(r#"{"read":["src/a.js","src/a.js"," src/b.js "]}"#).unwrap(),
-        vec!["src/a.js".to_string(), "src/b.js".to_string()]
+fn select_prompt_instructs_iterative_search_open_finish_without_legacy_read() {
+    let profile = test_profile();
+    let manifest = "Available project files (path and size in bytes):\n- src/a.js (10 bytes)\n";
+    let prompt = select_prompt(&profile, "raise both values", manifest);
+    assert!(prompt.contains("selecting project files"), "{prompt}");
+    assert!(prompt.contains("raise both values"), "{prompt}");
+    assert!(prompt.contains(manifest.trim()), "{prompt}");
+    assert!(prompt.contains("Follow project conventions."), "{prompt}");
+    assert!(prompt.contains("\"search\""), "{prompt}");
+    assert!(prompt.contains("\"open\""), "{prompt}");
+    assert!(prompt.contains("\"finish\""), "{prompt}");
+    assert!(
+        prompt.contains("search first, then open the related files, then finish"),
+        "{prompt}"
     );
-    assert_eq!(
-        parse_read_selection("```json\n{\"read\":[\"src/a.js\"]}\n```").unwrap(),
-        vec!["src/a.js".to_string()]
-    );
-    assert_eq!(
-        parse_read_selection("Here is the selection:\n{\"read\":[\"src/c.js\"]}\nThanks").unwrap(),
-        vec!["src/c.js".to_string()]
-    );
-    assert_eq!(
-        parse_read_selection("{\"read\":[]}").unwrap(),
-        Vec::<String>::new()
+    assert!(
+        !prompt.contains("\"read\""),
+        "new prompt must not show the legacy read action: {prompt}"
     );
 }
 
 #[test]
-fn parse_read_selection_rejects_invalid_and_unbounded_responses() {
-    for raw in [
-        "",
-        "not json",
-        "[]",
-        "{}",
-        r#"{"read":"src/a.js"}"#,
-        r#"{"read":[1]}"#,
-        r#"{"read":[""]}"#,
-        r#"{"read":["a\u0000b"]}"#,
+fn finish_selects_up_to_api_limit_without_sixteen_file_cap() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let paths: Vec<String> = (0..33)
+        .map(|number| format!("src/file_{number:02}.js"))
+        .collect();
+    for (number, path) in paths.iter().enumerate() {
+        write_file(
+            repo.path(),
+            path,
+            format!("export const value{number} = {number};\n").as_bytes(),
+        );
+    }
+    add_all(repo.path());
+    let index = Index::build(repo.path(), "list values").unwrap();
+
+    let twenty = index.finish(repo.path(), paths[..20].to_vec()).unwrap();
+    assert_eq!(twenty.len(), 20);
+    assert_eq!(twenty[19].path, "src/file_19.js");
+
+    let thirty_two = index.finish(repo.path(), paths[..32].to_vec()).unwrap();
+    assert_eq!(thirty_two.len(), 32);
+
+    let error = index.finish(repo.path(), paths.clone()).unwrap_err();
+    assert!(
+        error.to_string().contains("33") || error.to_string().contains("32"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn finish_accepts_catalog_paths_beyond_manifest_sample() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    for number in 0..180 {
+        let name = format!("src/module_{number:03}_{}.js", "x".repeat(60));
+        write_file(
+            repo.path(),
+            &name,
+            format!("export const value = {number};\n").as_bytes(),
+        );
+    }
+    add_all(repo.path());
+    let index = Index::build(repo.path(), "no matching tokens").unwrap();
+
+    let last = format!("src/module_179_{}.js", "x".repeat(60));
+    let manifest = index.manifest();
+    assert!(!manifest.contains(&last), "sample should omit late paths");
+    assert!(index.catalog.contains(&last));
+    let approved = index.finish(repo.path(), vec![last.clone()]).unwrap();
+    assert_eq!(approved.len(), 1);
+    assert_eq!(approved[0].path, last);
+    assert_eq!(approved[0].content, "export const value = 179;\n");
+
+    // Untracked files are rejected even when they exist on disk.
+    write_file(
+        repo.path(),
+        "src/untracked.js",
+        b"export const extra = 1;\n",
+    );
+    let error = index
+        .finish(repo.path(), vec!["src/untracked.js".to_string()])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("not in the project catalog"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn finish_handles_metadata_and_rejects_invalid_or_unsafe_selections() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    write_file(repo.path(), "package.json", b"{\"name\":\"demo\"}\n");
+    write_file(repo.path(), "src/a.js", b"export const a = 1;\n");
+    write_file(repo.path(), "src/binary.js", &[0u8, 1, 2, 255]);
+    write_file(
+        repo.path(),
+        "src/leak.js",
+        b"const api_key = \"sk-secretvalue1234567890\";\n",
+    );
+    add_all(repo.path());
+    let index = Index::build(repo.path(), "update app").unwrap();
+
+    // Read-only metadata paths are ignored rather than selected for editing.
+    assert!(index
+        .finish(repo.path(), vec!["package.json".to_string()])
+        .unwrap()
+        .is_empty());
+    let approved = index
+        .finish(
+            repo.path(),
+            vec!["package.json".to_string(), "src/a.js".to_string()],
+        )
+        .unwrap();
+    assert_eq!(approved.len(), 1);
+    assert_eq!(approved[0].path, "src/a.js");
+    assert!(index.finish(repo.path(), Vec::new()).unwrap().is_empty());
+
+    let long_path = format!("src/{}.js", "a".repeat(MAX_SELECTION_PATH_BYTES));
+    for bad in [
+        String::new(),
+        "src/bad\u{0000}.js".to_string(),
+        "/abs/src/a.js".to_string(),
+        "src\\a.js".to_string(),
+        "./src/a.js".to_string(),
+        long_path,
+        "src/missing.js".to_string(),
     ] {
-        assert!(parse_read_selection(raw).is_err(), "should reject: {raw}");
+        assert!(
+            index.finish(repo.path(), vec![bad.clone()]).is_err(),
+            "should reject invalid path: {bad}"
+        );
     }
 
-    let too_many = serde_json::json!({
-        "read": (0..=MAX_SELECTED_FILES)
-            .map(|number| format!("src/file_{number}.js"))
-            .collect::<Vec<_>>()
-    })
-    .to_string();
-    assert!(parse_read_selection(&too_many).is_err());
-
-    let long_path = "a".repeat(MAX_SELECTION_PATH_BYTES + 1);
-    let too_long = serde_json::json!({"read": [long_path]}).to_string();
-    assert!(parse_read_selection(&too_long).is_err());
-
-    let oversized = format!(
-        "{{\"read\":[]}}{}",
-        " ".repeat(MAX_SELECTION_RESPONSE_BYTES)
-    );
-    assert!(parse_read_selection(&oversized).is_err());
+    // Catalog membership is path-based; content approval still rejects
+    // binary and credential-looking files.
+    for unsafe_path in ["src/binary.js", "src/leak.js"] {
+        assert!(index.catalog.contains(unsafe_path));
+        assert!(
+            index
+                .finish(repo.path(), vec![unsafe_path.to_string()])
+                .is_err(),
+            "should reject unsafe content: {unsafe_path}"
+        );
+    }
 }

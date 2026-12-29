@@ -100,9 +100,59 @@
     if (phase === 'merge') return typeof t === 'function' ? t('Merge') || 'Merge' : 'Merge';
     if (phase === 'conflict')
       return typeof t === 'function' ? t('Conflict') || 'Conflict' : 'Conflict';
+    if (phase === 'explore') return typeof t === 'function' ? t('Explore') || 'Explore' : 'Explore';
     if (phase === 'synthesis')
       return typeof t === 'function' ? t('Synthesis') || 'Synthesis' : 'Synthesis';
     return detailOf(phase);
+  }
+
+  // Parse a compact exploration progress task. Only action metadata is kept,
+  // never file contents, so the rendered history stays code-free.
+  function parseExploreTask(task) {
+    const raw = detailOf(task);
+    if (!raw) return null;
+    let match = /^search\s+(\d+)$/i.exec(raw);
+    if (match) {
+      const count = Number(match[1]);
+      return { kind: 'search', task: raw, count, hits: count };
+    }
+    match = /^finish\s+(\d+)$/i.exec(raw);
+    if (match) return { kind: 'finish', task: raw, count: Number(match[1]) };
+    match = /^open\s+(.+?)(?::(\d+)-(\d+))?$/i.exec(raw);
+    if (match && detailOf(match[1])) {
+      return {
+        kind: 'open',
+        task: raw,
+        path: detailOf(match[1]),
+        startLine: match[2] === undefined ? null : Number(match[2]),
+        endLine: match[3] === undefined ? null : Number(match[3]),
+      };
+    }
+    return { kind: 'action', task: raw };
+  }
+
+  function newExploreGroup(key, agent, order) {
+    return {
+      key,
+      id: agent,
+      name: '',
+      phase: 'explore',
+      state: 'running',
+      task: '',
+      turn: null,
+      actions: [],
+      counts: { actions: 0, searches: 0, hits: 0, opens: 0, files: 0, finish: null },
+      fileSet: new Set(),
+      latest: null,
+      hasFinish: false,
+      order,
+      eventCount: 0,
+      startedAtMs: null,
+      endedAtMs: null,
+      effectiveEndMs: null,
+      elapsedMs: null,
+      elapsed: '',
+    };
   }
 
   function isParallelRecord(record) {
@@ -257,6 +307,8 @@
       'lead';
     const entries = [];
     const byKey = new Map();
+    const explorations = [];
+    const exploreByAgent = new Map();
     let earliest = null;
     let latest = null;
     let order = 0;
@@ -265,6 +317,53 @@
       if (!raw || typeof raw !== 'object' || lower(raw.type) !== 'parallel') continue;
       const phase = lower(raw.phase);
       const state = lower(raw.state);
+      if (phase === 'explore') {
+        // Exploration progress is grouped per agent as compact actions and never
+        // becomes worker/merge lanes or reads turn output snippets.
+        if (!SIDES.includes(state)) continue;
+        const parsed = parseExploreTask(raw.task);
+        if (!parsed) continue;
+        const agent = detailOf(raw.agent) || leadFallback;
+        const turn = numberOf(raw.turn);
+        const key = 'explore|' + agent;
+        let group = exploreByAgent.get(key);
+        if (!group) {
+          group = newExploreGroup(key, agent, order++);
+          exploreByAgent.set(key, group);
+          explorations.push(group);
+        }
+        const at = numberOf(raw.at_ms);
+        if (at !== null) {
+          if (earliest === null || at < earliest) earliest = at;
+          if (latest === null || at > latest) latest = at;
+          if (group.startedAtMs === null || at < group.startedAtMs) group.startedAtMs = at;
+          if (group.endedAtMs === null || at > group.endedAtMs) group.endedAtMs = at;
+        }
+        const name = detailOf(raw.name);
+        if (name) {
+          group.name = name;
+          if (!names.has(agent)) names.set(agent, name);
+        }
+        const action = { ...parsed, atMs: at, turn };
+        group.actions.push(action);
+        group.latest = action;
+        group.task = action.task;
+        group.eventCount += 1;
+        group.counts.actions += 1;
+        if (parsed.kind === 'search') {
+          group.counts.searches += 1;
+          group.counts.hits += parsed.hits || 0;
+        } else if (parsed.kind === 'open') {
+          group.counts.opens += 1;
+          group.fileSet.add(parsed.path);
+          group.counts.files = group.fileSet.size;
+        } else if (parsed.kind === 'finish') {
+          group.counts.finish = parsed.count;
+          group.hasFinish = true;
+        }
+        if (turn !== null && group.turn === null) group.turn = turn;
+        continue;
+      }
       if (!PHASES.includes(phase) || !SIDES.includes(state)) continue;
       let agent = detailOf(raw.agent);
       if (!agent) {
@@ -331,14 +430,22 @@
       }
     }
 
-    if (!entries.length) return null;
+    if (!entries.length && !explorations.length) return null;
 
     let status = lower(record.status);
     if (!Object.hasOwn(STATUS_KEYS, status)) {
-      if (entries.some((entry) => entry.state === 'failed')) status = 'failed';
-      else if (entries.some((entry) => entry.state === 'running')) status = 'running';
-      else if (entries.some((entry) => entry.state === 'queued')) status = 'queued';
-      else if (entries.every((entry) => entry.state === 'completed')) status = 'completed';
+      const hasFailed = entries.some((entry) => entry.state === 'failed');
+      const hasRunning =
+        entries.some((entry) => entry.state === 'running') ||
+        explorations.some((group) => !group.hasFinish);
+      const hasQueued = entries.some((entry) => entry.state === 'queued');
+      const allDone =
+        entries.every((entry) => entry.state === 'completed') &&
+        explorations.every((group) => group.hasFinish);
+      if (hasFailed) status = 'failed';
+      else if (hasRunning) status = 'running';
+      else if (hasQueued) status = 'queued';
+      else if (allDone) status = 'completed';
       else status = '';
     }
     const active = status === 'queued' || status === 'running';
@@ -387,6 +494,40 @@
       entry.overlapMs = 0;
     }
 
+    // Exploration groups stay independent from workflow lanes so runs remain
+    // readable before a plan exists and never invent worker or merge nodes.
+    for (const group of explorations) {
+      if (!group.name) {
+        group.name = names.get(group.id) || (group.id === leadFallback ? leadFallback : group.id);
+      }
+      if (group.hasFinish) group.state = 'completed';
+      else if (status === 'failed') group.state = 'failed';
+      else if (status === 'cancelled') group.state = 'cancelled';
+      else if (status === 'completed') group.state = 'completed';
+      else group.state = 'running';
+      let end = group.endedAtMs;
+      if (active && group.state === 'running') {
+        end = Math.max(now, group.startedAtMs ?? now);
+      } else if (
+        end === null &&
+        !active &&
+        group.startedAtMs !== null &&
+        group.state !== 'queued'
+      ) {
+        const fallback =
+          recordEndMs !== null && recordEndMs >= group.startedAtMs ? recordEndMs : latest;
+        if (fallback !== null && fallback >= group.startedAtMs) end = fallback;
+      }
+      group.effectiveEndMs = end;
+      group.elapsedMs =
+        group.startedAtMs !== null && end !== null ? Math.max(0, end - group.startedAtMs) : null;
+      group.elapsed = formatDuration(group.elapsedMs);
+      group.stateLabel = stateLabelFor(group.state);
+      group.phaseLabel = phaseLabelFor(group.phase);
+      group.latestTask = group.latest ? group.latest.task : '';
+      delete group.fileSet;
+    }
+
     const timelineStart = earliest;
     let timelineEnd = latest;
     if (active && timelineStart !== null) {
@@ -398,6 +539,12 @@
         if (entry.effectiveEndMs === null) continue;
         if (timelineEnd === null || entry.effectiveEndMs > timelineEnd) {
           timelineEnd = entry.effectiveEndMs;
+        }
+      }
+      for (const group of explorations) {
+        if (group.effectiveEndMs === null) continue;
+        if (timelineEnd === null || group.effectiveEndMs > timelineEnd) {
+          timelineEnd = group.effectiveEndMs;
         }
       }
     }
@@ -497,6 +644,7 @@
       merges,
       conflicts,
       synthesis,
+      explorations,
       entries: ordered,
       timeline: { startMs: timelineStart, endMs: timelineEnd, spanMs },
       overlap,
@@ -609,6 +757,11 @@
       workers: typeof t === 'function' ? t('Workers') || 'Workers' : 'Workers',
       merges: typeof t === 'function' ? t('Merges') || 'Merges' : 'Merges',
       conflicts: typeof t === 'function' ? t('Conflicts') || 'Conflicts' : 'Conflicts',
+      exploration: typeof t === 'function' ? t('Exploration') || 'Exploration' : 'Exploration',
+      exploreHistory:
+        typeof t === 'function'
+          ? t('Exploration history') || 'Exploration history'
+          : 'Exploration history',
       synthesis: typeof t === 'function' ? t('Synthesis') || 'Synthesis' : 'Synthesis',
       worktree: typeof t === 'function' ? t('Worktree') || 'Worktree' : 'Worktree',
       time: typeof t === 'function' ? t('Time') || 'Time' : 'Time',
@@ -627,13 +780,19 @@
   function summaryStats(model) {
     const stats = [];
     const count = model.workers.length;
-    stats.push(
-      formatLabel(
-        count === 1 ? '{n} worker' : '{n} workers',
-        { n: count },
-        count === 1 ? '{n} worker' : '{n} workers',
-      ),
-    );
+    const exploring = model.explorations ? model.explorations.length : 0;
+    if (count || !exploring) {
+      stats.push(
+        formatLabel(
+          count === 1 ? '{n} worker' : '{n} workers',
+          { n: count },
+          count === 1 ? '{n} worker' : '{n} workers',
+        ),
+      );
+    }
+    if (!count && exploring) {
+      stats.push(formatLabel('{n} exploring', { n: exploring }, '{n} exploring'));
+    }
     if (count > 1) {
       if (model.overlap.overlappingWorkers > 0) {
         const overlapping = model.overlap.overlappingWorkers;
@@ -681,6 +840,93 @@
       return base.length > 28 ? base.slice(0, 27) + '…' : base;
     }
     return entry.name || entry.id;
+  }
+
+  // Concise count chips for one agent's exploration progress.
+  function exploreCountStats(group) {
+    const stats = [];
+    const searches = group.counts.searches;
+    if (searches) {
+      stats.push(
+        formatLabel(
+          searches === 1 ? '{n} search' : '{n} searches',
+          { n: searches },
+          searches === 1 ? '{n} search' : '{n} searches',
+        ),
+      );
+    }
+    const files = group.counts.files;
+    if (files) {
+      stats.push(
+        formatLabel(
+          files === 1 ? '{n} file' : '{n} files',
+          { n: files },
+          files === 1 ? '{n} file' : '{n} files',
+        ),
+      );
+    }
+    const hits = group.counts.hits;
+    if (hits) {
+      stats.push(
+        formatLabel(
+          hits === 1 ? '{n} hit' : '{n} hits',
+          { n: hits },
+          hits === 1 ? '{n} hit' : '{n} hits',
+        ),
+      );
+    }
+    return stats;
+  }
+
+  function exploreTitle(group, model) {
+    const parts = [group.name || group.id, group.phaseLabel || phaseLabelFor('explore')];
+    if (group.latestTask) parts.push(group.latestTask);
+    for (const item of exploreCountStats(group)) parts.push(item);
+    if (group.stateLabel) parts.push(group.stateLabel);
+    if (group.elapsed) parts.push(group.elapsed);
+    return parts.filter(Boolean).join(' · ');
+  }
+
+  function buildExploreSection(model, labels, parent) {
+    if (!model.explorations || !model.explorations.length) return;
+    const section = el('div', 'parallelExplore', '', parent);
+    const head = el('div', 'parallelExploreHead', '', section);
+    el('span', 'parallelExploreLabel', labels.exploration, head);
+    const list = el('div', 'parallelExploreList', '', section);
+    for (const group of model.explorations) list.append(buildExploreItem(group));
+  }
+
+  function buildExploreItem(group) {
+    const details = el('details', 'parallelExploreItem', '');
+    details.dataset.parallelKey = group.key;
+    details.dataset.phase = 'explore';
+    details.dataset.state = group.state;
+    const summary = el('summary', 'parallelExploreRow', '', details);
+    summary.title = exploreTitle(group);
+    const dot = el('span', 'parallelAgentDot', '', summary);
+    dot.dataset.state = group.state;
+    dot.setAttribute('aria-hidden', 'true');
+    const name = el('strong', 'parallelExploreName', group.name || group.id, summary);
+    name.title = group.name || group.id;
+    const state = el('span', 'parallelState parallelExploreState', '', summary);
+    state.dataset.state = group.state;
+    el('i', 'parallelStateDot', '', state);
+    state.append(document.createTextNode(group.stateLabel || ''));
+    const latest = el('span', 'parallelExploreLatest', group.latestTask || '', summary);
+    latest.title = group.latestTask || '';
+    const counts = el('span', 'parallelExploreCounts', '', summary);
+    for (const item of exploreCountStats(group)) {
+      el('span', 'parallelExploreCount', item, counts);
+    }
+    const history = el('ol', 'parallelExploreHistory', '', details);
+    history.setAttribute('aria-label', translate('Exploration history', 'Exploration history'));
+    for (const action of group.actions) {
+      const row = el('li', 'parallelExploreEntry', '', history);
+      const time = clockText(action.atMs);
+      if (time) el('span', 'parallelExploreTime', time, row);
+      el('span', 'parallelExploreAction', action.task, row);
+    }
+    return details;
   }
 
   function laneTitle(entry, model) {
@@ -822,6 +1068,7 @@
     const fragment = document.createDocumentFragment();
     buildChartHeader(model, labels, fragment);
     buildAxis(model, labels, fragment);
+    buildExploreSection(model, labels, fragment);
     const body = el('div', 'parallelChart', '', fragment);
     if (model.plan) buildLaneRow(model.plan, body);
     if (model.workers.length) {
@@ -918,6 +1165,35 @@
         entry.widthPct,
         entry.overlapCount,
         entry.overlapMs,
+      ]),
+      (model.explorations || []).map((group) => [
+        group.key,
+        group.id,
+        group.name,
+        group.state,
+        group.stateLabel,
+        group.turn,
+        group.latestTask,
+        group.startedAtMs,
+        group.endedAtMs,
+        group.elapsedMs,
+        group.elapsed,
+        group.counts.actions,
+        group.counts.searches,
+        group.counts.hits,
+        group.counts.opens,
+        group.counts.files,
+        group.counts.finish,
+        group.actions.map((action) => [
+          action.task,
+          action.kind,
+          action.atMs,
+          action.turn,
+          action.path || '',
+          action.startLine,
+          action.endLine,
+          action.count,
+        ]),
       ]),
       model.ticking ? Math.floor(now / 1000) : 0,
     ]);
@@ -1106,6 +1382,25 @@
       else sep.append(forkIcon(12));
     };
     const tail = model.merges.length > 0 || model.conflicts.length > 0;
+    const explorations = model.explorations || [];
+    if (explorations.length) {
+      const group = el('span', 'parallelStripGroup parallelStripExplore', '', flow);
+      group.dataset.phase = 'explore';
+      group.setAttribute('role', 'listitem');
+      group.setAttribute('aria-label', labels.exploration + ' · ' + explorations.length);
+      for (const item of explorations) {
+        const holder = el('span', 'parallelStripGroupItem', '', group);
+        const chip = el('span', 'parallelStripChip parallelStripExploreChip', '', holder);
+        chip.dataset.state = item.state;
+        chip.dataset.phase = 'explore';
+        chip.title = exploreTitle(item);
+        el('i', 'parallelStripDot', '', chip).setAttribute('aria-hidden', 'true');
+        el('span', 'parallelStripName', item.name || item.id, chip);
+        el('span', 'parallelStripAction', item.latestTask || '', chip);
+        el('span', 'parallelStripState', item.stateLabel || '', chip);
+      }
+    }
+    if (explorations.length && (model.plan || model.workers.length)) appendSep('');
     if (model.plan) {
       appendChip(model.plan);
       if (model.workers.length) appendSep('');
@@ -1141,7 +1436,7 @@
     }
     const now = numberOf(options.now) ?? Date.now();
     const model = buildParallelTrace({ record, now });
-    if (!model || !model.active || !model.entries.length) {
+    if (!model || !model.active || (!model.entries.length && !model.explorations.length)) {
       hideStrip();
       return;
     }

@@ -118,7 +118,10 @@ pub(super) fn apply_worker(
     }
 
     let selected_paths = validate_selected_paths(selected)?;
-    let parsed = parse_worker_answer(answer)?;
+    let mut parsed = parse_worker_answer(answer)?;
+    // Align worker-provided contexts and replacements with the selected file's
+    // pure line-ending style before validation and api_patch application.
+    normalize_worker_edits(selected, &mut parsed.edits);
 
     // Validate every new file before any write occurs.
     let mut prepared_creates = Vec::with_capacity(parsed.creates.len());
@@ -353,6 +356,75 @@ fn validate_selected_paths(selected: &[ApprovedFile]) -> Result<Vec<String>> {
         paths.push(normalized);
     }
     Ok(paths)
+}
+
+/// Pure line-ending style detected in a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineEndingStyle {
+    Lf,
+    CrLf,
+}
+
+/// Normalize worker edit contexts and replacements to the line-ending style of
+/// the selected file they target.
+fn normalize_worker_edits(selected: &[ApprovedFile], edits: &mut [Edit]) {
+    for edit in edits {
+        let Some(file) = selected.iter().find(|file| file.path == edit.path) else {
+            continue;
+        };
+        let Some(style) = line_ending_style(&file.content) else {
+            continue;
+        };
+        edit.before = normalize_line_endings(&edit.before, style);
+        edit.after = normalize_line_endings(&edit.after, style);
+    }
+}
+
+/// Classify a text as pure LF or pure CRLF. Mixed endings, standalone CR and
+/// texts without line breaks return `None` so they are left unchanged.
+fn line_ending_style(text: &str) -> Option<LineEndingStyle> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut lf = 0usize;
+    let mut crlf = 0usize;
+    let mut cr = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' if bytes.get(index + 1) == Some(&b'\n') => {
+                crlf += 1;
+                index += 2;
+            }
+            b'\r' => {
+                cr += 1;
+                index += 1;
+            }
+            b'\n' => {
+                lf += 1;
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    if cr > 0 || (lf > 0 && crlf > 0) {
+        return None;
+    }
+    if crlf > 0 {
+        Some(LineEndingStyle::CrLf)
+    } else if lf > 0 {
+        Some(LineEndingStyle::Lf)
+    } else {
+        None
+    }
+}
+
+/// Convert a pure-LF or pure-CRLF text to the target style. Mixed endings and
+/// standalone CR are returned unchanged.
+fn normalize_line_endings(text: &str, target: LineEndingStyle) -> String {
+    match (line_ending_style(text), target) {
+        (Some(LineEndingStyle::Lf), LineEndingStyle::CrLf) => text.replace('\n', "\r\n"),
+        (Some(LineEndingStyle::CrLf), LineEndingStyle::Lf) => text.replace("\r\n", "\n"),
+        _ => text.to_owned(),
+    }
 }
 
 /// Validate edits in memory against the exact worker tree content.

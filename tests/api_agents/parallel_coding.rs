@@ -4,7 +4,8 @@
 //! native Git worktrees concurrently, and Navo merges the changes into the
 //! single isolated candidate. Clean merges are verified, applied and undone
 //! through the existing candidate endpoints. A failed conflict resolution must
-//! fail the session without touching the project root.
+//! fail the session without touching the project root. Project-scope runs also
+//! exercise iterative search and ranged reads recorded as explore phases.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -423,7 +424,15 @@ fn coding_steps(events: &[Value], created_at_ms: u64, updated_at_ms: u64) -> Vec
         );
         let phase = event["phase"].as_str().expect("parallel phase").to_owned();
         assert!(
-            ["plan", "worker", "synthesis", "merge", "conflict"].contains(&phase.as_str()),
+            [
+                "plan",
+                "worker",
+                "synthesis",
+                "merge",
+                "conflict",
+                "explore"
+            ]
+            .contains(&phase.as_str()),
             "{event}"
         );
         let agent = event["agent"].as_str().expect("parallel agent").to_owned();
@@ -453,13 +462,30 @@ fn coding_steps(events: &[Value], created_at_ms: u64, updated_at_ms: u64) -> Vec
         }
     }
     assert!(!steps.is_empty(), "expected parallel events: {events:?}");
-    let mut turns = HashSet::new();
+    // Non-explore phases own one unique turn per step. Explore progress events
+    // are emitted many times during one selection turn, so every explore step
+    // for a participant must share that participant's selection turn and must
+    // not reuse any other phase turn.
+    let mut phase_turns = HashSet::new();
+    let mut explore_turns: HashMap<String, u64> = HashMap::new();
     for step in &steps {
-        assert!(
-            turns.insert(step.turn),
-            "phase step turn {} is not unique: {step:?}",
-            step.turn
-        );
+        if step.phase == "explore" {
+            match explore_turns.get(&step.agent) {
+                Some(existing) => assert_eq!(
+                    *existing, step.turn,
+                    "explore steps for one selection must share a turn: {step:?}"
+                ),
+                None => {
+                    explore_turns.insert(step.agent.clone(), step.turn);
+                }
+            }
+        } else {
+            assert!(
+                phase_turns.insert(step.turn),
+                "phase step turn {} is not unique: {step:?}",
+                step.turn
+            );
+        }
         assert!(
             matches!(
                 step.states.last().map(String::as_str),
@@ -487,9 +513,52 @@ fn coding_steps(events: &[Value], created_at_ms: u64, updated_at_ms: u64) -> Vec
                 other => panic!("unexpected parallel state {other}"),
             }
         }
-        assert!(running, "phase step never ran: {step:?}");
+        // Explore turns are recorded as completed selection records and may not
+        // emit the queued/running transitions owned by long-running phases.
+        if step.phase == "explore" {
+            assert_eq!(
+                step.states.last().map(String::as_str),
+                Some("completed"),
+                "explore step did not complete: {step:?}"
+            );
+        } else {
+            assert!(running, "phase step never ran: {step:?}");
+        }
+    }
+    for (agent, turn) in &explore_turns {
+        assert!(
+            !phase_turns.contains(turn),
+            "explore turn {turn} for {agent} collides with another phase step: {steps:?}"
+        );
     }
     steps
+}
+
+/// Explore search tasks start with `search` and carry a non-empty result or
+/// query summary without embedding file contents.
+fn is_search_explore_task(task: &str) -> bool {
+    task.starts_with("search ") && task.trim().len() > "search".len()
+}
+
+/// Parse the hit count from a `search <hits>` explore task.
+fn search_explore_hits(task: &str) -> Option<usize> {
+    task.strip_prefix("search ")?.trim().parse().ok()
+}
+
+/// Explore open tasks name each opened path range as `path:start-end`.
+fn open_explore_task(task: &str, path: &str, start: usize, end: usize) -> bool {
+    task.starts_with("open ") && task.contains(&format!("{path}:{start}-{end}"))
+}
+
+/// Explore finish tasks carry the count of finished selected paths.
+fn finish_explore_task(task: &str, count: usize) -> bool {
+    if !task.starts_with("finish ") {
+        return false;
+    }
+    let count_text = count.to_string();
+    task.split_whitespace()
+        .skip(1)
+        .any(|token| token.trim_matches(|ch: char| !ch.is_ascii_digit()) == count_text)
 }
 
 /// Merge and conflict tasks must identify at least one worker or file.
@@ -1012,6 +1081,29 @@ const PROJECT_W1_TASK: &str = "Update the shipping fee boundary";
 const PROJECT_W2_TASK: &str = "Update the cart total helper and add a label module";
 const PROJECT_NEW_PATH: &str = "extra.js";
 const PROJECT_NEW_CONTENT: &str = "exports.label = 'created';\n";
+/// Number of generated source files the lead must open to prove that project
+/// exploration is not capped at the manual selection limit of 16 files.
+const PROJECT_FIXTURE_COUNT: usize = 20;
+
+fn project_fixture_path(index: usize) -> String {
+    format!("fixtures/generated_{index:02}.js")
+}
+
+fn project_fixture_marker(index: usize) -> String {
+    format!("PROJECT_FIXTURE_SOURCE_MARKER_{index:02}")
+}
+
+fn project_fixture_content(index: usize) -> String {
+    format!(
+        "exports.fixture_{index:02} = '{}';\n",
+        project_fixture_marker(index)
+    )
+}
+
+fn open_range(path: &str, start: usize, end: usize) -> Value {
+    json!({"path": path, "start": start, "end": end})
+}
+
 /// W1 edits only the file it independently selected to read.
 const PROJECT_W1_PATCH: &str = r#"{"summary":"Update fee boundary","edits":[{"path":"shipping.js","before":"n > 100 ? 0 : 5","after":"n >= 100 ? 0 : 5"}],"creates":[]}"#;
 /// W2 edits cart.js and creates one new normal source file.
@@ -1022,6 +1114,9 @@ struct ProjectCodingProviderState {
     requests: Arc<Mutex<Vec<Captured>>>,
     /// Reused by both workers so selection calls overlap and so do patches.
     workers: Arc<tokio::sync::Barrier>,
+    /// Counts selection-prompt turns per model so each participant advances
+    /// through its deterministic search, open, finish sequence.
+    selection_turns: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl ProjectCodingProviderState {
@@ -1029,6 +1124,7 @@ impl ProjectCodingProviderState {
         Self {
             requests: Arc::new(Mutex::new(Vec::new())),
             workers: Arc::new(tokio::sync::Barrier::new(2)),
+            selection_turns: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1037,6 +1133,55 @@ impl ProjectCodingProviderState {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    fn next_selection_turn(&self, model: &str) -> usize {
+        let mut turns = self
+            .selection_turns
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let turn = turns.entry(model.to_owned()).or_insert(0);
+        *turn += 1;
+        *turn
+    }
+}
+
+/// Iterative explore actions returned by the lead mock.
+///
+/// The lead searches, opens the two approved files plus ten generated fixture
+/// files per open action (20 distinct generated files total), then finishes
+/// with the two legacy read paths.
+fn project_lead_explore_response(turn: usize) -> String {
+    match turn {
+        1 => json!({"search": "exports"}).to_string(),
+        2 => {
+            let mut ranges = vec![open_range("shipping.js", 1, 5)];
+            ranges.extend((1..=10).map(|index| open_range(&project_fixture_path(index), 1, 1)));
+            json!({"open": ranges}).to_string()
+        }
+        3 => {
+            let mut ranges = vec![open_range("cart.js", 1, 5)];
+            ranges.extend((11..=20).map(|index| open_range(&project_fixture_path(index), 1, 1)));
+            json!({"open": ranges}).to_string()
+        }
+        _ => json!({"finish": ["shipping.js", "cart.js"]}).to_string(),
+    }
+}
+
+/// Iterative explore actions returned by a worker mock.
+///
+/// Each worker scopes its search with a literal that only exists in its own
+/// file, opens only that file, and finishes with its previous read path.
+fn project_worker_explore_response(model: &str, turn: usize) -> String {
+    let (file, literal) = if model == W1_MODEL {
+        ("shipping.js", "exports.fee")
+    } else {
+        ("cart.js", "exports.total")
+    };
+    match turn {
+        1 => json!({"search": literal}).to_string(),
+        2 => json!({"open": [open_range(file, 1, 5)]}).to_string(),
+        _ => json!({"finish": [file]}).to_string(),
     }
 }
 
@@ -1093,7 +1238,8 @@ async fn project_coding_provider_handler(
         || prompt_text.contains("planning a project-scope");
     let text = if model == LEAD_MODEL {
         if is_select {
-            json!({"read": ["shipping.js", "cart.js"]}).to_string()
+            let turn = state.next_selection_turn(model);
+            project_lead_explore_response(turn)
         } else if is_plan {
             json!({
                 "assignments": [
@@ -1120,11 +1266,8 @@ async fn project_coding_provider_handler(
                 .into_response();
         }
         if is_select {
-            if model == W1_MODEL {
-                json!({"read": ["shipping.js"]}).to_string()
-            } else {
-                json!({"read": ["cart.js"]}).to_string()
-            }
+            let turn = state.next_selection_turn(model);
+            project_worker_explore_response(model, turn)
         } else if model == W1_MODEL {
             PROJECT_W1_PATCH.to_string()
         } else {
@@ -1205,6 +1348,14 @@ async fn setup_project_coding_fixture(client: &Client, label: &str) -> ProjectCo
     std::fs::write(workspace.join("cart.js"), CODING_CART_SOURCE).unwrap();
     std::fs::write(workspace.join("shipping.test.js"), CODING_TEST).unwrap();
     std::fs::write(workspace.join(".env"), CODING_FILE_SECRET).unwrap();
+    std::fs::create_dir_all(workspace.join("fixtures")).unwrap();
+    for index in 1..=PROJECT_FIXTURE_COUNT {
+        std::fs::write(
+            workspace.join(project_fixture_path(index)),
+            project_fixture_content(index),
+        )
+        .unwrap();
+    }
     init_repo(&workspace);
     let head = git_stdout(&workspace, &["rev-parse", "HEAD"]);
     let (provider_url, provider) = spawn_project_coding_provider().await;
@@ -1421,10 +1572,17 @@ async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies
         .iter()
         .filter(|request| request.body["model"].as_str() == Some(LEAD_MODEL))
         .collect();
-    let lead_select = lead_requests
+    let lead_selects: Vec<&Captured> = lead_requests
         .iter()
-        .find(|request| request.raw.contains("selecting project files"))
-        .expect("lead must independently request project files to read");
+        .filter(|request| request.raw.contains("selecting project files"))
+        .copied()
+        .collect();
+    assert_eq!(
+        lead_selects.len(),
+        4,
+        "lead must search, open in two actions, then finish: {lead_requests:?}"
+    );
+    let lead_select = lead_selects[0];
     assert!(
         lead_select.raw.contains("shipping.js"),
         "{}",
@@ -1437,9 +1595,30 @@ async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies
         lead_select.raw
     );
     assert!(
+        lead_select
+            .raw
+            .contains(&project_fixture_path(PROJECT_FIXTURE_COUNT)),
+        "manifest should include generated fixture sources: {}",
+        lead_select.raw
+    );
+    assert!(
         !lead_select.raw.contains(CODING_FILE_SECRET),
         "manifest must not expose secret contents: {}",
         lead_select.raw
+    );
+    // Every open result is fed back to the next selection prompt. The second
+    // open includes the 20th generated fixture, proving reads beyond 16 files.
+    assert!(
+        lead_selects[2].raw.contains(&project_fixture_marker(1)),
+        "follow-up prompt must include the first opened fixture contents: {}",
+        lead_selects[2].raw
+    );
+    assert!(
+        lead_selects[3]
+            .raw
+            .contains(&project_fixture_marker(PROJECT_FIXTURE_COUNT)),
+        "follow-up prompt must include the 20th opened fixture contents: {}",
+        lead_selects[3].raw
     );
     assert!(
         lead_requests.iter().any(|request| {
@@ -1481,18 +1660,83 @@ async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies
     };
     let w1 = worker_requests(W1_MODEL);
     let w2 = worker_requests(W2_MODEL);
-    assert_eq!(w1.len(), 2, "worker one selects then patches: {w1:?}");
-    assert_eq!(w2.len(), 2, "worker two selects then patches: {w2:?}");
-    let w1_select = w1
+    assert_eq!(
+        w1.len(),
+        4,
+        "worker one searches, opens, finishes then patches: {w1:?}"
+    );
+    assert_eq!(
+        w2.len(),
+        4,
+        "worker two searches, opens, finishes then patches: {w2:?}"
+    );
+    let w1_selects: Vec<&Captured> = w1
         .iter()
-        .find(|request| request.raw.contains("selecting project files"))
-        .expect("worker one read selection");
-    let w2_select = w2
+        .filter(|request| request.raw.contains("selecting project files"))
+        .copied()
+        .collect();
+    let w2_selects: Vec<&Captured> = w2
         .iter()
-        .find(|request| request.raw.contains("selecting project files"))
-        .expect("worker two read selection");
-    assert!(w1_select.raw.contains("shipping.js"), "{}", w1_select.raw);
-    assert!(w2_select.raw.contains("cart.js"), "{}", w2_select.raw);
+        .filter(|request| request.raw.contains("selecting project files"))
+        .copied()
+        .collect();
+    assert_eq!(w1_selects.len(), 3, "worker one explore turns: {w1:?}");
+    assert_eq!(w2_selects.len(), 3, "worker two explore turns: {w2:?}");
+    assert_eq!(
+        w1_selects
+            .iter()
+            .filter(|request| request.raw.contains("selecting project files"))
+            .count(),
+        3,
+        "worker one selection counter must match explore turns"
+    );
+    assert!(
+        w1_selects[0].raw.contains("shipping.js"),
+        "{}",
+        w1_selects[0].raw
+    );
+    assert!(
+        w2_selects[0].raw.contains("cart.js"),
+        "{}",
+        w2_selects[0].raw
+    );
+    // Each worker scopes search and opened reads to its own file only.
+    assert!(
+        !w1_selects[1].raw.contains("exports.total = n => n;"),
+        "worker one search must not reveal cart.js contents: {}",
+        w1_selects[1].raw
+    );
+    assert!(
+        w1_selects[2]
+            .raw
+            .contains("exports.fee = n => n > 100 ? 0 : 5;"),
+        "worker one open result must include its own file: {}",
+        w1_selects[2].raw
+    );
+    assert!(
+        !w1_selects[2].raw.contains("exports.total = n => n;"),
+        "worker one open must not reveal cart.js contents: {}",
+        w1_selects[2].raw
+    );
+    assert!(
+        !w2_selects[1]
+            .raw
+            .contains("exports.fee = n => n > 100 ? 0 : 5;"),
+        "worker two search must not reveal shipping.js contents: {}",
+        w2_selects[1].raw
+    );
+    assert!(
+        w2_selects[2].raw.contains("exports.total = n => n;"),
+        "worker two open result must include its own file: {}",
+        w2_selects[2].raw
+    );
+    assert!(
+        !w2_selects[2]
+            .raw
+            .contains("exports.fee = n => n > 100 ? 0 : 5;"),
+        "worker two open must not reveal shipping.js contents: {}",
+        w2_selects[2].raw
+    );
     let w1_patch = w1
         .iter()
         .find(|request| !request.raw.contains("selecting project files"))
@@ -1521,6 +1765,191 @@ async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies
         "worker prompt must allow safe new files: {}",
         w2_patch.raw
     );
+
+    // Model call counters keyed by the selection prompt prove every iterative
+    // search, open and finish turn was a real budgeted provider request.
+    let selection_calls = |model: &str| -> usize {
+        requests
+            .iter()
+            .filter(|request| {
+                request.body["model"].as_str() == Some(model)
+                    && request.raw.contains("selecting project files")
+            })
+            .count()
+    };
+    assert_eq!(selection_calls(LEAD_MODEL), 4);
+    assert_eq!(selection_calls(W1_MODEL), 3);
+    assert_eq!(selection_calls(W2_MODEL), 3);
+    assert_eq!(lead_requests.len(), 6, "lead explore, plan and review");
+    assert_eq!(requests.len(), 14, "fourteen metered provider calls");
+
+    // Explore progress is recorded as repeated completed Parallel records on
+    // the participant's selection turn; other phases keep unique turns.
+    let events = done["events"].as_array().expect("session events");
+    let created_at_ms = done["created_at_ms"].as_u64().expect("created_at_ms");
+    let updated_at_ms = done["updated_at_ms"].as_u64().expect("updated_at_ms");
+    let steps = coding_steps(events, created_at_ms, updated_at_ms);
+    assert!(
+        steps
+            .iter()
+            .all(|step| step.states.last().map(String::as_str) == Some("completed")),
+        "all phases must complete in a clean project-scope run: {steps:?}"
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|step| step.phase == "plan" && step.agent == "lead"),
+        "{steps:?}"
+    );
+    assert_eq!(
+        steps.iter().filter(|step| step.phase == "worker").count(),
+        2,
+        "{steps:?}"
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|step| step.phase == "synthesis" && step.agent == "lead"),
+        "{steps:?}"
+    );
+
+    // Every progress message is one completed explore step, so the phase
+    // counts cover one lead search plus one open per requested window (clamped
+    // to the actual single-line files) and each worker's search, open, finish.
+    let count_phase =
+        |phase: &str| -> usize { steps.iter().filter(|step| step.phase == phase).count() };
+    assert_eq!(count_phase("explore"), 30, "{steps:?}");
+    assert_eq!(count_phase("plan"), 1, "{steps:?}");
+    assert_eq!(count_phase("worker"), 2, "{steps:?}");
+    assert_eq!(count_phase("merge"), 3, "{steps:?}");
+    assert_eq!(count_phase("synthesis"), 1, "{steps:?}");
+    assert_eq!(count_phase("conflict"), 0, "{steps:?}");
+
+    let mut lead_explore: Vec<&CodingStep> = steps
+        .iter()
+        .filter(|step| step.phase == "explore" && step.agent == "lead")
+        .collect();
+    lead_explore.sort_by_key(|step| step.turn);
+    // Lead opens shipping.js with fixtures 1-10, then cart.js with fixtures
+    // 11-20; each window is one explore step in request order.
+    let mut expected_lead_opens: Vec<String> = vec!["shipping.js".to_string()];
+    expected_lead_opens.extend((1..=10).map(project_fixture_path));
+    expected_lead_opens.push("cart.js".to_string());
+    expected_lead_opens.extend((11..=20).map(project_fixture_path));
+    assert_eq!(
+        lead_explore.len(),
+        expected_lead_opens.len() + 2,
+        "lead must search, open every window, then finish: {steps:?}"
+    );
+    for step in &lead_explore {
+        assert_eq!(step.name, "Project Lead", "{step:?}");
+        assert!(
+            !step.task.contains('\n'),
+            "explore task leaks code: {step:?}"
+        );
+    }
+    assert!(
+        is_search_explore_task(&lead_explore[0].task),
+        "{:?}",
+        lead_explore[0]
+    );
+    let lead_hits = search_explore_hits(&lead_explore[0].task)
+        .expect("lead search explore task must carry a hit count");
+    assert!(
+        lead_hits > 0,
+        "lead search must report genuine hits: {:?}",
+        lead_explore[0]
+    );
+    for (index, path) in expected_lead_opens.iter().enumerate() {
+        let step = lead_explore[index + 1];
+        assert!(
+            open_explore_task(&step.task, path, 1, 1),
+            "lead open must record the clamped 1-1 range for {path}: {step:?}"
+        );
+    }
+    let lead_finish = lead_explore[expected_lead_opens.len() + 1];
+    assert!(
+        finish_explore_task(&lead_finish.task, 2),
+        "{:?}",
+        lead_finish
+    );
+
+    for (agent, name, file, other, subtask) in [
+        (
+            "w1",
+            "Project Worker One",
+            "shipping.js",
+            "cart.js",
+            PROJECT_W1_TASK,
+        ),
+        (
+            "w2",
+            "Project Worker Two",
+            "cart.js",
+            "shipping.js",
+            PROJECT_W2_TASK,
+        ),
+    ] {
+        let mut explore: Vec<&CodingStep> = steps
+            .iter()
+            .filter(|step| step.phase == "explore" && step.agent == agent)
+            .collect();
+        explore.sort_by_key(|step| step.turn);
+        assert_eq!(explore.len(), 3, "{steps:?}");
+        for step in &explore {
+            assert_eq!(step.name, name, "{step:?}");
+            assert!(
+                !step.task.contains('\n'),
+                "explore task leaks code: {step:?}"
+            );
+        }
+        assert!(is_search_explore_task(&explore[0].task), "{:?}", explore[0]);
+        let hits = search_explore_hits(&explore[0].task)
+            .expect("worker search explore task must carry a hit count");
+        assert!(
+            hits > 0,
+            "worker search must report genuine hits: {:?}",
+            explore[0]
+        );
+        assert!(
+            open_explore_task(&explore[1].task, file, 1, 1),
+            "worker open must record the clamped 1-1 range for {file}: {:?}",
+            explore[1]
+        );
+        assert!(!explore[1].task.contains(other), "{:?}", explore[1]);
+        assert!(finish_explore_task(&explore[2].task, 1), "{:?}", explore[2]);
+        assert_eq!(
+            explore.len(),
+            selection_calls(if agent == "w1" { W1_MODEL } else { W2_MODEL })
+        );
+        let worker_steps: Vec<&CodingStep> = steps
+            .iter()
+            .filter(|step| step.phase == "worker" && step.agent == agent)
+            .collect();
+        assert_eq!(worker_steps.len(), 1, "{steps:?}");
+        assert_worker_task_has_worktree_label(&worker_steps[0].task, subtask);
+    }
+
+    // Budget and usage accounting include every iterative exploration call.
+    let (status, usage) = get_json(
+        &client,
+        format!("{}/api/sessions/{}/usage", fixture.base, session_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["legacy"], false, "{usage}");
+    let calls = usage["calls"].as_array().expect("usage calls");
+    assert_eq!(calls.len(), requests.len(), "{usage}");
+    let mut by_profile: HashMap<&str, usize> = HashMap::new();
+    for call in calls {
+        *by_profile
+            .entry(call["profile_id"].as_str().unwrap_or_default())
+            .or_default() += 1;
+    }
+    assert_eq!(by_profile.get("lead"), Some(&6), "{usage}");
+    assert_eq!(by_profile.get("w1"), Some(&4), "{usage}");
+    assert_eq!(by_profile.get("w2"), Some(&4), "{usage}");
+    assert_eq!(done["budget"]["calls"].as_u64(), Some(14), "{done}");
     for request in requests.iter() {
         assert!(
             !request.raw.contains(".env"),

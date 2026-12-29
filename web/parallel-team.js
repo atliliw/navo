@@ -24,7 +24,7 @@
     header:
       'Parallel team sends your task, references and selected context to the API destinations below. No agent can read or change project files.',
     codingHeader:
-      'Parallel coding uses automatic project discovery. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and model-selected source contents with the selected team: {names}. No participant has shell tools and no absolute paths are shared. Workers edit or create safe source and test files in separate isolated Git worktrees; the lead merges the results, and project files stay unchanged until you apply the verified patch.',
+      'Parallel coding uses automatic project discovery. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and file snippets with the selected team: {names}. Each project-scope lead and worker independently uses iterative search and read requests inside its current budget scope and can search beyond the initial manifest; search results and opened file snippets are shared with the team. No participant has shell tools and no absolute paths are shared. Workers edit or create safe source and test files in separate isolated Git worktrees; the lead merges the results, and project files stay unchanged until you apply the verified patch.',
     lead: 'Lead API destination: {name} · {host} · {model}',
     worker: 'Worker API destination: {name} · {host} · {model}',
     footer: 'Send this request to every API destination above?',
@@ -241,7 +241,7 @@
       );
     if (key === 'codingHeader')
       return t(
-        'Parallel coding uses automatic project discovery. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and model-selected source contents with the selected team: {names}. No participant has shell tools and no absolute paths are shared. Workers edit or create safe source and test files in separate isolated Git worktrees; the lead merges the results, and project files stay unchanged until you apply the verified patch.',
+        'Parallel coding uses automatic project discovery. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and file snippets with the selected team: {names}. Each project-scope lead and worker independently uses iterative search and read requests inside its current budget scope and can search beyond the initial manifest; search results and opened file snippets are shared with the team. No participant has shell tools and no absolute paths are shared. Workers edit or create safe source and test files in separate isolated Git worktrees; the lead merges the results, and project files stay unchanged until you apply the verified patch.',
       );
     if (key === 'lead') return t('Lead API destination: {name} · {host} · {model}');
     if (key === 'worker') return t('Worker API destination: {name} · {host} · {model}');
@@ -913,7 +913,7 @@
     const lead = leadPerson();
     if (parallelCoding) {
       return format(
-        'Parallel coding: {lead} analyzes the filtered project manifest, splits the task, {count} workers read and edit or create safe files in separate worktrees, then {lead} merges and resolves conflicts.',
+        'Parallel coding: {lead} searches and reads project files, splits the task, {count} workers search, read and edit or create safe files in separate worktrees, then {lead} merges and resolves conflicts.',
         { lead: lead?.name || t('Lead'), count: selectedWorkers.length },
       );
     }

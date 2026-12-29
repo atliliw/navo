@@ -142,6 +142,67 @@ fn worker_applies_edits_and_creates_and_returns_only_changed_and_new() {
 }
 
 #[test]
+fn worker_normalizes_lf_edits_for_crlf_files_and_keeps_exact_matching() {
+    let candidate = tempfile::tempdir().unwrap();
+    fs::create_dir_all(candidate.path().join("src")).unwrap();
+    let crlf_content = "const a = 1;\r\nconst b = 2;\r\nconst c = 3;\r\n";
+    fs::write(candidate.path().join("src").join("win.js"), crlf_content).unwrap();
+    let selected = api_patch::approve(candidate.path(), &["src/win.js".to_owned()]).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("src")).unwrap();
+    fs::write(root.path().join("src").join("win.js"), crlf_content).unwrap();
+
+    // LF multi-line context and replacement are converted to CRLF so the
+    // exact match succeeds and the file keeps its line endings.
+    let answer = serde_json::json!({
+        "summary": "crlf",
+        "edits": [{
+            "path": "src/win.js",
+            "before": "const b = 2;\nconst c = 3;",
+            "after": "const b = 20;\nconst c = 30;",
+        }],
+    })
+    .to_string();
+    let changes = apply_worker(root.path(), candidate.path(), &selected, &answer).unwrap();
+    let expected = "const a = 1;\r\nconst b = 20;\r\nconst c = 30;\r\n";
+    assert_eq!(
+        changes.get("src/win.js").map(String::as_str),
+        Some(expected)
+    );
+    assert_eq!(
+        fs::read(root.path().join("src").join("win.js")).unwrap(),
+        expected.as_bytes()
+    );
+    assert_eq!(
+        fs::read(candidate.path().join("src").join("win.js")).unwrap(),
+        crlf_content.as_bytes()
+    );
+
+    // Wrong contexts stay rejected, including mixed endings and standalone CR
+    // that are deliberately left untouched.
+    fs::write(root.path().join("src").join("win.js"), crlf_content).unwrap();
+    for bad in [
+        "const b = 2;\nconst missing = 9;",
+        "const b = 2;\r\nconst c = 3;\n",
+        "const b = 2;\rconst c = 3;",
+    ] {
+        let answer = serde_json::json!({
+            "summary": "bad",
+            "edits": [{"path": "src/win.js", "before": bad, "after": "x"}],
+        })
+        .to_string();
+        assert!(
+            apply_worker(root.path(), candidate.path(), &selected, &answer).is_err(),
+            "context should be rejected: {bad:?}"
+        );
+    }
+    assert_eq!(
+        fs::read(root.path().join("src").join("win.js")).unwrap(),
+        crlf_content.as_bytes()
+    );
+}
+
+#[test]
 fn worker_rejects_unsafe_paths_existing_targets_and_bad_edits_with_cleanup() {
     let (candidate, root, selected) = worker_fixture();
     init_repo(candidate.path());

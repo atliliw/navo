@@ -9,8 +9,8 @@ use crate::registry::Profile;
 
 use super::super::planner::Assignment;
 use super::{
-    final_patch_answer, merge_project, project_union_bases, prompts, take_turn,
-    validate_coding_inputs, WorkerDone, PHASE_CONFLICT, PHASE_MERGE,
+    final_patch_answer, is_retryable_edit_context_error, merge_project, project_union_bases,
+    prompts, take_turn, validate_coding_inputs, WorkerDone, PHASE_CONFLICT, PHASE_MERGE,
 };
 
 fn cli_profile(id: &str, allow_edits: bool) -> Profile {
@@ -368,7 +368,7 @@ fn project_prompts_include_selected_files_manifest_and_create_format() {
     let manifest = "src/a.js\nsrc/b.js\n";
 
     let plan_prompt =
-        prompts::project_planner_prompt(&lead, &workers, "Raise both values", &files, manifest);
+        prompts::project_planner_prompt(&lead, &workers, "Raise both values", &files, "", manifest);
     assert!(plan_prompt.contains("export const alpha = 1;"));
     assert!(plan_prompt.contains("export const beta = 1;"));
     assert!(plan_prompt.contains(manifest.trim()));
@@ -381,6 +381,7 @@ fn project_prompts_include_selected_files_manifest_and_create_format() {
         "Update alpha and add a test",
         "worktree-1-w1",
         &files,
+        "",
     );
     assert!(worker_prompt.contains("export const alpha = 1;"));
     assert!(worker_prompt.contains("\"edits\""));
@@ -396,10 +397,149 @@ fn project_prompts_include_selected_files_manifest_and_create_format() {
 }
 
 #[test]
+fn project_prompts_include_bounded_untrusted_exploration_context_without_duplicates() {
+    let (_dir, files) = temp_project();
+    let lead = cli_profile("lead", true);
+    let w1 = cli_profile("w1", true);
+    let workers = vec![w1.clone()];
+    let manifest = "src/a.js\nsrc/b.js\n";
+    // Context includes a full selected file content plus extra observations.
+    let context = format!(
+        "search result src/other.js:3: const alpha = 1;\n{}\nextra observation about beta usage\n",
+        files[0].content
+    );
+    let plan_prompt = prompts::project_planner_prompt(
+        &lead,
+        &workers,
+        "Raise both values",
+        &files,
+        &context,
+        manifest,
+    );
+    assert!(plan_prompt.contains("untrusted data"));
+    assert!(plan_prompt.contains("extra observation about beta usage"));
+    assert_eq!(
+        plan_prompt.matches(&files[0].content).count(),
+        1,
+        "selected file content must not be duplicated in planner prompt"
+    );
+    assert!(plan_prompt.contains("[selected file content omitted]"));
+
+    let worker_prompt = prompts::project_worker_prompt(
+        &w1,
+        "Raise both values",
+        "Update alpha a test",
+        "worktree-1-w1",
+        &files,
+        &context,
+    );
+    assert!(worker_prompt.contains("untrusted data"));
+    assert!(worker_prompt.contains("extra observation about beta usage"));
+    assert_eq!(
+        worker_prompt.matches(&files[0].content).count(),
+        1,
+        "selected file content must not be duplicated in worker prompt"
+    );
+
+    // Oversized observations are clipped in the prompt.
+    let long_context = "z".repeat(prompts::MAX_SELECTION_CONTEXT_CHARS + 500);
+    let bounded_prompt = prompts::project_worker_prompt(
+        &w1,
+        "Raise both values",
+        "Update alpha a test",
+        "worktree-1-w1",
+        &files,
+        &long_context,
+    );
+    assert!(bounded_prompt.contains("...[truncated]"));
+    let context_start = bounded_prompt.find("<<<CONTEXT").unwrap();
+    let context_end = bounded_prompt.find("CONTEXT>>>").unwrap();
+    assert!(context_end - context_start <= prompts::MAX_SELECTION_CONTEXT_CHARS + 64);
+}
+
+#[test]
+fn retry_is_eligible_only_for_missing_or_ambiguous_edit_context() {
+    for message in [
+        "Edit context was not found in src/a.js",
+        "Edit context is not unique in src/a.js",
+    ] {
+        let err = anyhow::anyhow!(message.to_string());
+        assert!(is_retryable_edit_context_error(&err), "{message}");
+        let wrapped = err.context("Worker 'w1' returned invalid changes");
+        assert!(is_retryable_edit_context_error(&wrapped), "{message}");
+    }
+    let post_validation = anyhow::anyhow!("Edit context was not found in src/a.js")
+        .context("Worker edits could not be applied");
+    assert!(!is_retryable_edit_context_error(&post_validation));
+    let with_cleanup = anyhow::anyhow!("Edit context is not unique in src/a.js")
+        .context("something cleanup failed for src/a.js");
+    assert!(!is_retryable_edit_context_error(&with_cleanup));
+    for message in [
+        "Edit for src/a.js has an empty context",
+        "Edit context for src/a.js exceeds the size limit",
+        "Edit for src/a.js contains likely credentials",
+        "Edit context was not found elsewhere",
+        "Worker patch must be one JSON object with summary, edits and creates",
+        "Worker 'w1' response did not change or create any files",
+    ] {
+        let err = anyhow::anyhow!("{message}");
+        assert!(!is_retryable_edit_context_error(&err), "{message}");
+    }
+}
+
+#[test]
+fn project_worker_prompt_advises_short_unique_anchor_and_plain_retry_feedback() {
+    let (_dir, files) = temp_project();
+    let w1 = cli_profile("w1", true);
+    let prompt = prompts::project_worker_prompt(
+        &w1,
+        "Raise both values",
+        "Update alpha and add a test",
+        "worktree-1-w1",
+        &files,
+        "",
+    );
+    assert!(prompt.contains("short, exact, unique anchor copied verbatim"));
+    assert!(prompt.contains("do not include line numbers or escaping mistakes"));
+    assert!(prompt.contains("Preserve the existing code style"));
+
+    let retry = prompts::project_worker_retry_prompt(&prompt);
+    assert!(retry.starts_with(&prompt));
+    assert!(retry.contains("## Retry feedback"));
+    assert!(retry.contains("shorter exact unique anchor copied verbatim"));
+    assert!(retry.contains("Do not include line numbers"));
+    assert!(!retry.contains("Edit context was not found"));
+    assert_eq!(
+        retry.matches("export const alpha = 1;").count(),
+        1,
+        "retry feedback must not repeat selected file content"
+    );
+}
+
+#[test]
+fn explore_progress_counts_are_derived_from_exact_progress_messages() {
+    let progress = super::ExploreProgress::default();
+    progress.record("search 4");
+    progress.record("open src/a.js:1-80");
+    progress.record("open src/b.js:20-40");
+    progress.record("finish 2");
+    assert_eq!(progress.summary(), (1, 4, 2));
+
+    let paths = vec!["src/a.js".to_string(), "src/b.js".to_string()];
+    let trace = prompts::selection_trace_summary_with_counts("Worker w1", &paths, 1, 4, 2);
+    assert!(trace.contains("1 search(es)"));
+    assert!(trace.contains("4 hit(s)"));
+    assert!(trace.contains("2 opened range(s)"));
+    assert!(trace.contains("selected 2 file(s)"));
+    assert!(trace.contains("src/a.js"));
+    assert!(!trace.contains("open "));
+}
+
+#[test]
 fn project_trace_summaries_identify_reads_and_changes_without_raw_content() {
     let selected = vec!["src/a.js".to_string(), "src/b.js".to_string()];
     let changed = vec!["src/a.js".to_string(), "tests/new.test.js".to_string()];
-    let selection = prompts::selection_trace_summary("Worker w1", &selected);
+    let selection = prompts::selection_trace_summary_with_counts("Worker w1", &selected, 0, 0, 0);
     assert!(selection.contains("Worker w1"));
     assert!(selection.contains("src/a.js"));
     assert!(selection.contains("src/b.js"));

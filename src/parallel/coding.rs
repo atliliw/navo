@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,81 @@ mod prompts;
 const PHASE_MERGE: &str = "merge";
 /// Event phase for lead conflict resolution calls.
 const PHASE_CONFLICT: &str = "conflict";
+/// Event phase for autonomous project exploration progress events.
+const PHASE_EXPLORE: &str = "explore";
+
+/// Counts parsed from safe exploration progress messages.
+///
+/// Only action counts are retained; raw queries, paths beyond the exact
+/// progress message and all observed file content stay out of events.
+#[derive(Debug, Default)]
+struct ExploreProgress {
+    searches: AtomicUsize,
+    hits: AtomicUsize,
+    opened: AtomicUsize,
+}
+
+impl ExploreProgress {
+    /// Record one exact progress message emitted by the exploration loop.
+    fn record(&self, message: &str) {
+        if let Some(rest) = message.strip_prefix("search ") {
+            self.searches.fetch_add(1, Ordering::Relaxed);
+            if let Ok(hits) = rest.trim().parse::<usize>() {
+                self.hits.fetch_add(hits, Ordering::Relaxed);
+            }
+        } else if message.starts_with("open ") {
+            self.opened.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Return `(searches, hits, opened)` counts collected so far.
+    fn summary(&self) -> (usize, usize, usize) {
+        (
+            self.searches.load(Ordering::Relaxed),
+            self.hits.load(Ordering::Relaxed),
+            self.opened.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Run one iterative project exploration selection and emit safe progress.
+///
+/// Each progress message is forwarded as an `explore`/`completed` parallel
+/// event on the same selection turn. Optional `budget_scope` wraps the whole
+/// selection in a parallel budget scope (used for the lead selection call);
+/// workers reuse the worker task's existing scope.
+async fn select_project_files(
+    index: &discover::Index,
+    hub: &HubConfig,
+    profile: &Profile,
+    goal: &str,
+    turn: usize,
+    budget_scope: Option<crate::runtime::budget::Budget>,
+    sink: &EventSink,
+) -> Result<(Vec<ApprovedFile>, String, (usize, usize, usize))> {
+    let progress = ExploreProgress::default();
+    let selection = if let Some(budget) = budget_scope {
+        crate::runtime::budget::parallel_scope(
+            Some(budget),
+            profile.id.clone(),
+            PHASE_PLAN.to_string(),
+            index.select(hub, profile, goal, |message| {
+                progress.record(message);
+                emit_parallel(sink, PHASE_EXPLORE, STATE_COMPLETED, profile, message, turn);
+            }),
+        )
+        .await?
+    } else {
+        index
+            .select(hub, profile, goal, |message| {
+                progress.record(message);
+                emit_parallel(sink, PHASE_EXPLORE, STATE_COMPLETED, profile, message, turn);
+            })
+            .await?
+    };
+    let counts = progress.summary();
+    Ok((selection.files, selection.context, counts))
+}
 
 /// Result returned by one spawned worker task.
 struct WorkerDone {
@@ -134,35 +210,47 @@ pub(crate) async fn implement(
     // Project mode: the lead independently selects the files it wants to read
     // from the filtered manifest before planning. This extra call is metered
     // and budgeted like any other agent call.
-    let selected_files: Vec<ApprovedFile> = if let Some(index) = project_index_base.as_ref() {
-        emit_turn_started(&sink, lead_select_turn, &lead.id);
-        let started = Instant::now();
-        let goal = prompts::selection_goal(task, None);
-        let selected = crate::runtime::budget::parallel_scope(
-            parent_budget.clone(),
-            lead.id.clone(),
-            PHASE_PLAN.to_string(),
-            index.select(hub, lead, &goal),
-        )
-        .await
-        .map_err(|err| err.context(format!("Lead '{}' file selection failed", lead.id)))?;
-        let duration = started.elapsed();
-        let paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
-        let trace = prompts::selection_trace_summary(&format!("Lead {}", lead.id), &paths);
-        emit_turn_finished(&sink, lead_select_turn, &lead.id, &trace, duration);
-        selected
-    } else {
-        files.to_vec()
-    };
+    let (selected_files, lead_context): (Vec<ApprovedFile>, String) =
+        if let Some(index) = project_index_base.as_ref() {
+            emit_turn_started(&sink, lead_select_turn, &lead.id);
+            let started = Instant::now();
+            let goal = prompts::selection_goal(task, None);
+            let (selected, context, (searches, hits, opened)) = select_project_files(
+                index,
+                hub,
+                lead,
+                &goal,
+                lead_select_turn,
+                parent_budget.clone(),
+                &sink,
+            )
+            .await
+            .map_err(|err| err.context(format!("Lead '{}' file selection failed", lead.id)))?;
+            let duration = started.elapsed();
+            let paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
+            let trace = prompts::selection_trace_summary_with_counts(
+                &format!("Lead {}", lead.id),
+                &paths,
+                searches,
+                hits,
+                opened,
+            );
+            emit_turn_finished(&sink, lead_select_turn, &lead.id, &trace, duration);
+            (selected, context)
+        } else {
+            (files.to_vec(), String::new())
+        };
 
     // Phase 1: the lead plans one task per worker from the exact selected
-    // files (and, in project scope, the filtered manifest).
+    // files, its bounded exploration observations (if any) and, in project
+    // scope, the filtered manifest.
     let planner_prompt = if project_scope {
         prompts::project_planner_prompt(
             lead,
             workers,
             task,
             &selected_files,
+            &lead_context,
             project_index_base
                 .as_ref()
                 .map(discover::Index::manifest)
@@ -688,28 +776,51 @@ async fn run_project_worker(
     emit_turn_started(sink, select_turn, &id);
     let select_started = Instant::now();
     let goal = prompts::selection_goal(task, Some(subtask));
-    let selected = index
-        .select(hub, worker, &goal)
-        .await
-        .map_err(|err| err.context(format!("Worker '{}' file selection failed", worker.id)))?;
+    let (selected, context, (searches, hits, opened)) =
+        select_project_files(index, hub, worker, &goal, select_turn, None, sink)
+            .await
+            .map_err(|err| err.context(format!("Worker '{}' file selection failed", worker.id)))?;
     let select_duration = select_started.elapsed();
     let selected_paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
-    let select_trace = prompts::selection_trace_summary(&format!("Worker {id}"), &selected_paths);
+    let select_trace = prompts::selection_trace_summary_with_counts(
+        &format!("Worker {id}"),
+        &selected_paths,
+        searches,
+        hits,
+        opened,
+    );
     emit_turn_finished(sink, select_turn, &id, &select_trace, select_duration);
 
     let tree = Tree::create(candidate, &selected)
         .with_context(|| format!("Cannot create worktree for worker '{}'", worker.id))?;
-    let prompt = prompts::project_worker_prompt(worker, task, subtask, label, &selected);
+    let prompt = prompts::project_worker_prompt(worker, task, subtask, label, &selected, &context);
     emit_turn_started(sink, edit_turn, &id);
-    let (output, edit_duration) = runner::call_agent(hub, worker, prompt).await?;
-    let contents = changes::apply_worker(tree.root(), candidate, &selected, &output)
-        .with_context(|| format!("Worker '{}' returned invalid changes", worker.id))?;
-    if contents.is_empty() {
-        bail!(
-            "Worker '{}' response did not change or create any files",
-            worker.id
-        );
-    }
+    // Both the initial call and an eligible retry belong to the same edit turn,
+    // so the turn is started once and its elapsed time covers every attempt.
+    let edit_started = Instant::now();
+    let mut attempt_prompt = prompt.clone();
+    let mut retried = false;
+    let contents = loop {
+        let (output, _) = runner::call_agent(hub, worker, attempt_prompt.clone()).await?;
+        match changes::apply_worker(tree.root(), candidate, &selected, &output) {
+            Ok(contents) if !contents.is_empty() => break contents,
+            Ok(_) => bail!(
+                "Worker '{}' response did not change or create any files",
+                worker.id
+            ),
+            Err(err) if !retried && is_retryable_edit_context_error(&err) => {
+                // The retry is a second paid call inside the same worker budget
+                // scope; refuse it when the budget cannot cover another call.
+                crate::runtime::budget::can_start_call()?;
+                retried = true;
+                attempt_prompt = prompts::project_worker_retry_prompt(&prompt);
+            }
+            Err(err) => {
+                return Err(err.context(format!("Worker '{}' returned invalid changes", worker.id)));
+            }
+        }
+    };
+    let edit_duration = edit_started.elapsed();
     let mut changed: Vec<String> = contents.keys().cloned().collect();
     changed.sort();
     let trace = prompts::project_worker_trace_summary(&id, &selected_paths, &changed);
@@ -721,6 +832,29 @@ async fn run_project_worker(
         changed,
         selected,
     })
+}
+
+/// Whether a worker change error is a pre-write edit-context validation
+/// failure that may be retried once: the `before` anchor was not found or was
+/// not unique in the current selected file content.
+fn is_retryable_edit_context_error(err: &anyhow::Error) -> bool {
+    let mut retryable = false;
+    for cause in err.chain() {
+        let message = cause.to_string();
+        // Edit errors raised while applying already-validated writes are not
+        // pre-write context validation failures and must not be retried.
+        if message.starts_with("Worker edits could not be applied")
+            || message.contains("cleanup failed")
+        {
+            return false;
+        }
+        if message.starts_with("Edit context was not found in ")
+            || message.starts_with("Edit context is not unique in ")
+        {
+            retryable = true;
+        }
+    }
+    retryable
 }
 
 /// Merge sparse project-scope worker maps. Missing paths are unchanged; new

@@ -902,6 +902,172 @@ test('duration formatting handles millisecond and minute ranges', () => {
   assert.equal(parallelTraceFormatDuration(null), '');
 });
 
+function exploreEvent(agent, name, task, atMs, turn, extra = {}) {
+  return parallelEvent('explore', 'completed', agent, name, task, atMs, turn, extra);
+}
+
+test('exploration progress is grouped per agent before a plan exists', () => {
+  const rec = record(
+    [
+      exploreEvent('lead', 'Lead Profile', 'search 4', 1000, 1),
+      exploreEvent('lead', 'Lead Profile', 'open src/router.js:1-40', 1100, 1),
+      exploreEvent('lead', 'Lead Profile', 'open src/router.js:40-80', 1200, 1),
+      exploreEvent('lead', 'Lead Profile', 'search 2', 1300, 1),
+      exploreEvent('w1', 'Worker One', 'search 5', 1150, 2),
+      exploreEvent('w1', 'Worker One', 'open src/cache.js:10-30', 1250, 2),
+      exploreEvent('w1', 'Worker One', 'finish 6', 1350, 2),
+    ],
+    { status: 'running', updated_at_ms: 1350 },
+  );
+  const model = buildParallelTrace({ record: rec, now: 2000 });
+  assert.equal(model.isParallel, true);
+  assert.equal(model.status, 'running');
+  assert.equal(model.active, true);
+  assert.equal(model.ticking, true);
+  assert.equal(model.plan, null);
+  assert.deepEqual(model.entries, []);
+  assert.deepEqual(model.workers, []);
+  assert.deepEqual(model.merges, []);
+  assert.deepEqual(model.conflicts, []);
+  assert.equal(model.synthesis, null);
+  assert.equal(model.explorations.length, 2);
+  const lead = model.explorations.find((group) => group.id === 'lead');
+  assert.equal(lead.name, 'Lead Profile');
+  assert.equal(lead.state, 'running');
+  assert.equal(lead.latestTask, 'search 2');
+  assert.equal(lead.turn, 1);
+  assert.equal(lead.actions.length, 4);
+  assert.deepEqual(lead.counts, {
+    actions: 4,
+    searches: 2,
+    hits: 6,
+    opens: 2,
+    files: 1,
+    finish: null,
+  });
+  assert.equal(lead.actions[1].kind, 'open');
+  assert.equal(lead.actions[1].path, 'src/router.js');
+  assert.equal(lead.actions[1].startLine, 1);
+  assert.equal(lead.actions[1].endLine, 40);
+  assert.equal(lead.actions[0].kind, 'search');
+  assert.equal(lead.actions[0].count, 4);
+  const worker = model.explorations.find((group) => group.id === 'w1');
+  assert.equal(worker.name, 'Worker One');
+  assert.equal(worker.state, 'completed');
+  assert.equal(worker.latestTask, 'finish 6');
+  assert.equal(worker.counts.finish, 6);
+  assert.equal(worker.counts.searches, 1);
+  assert.equal(worker.counts.hits, 5);
+  assert.equal(worker.counts.files, 1);
+  assert.equal(worker.actions.length, 3);
+  assert.equal(model.timeline.startMs, 1000);
+  assert.equal(model.timeline.endMs, 2000);
+  assert.equal(model.counts.total, 0);
+});
+
+test('finished exploration becomes historical and terminal failures close open groups', () => {
+  const completed = record(
+    [
+      exploreEvent('lead', 'Lead Profile', 'search 3', 1000, 1),
+      exploreEvent('lead', 'Lead Profile', 'open src/app.js:5-15', 1100, 1),
+      exploreEvent('lead', 'Lead Profile', 'finish 2', 1500, 1),
+    ],
+    { status: 'completed', updated_at_ms: 1500 },
+  );
+  const model = buildParallelTrace({ record: completed, now: 99999 });
+  assert.equal(model.active, false);
+  assert.equal(model.status, 'completed');
+  assert.equal(model.explorations.length, 1);
+  assert.equal(model.explorations[0].state, 'completed');
+  assert.equal(model.explorations[0].stateLabel, 'Completed');
+  assert.equal(model.explorations[0].phaseLabel, 'Explore');
+  assert.equal(model.explorations[0].counts.finish, 2);
+  assert.equal(model.explorations[0].elapsedMs, 500);
+  assert.equal(model.timeline.endMs, 1500);
+
+  const failed = record([exploreEvent('lead', 'Lead Profile', 'search 3', 1000, 1)], {
+    status: 'failed',
+    error: 'search failed',
+    updated_at_ms: 1200,
+  });
+  const failedModel = buildParallelTrace({ record: failed, now: 99999 });
+  assert.equal(failedModel.status, 'failed');
+  assert.equal(failedModel.explorations[0].state, 'failed');
+  assert.equal(failedModel.explorations[0].stateLabel, 'Failed');
+
+  const stopped = record([exploreEvent('w1', 'Worker One', 'search 1', 1000, 2)], {
+    status: 'cancelled',
+    updated_at_ms: 1400,
+  });
+  const stoppedModel = buildParallelTrace({ record: stopped, now: 99999 });
+  assert.equal(stoppedModel.status, 'cancelled');
+  assert.equal(stoppedModel.explorations[0].state, 'cancelled');
+  assert.equal(stoppedModel.explorations[0].stateLabel, 'Stopped');
+});
+
+test('exploration stays separate from worker lanes and merge nodes in full runs', () => {
+  const rec = record(
+    [
+      exploreEvent('lead', 'Lead Profile', 'search 2', 900, 1),
+      exploreEvent('lead', 'Lead Profile', 'finish 2', 950, 1),
+      ...codingEvents().filter(
+        (event) =>
+          !(event.type === 'parallel' && event.phase === 'plan' && event.state === 'queued'),
+      ),
+    ],
+    { updated_at_ms: 4400 },
+  );
+  const model = buildParallelTrace({ record: rec, now: 99999 });
+  assert.equal(model.explorations.length, 1);
+  assert.equal(model.plan.id, 'lead');
+  assert.deepEqual(
+    model.entries.map((entry) => entry.phase),
+    ['plan', 'worker', 'worker', 'merge', 'merge', 'conflict', 'synthesis'],
+  );
+  assert.deepEqual(
+    model.workers.map((worker) => worker.id),
+    ['w1', 'w2'],
+  );
+  assert.equal(model.explorations[0].state, 'completed');
+  assert.ok(model.plan);
+  const planSource = fs.readFileSync(path.join(ROOT, 'web', 'parallel-trace.js'), 'utf8');
+  assert.match(planSource, /parallelExplore/);
+  assert.match(planSource, /parallelExploreHistory/);
+  assert.match(planSource, /data-parallel-key/);
+  assert.match(planSource, /parseExploreTask/);
+});
+
+test('exploration labels and counts follow t()', () => {
+  const previous = globalThis.t;
+  globalThis.t = (key) =>
+    ({
+      Explore: 'LOC Explore',
+      Exploration: 'LOC Exploration',
+      Completed: 'LOC Completed',
+      Running: 'LOC Running',
+      '{n} search': '{n} LOC search',
+      '{n} file': '{n} LOC file',
+      '{n} hit': '{n} LOC hit',
+    })[key] || key;
+  try {
+    const model = buildParallelTrace({
+      record: record(
+        [
+          exploreEvent('lead', 'Lead Profile', 'search 1', 1000, 1),
+          exploreEvent('lead', 'Lead Profile', 'open a.js:1-2', 1100, 1),
+        ],
+        { status: 'running', updated_at_ms: 1100 },
+      ),
+      now: 1500,
+    });
+    assert.equal(model.explorations[0].phaseLabel, 'LOC Explore');
+    assert.equal(model.explorations[0].stateLabel, 'LOC Running');
+  } finally {
+    if (previous === undefined) delete globalThis.t;
+    else globalThis.t = previous;
+  }
+});
+
 test('parallel module stays browser-compatible and uses poll sync without requests', () => {
   const source = fs.readFileSync(path.join(ROOT, 'web', 'parallel-trace.js'), 'utf8');
   assert.doesNotMatch(source, /[\u4e00-\u9fff]/);
@@ -928,6 +1094,14 @@ test('parallel module stays browser-compatible and uses poll sync without reques
   assert.match(source, /parallelStripMerges/);
   assert.match(source, /parallelStripConflicts/);
   assert.match(source, /entry\.worktree/);
+  // Exploration progress stays compact, code-free and readable before plans.
+  assert.match(source, /phase === 'explore'/);
+  assert.match(source, /buildExploreSection/);
+  assert.match(source, /parallelExploreLatest/);
+  assert.match(source, /parallelExploreCounts/);
+  assert.match(source, /parallelExploreHistory/);
+  assert.match(source, /parallelStripExplore/);
+  assert.doesNotMatch(source, /explore[^\n]*raw_output/);
 });
 
 test('chat skips sequential trace and strip for parallel runs', () => {
@@ -983,4 +1157,9 @@ test('parallel chart styles define fork rails, states, strip and responsive layo
   assert.match(css, /\.parallelFile/);
   assert.match(css, /\.parallelStripMerges/);
   assert.match(css, /\.parallelStripConflicts/);
+  assert.match(css, /\.parallelExplore\b/);
+  assert.match(css, /\.parallelExploreRow/);
+  assert.match(css, /\.parallelExploreHistory/);
+  assert.match(css, /\.parallelStripExplore/);
+  assert.match(css, /\.parallelStripAction/);
 });
