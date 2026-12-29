@@ -72,6 +72,20 @@ pub enum CollaborationEvent {
         phase: String,
         report: Option<crate::delivery::Check>,
     },
+    /// A parallel-chat phase or worker transition.
+    ///
+    /// Serializes as `type: "parallel"` with phases `plan`, `worker` and
+    /// `synthesis`, states `queued`, `running`, `completed` and `failed`,
+    /// the stable profile id in `agent` and the display name in `name`.
+    Parallel {
+        phase: String,
+        state: String,
+        agent: String,
+        name: String,
+        task: String,
+        at_ms: u64,
+        turn: usize,
+    },
     /// Run completed with a final answer.
     Finished {
         /// Final answer text.
@@ -607,6 +621,35 @@ mod tests {
     use super::*;
 
     fn assert_send<T: Send>(_: T) {}
+
+    #[test]
+    fn parallel_event_serializes_with_stable_shape_and_round_trips() {
+        let event = CollaborationEvent::Parallel {
+            phase: "worker".into(),
+            state: "running".into(),
+            agent: "worker_a".into(),
+            name: "Worker A".into(),
+            task: "Inspect the input".into(),
+            at_ms: 1_700_000_000_000,
+            turn: 2,
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "parallel",
+                "phase": "worker",
+                "state": "running",
+                "agent": "worker_a",
+                "name": "Worker A",
+                "task": "Inspect the input",
+                "at_ms": 1_700_000_000_000_u64,
+                "turn": 2
+            })
+        );
+        let restored: CollaborationEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, event);
+    }
 
     #[test]
     fn public_entry_points_return_send_futures() {

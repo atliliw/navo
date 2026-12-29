@@ -169,6 +169,14 @@
                     >
                       <span data-t="Agent team"></span>
                     </button>
+                    <button
+                      type="button"
+                      class="teamModeOption"
+                      id="teamModeParallel"
+                      aria-pressed="false"
+                    >
+                      <span data-t="Parallel team"></span>
+                    </button>
                   </div>
                   <span class="teamWorkflowNote" id="teamWorkflowNote" hidden></span>
                   <div class="teamSummary" id="teamSummary" role="status" aria-live="polite"></div>
@@ -226,6 +234,56 @@
                     <span class="teamRoleMeta" id="reviewerMeta"></span>
                     <span class="teamRoleIssue" id="reviewerIssue" hidden></span>
                   </div>
+                </div>
+                <div class="parallelBuilder" id="parallelBuilder" hidden>
+                  <div class="parallelPipeline" id="parallelPipeline">
+                    <div class="parallelStep">
+                      <span class="parallelStepNum" aria-hidden="true">1</span>
+                      <span class="parallelStepText">
+                        <strong data-t="Automatic split"></strong>
+                        <small data-t="Lead plans the subtasks"></small>
+                      </span>
+                    </div>
+                    <span class="parallelArrow" aria-hidden="true">→</span>
+                    <div class="parallelStep">
+                      <span class="parallelStepNum" aria-hidden="true">2</span>
+                      <span class="parallelStepText">
+                        <strong data-t="Concurrent analysis"></strong>
+                        <small data-t="Workers run in parallel"></small>
+                      </span>
+                    </div>
+                    <span class="parallelArrow" aria-hidden="true">→</span>
+                    <div class="parallelStep">
+                      <span class="parallelStepNum" aria-hidden="true">3</span>
+                      <span class="parallelStepText">
+                        <strong data-t="Lead synthesis"></strong>
+                        <small data-t="Lead combines the results"></small>
+                      </span>
+                    </div>
+                  </div>
+                  <div class="parallelWorkersHead">
+                    <span class="parallelWorkersLabel" data-t="Workers (2–8)"></span>
+                    <span
+                      class="parallelCount"
+                      id="parallelCount"
+                      role="status"
+                      aria-live="polite"
+                    ></span>
+                  </div>
+                  <div
+                    class="parallelWorkers"
+                    id="parallelWorkers"
+                    role="group"
+                    data-label="Parallel workers"
+                  ></div>
+                  <div class="parallelIssue" id="parallelIssue" role="alert" hidden></div>
+                  <div class="parallelDisclosure" id="parallelDisclosure">
+                    <span class="parallelDisclosureMark" data-icon="test" aria-hidden="true"></span>
+                    <span
+                      data-t="Context only: agents analyze the supplied task and references. No agent can read or change project files."
+                    ></span>
+                  </div>
+                  <div class="parallelNotice" id="parallelNotice" hidden></div>
                 </div>
               </div>
               <div class="teamActions">

@@ -171,6 +171,18 @@ impl AgentIdentityBook {
                 self.learn_profile(reviewer);
             }
         }
+        // Parallel worker profiles are not part of the lead/reviewer
+        // assignment. Their display names are preserved in parallel events so
+        // historical metrics remain readable after a profile is edited.
+        for event in &record.events {
+            if let CollaborationEvent::Parallel { agent, name, .. } = event {
+                if !agent.is_empty() && !name.trim().is_empty() {
+                    self.names
+                        .entry(agent.clone())
+                        .or_insert_with(|| name.clone());
+                }
+            }
+        }
     }
 
     fn name(&self, id: &str) -> String {

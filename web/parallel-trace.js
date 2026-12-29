@@ -1,0 +1,1072 @@
+// Parallel (fork/join) chat runs: derive a plan -> workers -> synthesis model
+// from persisted Parallel and Turn events, then render the same chart inline in
+// chat and in the Activity execution trace. All timings come from event at_ms
+// values and the current clock for still-running work; nothing is invented.
+(function () {
+  const PHASES = ['plan', 'worker', 'synthesis'];
+  const SIDES = ['queued', 'running', 'completed', 'failed'];
+  const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
+  const STATUS_KEYS = {
+    queued: 'Queued',
+    running: 'Running',
+    completed: 'Completed',
+    failed: 'Failed',
+    cancelled: 'Stopped',
+  };
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  function text(value) {
+    return typeof value === 'string' ? value : value == null ? '' : String(value);
+  }
+
+  function detailOf(value) {
+    return text(value).trim();
+  }
+
+  function lower(value) {
+    return detailOf(value).toLowerCase();
+  }
+
+  function numberOf(value) {
+    if (value == null || value === '') return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+  }
+
+  // Optional translation hook supplied by the UI. Node tests and English runs
+  // without t() fall back to the English literal passed to translate().
+  function translate(key, fallback) {
+    const english = fallback === undefined ? key : fallback;
+    if (typeof t !== 'function') return english;
+    try {
+      const value = t(key);
+      return typeof value === 'string' && value && value !== key ? value : english;
+    } catch {
+      return english;
+    }
+  }
+
+  function formatLabel(key, values, fallback) {
+    const template = translate(key, fallback);
+    return template.replace(/\{(\w+)\}/g, (match, name) =>
+      Object.hasOwn(values, name) ? String(values[name]) : match,
+    );
+  }
+
+  function formatDuration(ms) {
+    const value = numberOf(ms);
+    if (value === null) return '';
+    const safe = Math.max(0, value);
+    if (safe < 1000) return Math.round(safe) + ' ms';
+    if (safe < 60000) {
+      const seconds = safe / 1000;
+      return (seconds < 10 ? seconds.toFixed(1) : String(Math.round(seconds))) + ' s';
+    }
+    const minutes = Math.floor(safe / 60000);
+    const seconds = Math.round((safe % 60000) / 1000);
+    if (minutes < 60) return minutes + 'm ' + seconds + 's';
+    return Math.floor(minutes / 60) + 'h ' + (minutes % 60) + 'm';
+  }
+
+  function statusLabelFor(status) {
+    if (status === 'queued') return typeof t === 'function' ? t('Queued') || 'Queued' : 'Queued';
+    if (status === 'running')
+      return typeof t === 'function' ? t('Running') || 'Running' : 'Running';
+    if (status === 'completed')
+      return typeof t === 'function' ? t('Completed') || 'Completed' : 'Completed';
+    if (status === 'failed') return typeof t === 'function' ? t('Failed') || 'Failed' : 'Failed';
+    if (status === 'cancelled')
+      return typeof t === 'function' ? t('Stopped') || 'Stopped' : 'Stopped';
+    return detailOf(status);
+  }
+
+  function stateLabelFor(state) {
+    if (state === 'queued') return typeof t === 'function' ? t('Queued') || 'Queued' : 'Queued';
+    if (state === 'running') return typeof t === 'function' ? t('Running') || 'Running' : 'Running';
+    if (state === 'completed')
+      return typeof t === 'function' ? t('Completed') || 'Completed' : 'Completed';
+    if (state === 'failed') return typeof t === 'function' ? t('Failed') || 'Failed' : 'Failed';
+    if (state === 'cancelled')
+      return typeof t === 'function' ? t('Stopped') || 'Stopped' : 'Stopped';
+    return typeof t === 'function' ? t('Queued') || 'Queued' : 'Queued';
+  }
+
+  function phaseLabelFor(phase) {
+    if (phase === 'plan') return typeof t === 'function' ? t('Plan') || 'Plan' : 'Plan';
+    if (phase === 'worker') return typeof t === 'function' ? t('Worker') || 'Worker' : 'Worker';
+    if (phase === 'synthesis')
+      return typeof t === 'function' ? t('Synthesis') || 'Synthesis' : 'Synthesis';
+    return detailOf(phase);
+  }
+
+  function isParallelRecord(record) {
+    if (!record || typeof record !== 'object' || !Array.isArray(record.events)) return false;
+    return record.events.some(
+      (event) => event && typeof event === 'object' && lower(event.type) === 'parallel',
+    );
+  }
+
+  function profileNames(record) {
+    const names = new Map();
+    const add = (profile) => {
+      if (!profile || typeof profile !== 'object') return;
+      const id = detailOf(profile.id);
+      const name = detailOf(profile.name);
+      if (id && name) names.set(id, name);
+    };
+    const assignment =
+      record && record.assignment && typeof record.assignment === 'object'
+        ? record.assignment
+        : null;
+    if (assignment) {
+      add(assignment.lead);
+      add(assignment.reviewer);
+      for (const key of ['workers', 'parallel', 'participants']) {
+        if (Array.isArray(assignment[key])) assignment[key].forEach(add);
+      }
+    }
+    const leadId = detailOf(record && record.lead_id) || detailOf(record && record.lead_agent);
+    const leadName = detailOf(record && record.lead_name);
+    if (leadId && leadName && !names.has(leadId)) names.set(leadId, leadName);
+    return names;
+  }
+
+  function turnFinishes(events) {
+    const map = new Map();
+    for (const event of events) {
+      if (!event || typeof event !== 'object' || lower(event.type) !== 'turn_finished') continue;
+      const turn = numberOf(event.turn);
+      if (turn === null) continue;
+      const output =
+        detailOf(event.raw_output) || detailOf(event.final_text) || detailOf(event.output);
+      map.set(turn, { output, agent: detailOf(event.agent) });
+    }
+    return map;
+  }
+
+  function clampPercent(value) {
+    if (!Number.isFinite(value)) return 0;
+    return Math.max(0, Math.min(100, value));
+  }
+
+  function computeOverlap(workers, now) {
+    const pairs = [];
+    const intervals = new Map();
+    for (const worker of workers) {
+      if (worker.startedAtMs === null || worker.effectiveEndMs === null) continue;
+      if (worker.effectiveEndMs <= worker.startedAtMs) continue;
+      intervals.set(worker.key, {
+        worker,
+        start: worker.startedAtMs,
+        end: worker.effectiveEndMs,
+      });
+    }
+    const active = [...intervals.values()];
+    for (let left = 0; left < active.length; left += 1) {
+      for (let right = left + 1; right < active.length; right += 1) {
+        const a = active[left];
+        const b = active[right];
+        const start = Math.max(a.start, b.start);
+        const end = Math.min(a.end, b.end);
+        if (end <= start) continue;
+        const ms = end - start;
+        pairs.push({
+          a: a.worker.id,
+          b: b.worker.id,
+          aKey: a.worker.key,
+          bKey: b.worker.key,
+          startMs: start,
+          endMs: end,
+          ms,
+        });
+        for (const worker of [a.worker, b.worker]) {
+          worker.overlapCount = (worker.overlapCount || 0) + 1;
+          worker.overlapMs = Math.max(worker.overlapMs || 0, ms);
+        }
+      }
+    }
+    // Sweep execution intervals from real running starts to real ends so the
+    // reported concurrency peak cannot exceed what the timestamps support.
+    const edges = [];
+    for (const item of active) {
+      edges.push({ at: item.start, delta: 1 });
+      edges.push({ at: item.end, delta: -1 });
+    }
+    edges.sort((left, right) => left.at - right.at || left.delta - right.delta);
+    let current = 0;
+    let maxConcurrent = 0;
+    for (const edge of edges) {
+      current += edge.delta;
+      if (current > maxConcurrent) maxConcurrent = current;
+    }
+    let spanStart = null;
+    let spanEnd = null;
+    for (const item of active) {
+      if (spanStart === null || item.start < spanStart) spanStart = item.start;
+      if (spanEnd === null || item.end > spanEnd) spanEnd = item.end;
+    }
+    return {
+      pairs,
+      maxConcurrent,
+      overlappingWorkers: workers.filter((worker) => (worker.overlapCount || 0) > 0).length,
+      workerSpanMs:
+        spanStart !== null && spanEnd !== null ? Math.max(0, spanEnd - spanStart) : null,
+      now,
+    };
+  }
+
+  function buildParallelTrace(options = {}) {
+    const record = options.record && typeof options.record === 'object' ? options.record : null;
+    if (!isParallelRecord(record)) return null;
+    const now = numberOf(options.now) ?? Date.now();
+    const events = Array.isArray(record.events) ? record.events : [];
+    const finishes = turnFinishes(events);
+    const names = profileNames(record);
+    const assignment =
+      record.assignment && typeof record.assignment === 'object' ? record.assignment : null;
+    const leadFallback =
+      detailOf(record.lead_id) ||
+      detailOf(record.lead_agent) ||
+      detailOf(assignment && assignment.lead && assignment.lead.id) ||
+      detailOf(assignment && assignment.lead && assignment.lead.engine) ||
+      'lead';
+    const entries = [];
+    const byKey = new Map();
+    let earliest = null;
+    let latest = null;
+    let order = 0;
+
+    for (const raw of events) {
+      if (!raw || typeof raw !== 'object' || lower(raw.type) !== 'parallel') continue;
+      const phase = lower(raw.phase);
+      const state = lower(raw.state);
+      if (!PHASES.includes(phase) || !SIDES.includes(state)) continue;
+      let agent = detailOf(raw.agent);
+      if (!agent) {
+        if (phase === 'worker') continue;
+        agent = leadFallback;
+      }
+      const key = phase + '|' + agent;
+      let entry = byKey.get(key);
+      if (!entry) {
+        entry = {
+          key,
+          id: agent,
+          name: '',
+          phase,
+          state: 'queued',
+          task: '',
+          turn: null,
+          error: '',
+          queuedAtMs: null,
+          startedAtMs: null,
+          endedAtMs: null,
+          order: order++,
+          eventCount: 0,
+        };
+        byKey.set(key, entry);
+        entries.push(entry);
+      }
+      entry.eventCount += 1;
+      const at = numberOf(raw.at_ms);
+      if (at !== null) {
+        if (earliest === null || at < earliest) earliest = at;
+        if (latest === null || at > latest) latest = at;
+      }
+      const name = detailOf(raw.name);
+      if (name) entry.name = name;
+      const task = detailOf(raw.task);
+      if (task) entry.task = task;
+      const turn = numberOf(raw.turn);
+      if (turn !== null && entry.turn === null) entry.turn = turn;
+      if (detailOf(raw.error)) entry.error = detailOf(raw.error);
+      if (state === 'queued') {
+        if (at !== null && entry.queuedAtMs === null) entry.queuedAtMs = at;
+        if (entry.state !== 'running' && !TERMINAL.has(entry.state)) entry.state = 'queued';
+      } else if (state === 'running') {
+        if (at !== null && entry.startedAtMs === null) entry.startedAtMs = at;
+        if (!TERMINAL.has(entry.state)) entry.state = 'running';
+      } else {
+        if (at !== null) entry.endedAtMs = at;
+        entry.state = state;
+        if (state === 'failed' && detailOf(raw.error)) entry.error = detailOf(raw.error);
+      }
+    }
+
+    if (!entries.length) return null;
+
+    let status = lower(record.status);
+    if (!Object.hasOwn(STATUS_KEYS, status)) {
+      if (entries.some((entry) => entry.state === 'failed')) status = 'failed';
+      else if (entries.some((entry) => entry.state === 'running')) status = 'running';
+      else if (entries.some((entry) => entry.state === 'queued')) status = 'queued';
+      else if (entries.every((entry) => entry.state === 'completed')) status = 'completed';
+      else status = '';
+    }
+    const active = status === 'queued' || status === 'running';
+    const recordEndMs = numberOf(record.updated_at_ms);
+    const recordTask = detailOf(record.task);
+
+    for (const entry of entries) {
+      if (!entry.name) {
+        entry.name = names.get(entry.id) || (entry.phase === 'worker' ? entry.id : leadFallback);
+      }
+      if (!entry.task && entry.phase === 'plan') entry.task = recordTask;
+      // Reflect a terminal session status when the persisted event stream was
+      // cut short by a failure or cancellation before an entry emitted its end.
+      if (status === 'cancelled') {
+        if (entry.state !== 'completed' && entry.state !== 'failed') entry.state = 'cancelled';
+      } else if (status === 'failed') {
+        if (entry.state === 'running') entry.state = 'failed';
+        else if (entry.state === 'queued') entry.state = 'cancelled';
+      } else if (status === 'completed') {
+        if (entry.state === 'running') entry.state = 'completed';
+        else if (entry.state === 'queued') entry.state = 'cancelled';
+      }
+      let end = entry.endedAtMs;
+      if (end === null && entry.state === 'running' && active) {
+        end = Math.max(now, entry.startedAtMs ?? now);
+      } else if (
+        end === null &&
+        !active &&
+        entry.startedAtMs !== null &&
+        entry.state !== 'queued'
+      ) {
+        const fallback =
+          recordEndMs !== null && recordEndMs >= entry.startedAtMs ? recordEndMs : latest;
+        if (fallback !== null && fallback >= entry.startedAtMs) end = fallback;
+      }
+      entry.effectiveEndMs = end;
+      entry.overlapCount = 0;
+      entry.overlapMs = 0;
+    }
+
+    const timelineStart = earliest;
+    let timelineEnd = latest;
+    if (active && timelineStart !== null) {
+      timelineEnd = Math.max(timelineEnd === null ? timelineStart : timelineEnd, now);
+    } else if (!active) {
+      // A terminal record may close an entry at updated_at_ms without a final
+      // parallel event; keep the shared axis wide enough for that real stamp.
+      for (const entry of entries) {
+        if (entry.effectiveEndMs === null) continue;
+        if (timelineEnd === null || entry.effectiveEndMs > timelineEnd) {
+          timelineEnd = entry.effectiveEndMs;
+        }
+      }
+    }
+    const spanMs =
+      timelineStart !== null && timelineEnd !== null
+        ? Math.max(0, timelineEnd - timelineStart)
+        : null;
+
+    for (const entry of entries) {
+      const finish = entry.turn !== null ? finishes.get(entry.turn) : null;
+      if (finish && (!finish.agent || finish.agent === entry.id)) {
+        entry.detail = finish.output;
+      } else if (entry.turn === null && entry.phase === 'worker') {
+        // Persisted history always carries turns; keep a narrow agent fallback
+        // for older partial records where a worker turn number is missing.
+        const matches = [...finishes.entries()].filter(
+          ([, item]) => item.agent && item.agent === entry.id,
+        );
+        entry.detail = matches.length === 1 ? matches[0][1].output : '';
+      } else {
+        entry.detail = '';
+      }
+      const startMs = entry.startedAtMs;
+      const spanStartMs = entry.startedAtMs ?? entry.queuedAtMs;
+      entry.elapsedMs =
+        startMs !== null && entry.effectiveEndMs !== null
+          ? Math.max(0, entry.effectiveEndMs - startMs)
+          : null;
+      entry.elapsed = formatDuration(entry.elapsedMs);
+      entry.stateLabel = stateLabelFor(entry.state);
+      entry.phaseLabel = phaseLabelFor(entry.phase);
+      if (
+        timelineStart !== null &&
+        timelineEnd !== null &&
+        timelineEnd > timelineStart &&
+        spanStartMs !== null
+      ) {
+        const span = timelineEnd - timelineStart;
+        const spanEnd = entry.effectiveEndMs ?? spanStartMs;
+        const left = clampPercent(((spanStartMs - timelineStart) / span) * 100);
+        entry.leftPct = left;
+        entry.widthPct = clampPercent(
+          Math.min(100 - left, ((Math.max(spanStartMs, spanEnd) - spanStartMs) / span) * 100),
+        );
+      } else {
+        entry.leftPct = 0;
+        entry.widthPct = 0;
+      }
+    }
+
+    const plan = entries.find((entry) => entry.phase === 'plan') || null;
+    const synthesis = entries.find((entry) => entry.phase === 'synthesis') || null;
+    const workers = entries
+      .filter((entry) => entry.phase === 'worker')
+      .sort(
+        (left, right) =>
+          (left.turn === null ? Number.MAX_SAFE_INTEGER : left.turn) -
+            (right.turn === null ? Number.MAX_SAFE_INTEGER : right.turn) ||
+          left.order - right.order,
+      );
+    const ordered = [plan, ...workers, synthesis].filter(Boolean);
+    const overlap = computeOverlap(workers, now);
+    const counts = {
+      total: ordered.length,
+      queued: 0,
+      running: 0,
+      completed: 0,
+      failed: 0,
+      cancelled: 0,
+    };
+    for (const entry of ordered) {
+      if (Object.hasOwn(counts, entry.state)) counts[entry.state] += 1;
+    }
+    const errors = [];
+    for (const entry of ordered) {
+      if (entry.error) errors.push({ agent: entry.id, name: entry.name, text: entry.error });
+    }
+    const recordError = detailOf(record.error);
+    if (recordError && !errors.some((item) => item.text === recordError)) {
+      errors.push({ agent: '', name: '', text: recordError });
+    }
+    return {
+      isParallel: true,
+      recordId: detailOf(record.id),
+      status,
+      statusLabel: statusLabelFor(status),
+      active,
+      ticking: active && timelineStart !== null,
+      startedAtMs: timelineStart,
+      endedAtMs: active ? null : timelineEnd,
+      elapsedMs: spanMs,
+      elapsed: formatDuration(spanMs),
+      plan,
+      workers,
+      synthesis,
+      entries: ordered,
+      timeline: { startMs: timelineStart, endMs: timelineEnd, spanMs },
+      overlap,
+      counts,
+      errors,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering helpers. DOM code only runs in a browser; pure derivation above
+  // stays available for Node tests through module.exports.
+  // ---------------------------------------------------------------------------
+  const hasDom = typeof document !== 'undefined';
+  const chartStates = new WeakMap();
+  const entries = new Map();
+  const stripState = {
+    node: null,
+    sig: '',
+    ticking: false,
+    startedAtMs: null,
+  };
+
+  function el(tag, cls, value, parent) {
+    const item = document.createElement(tag);
+    if (cls) item.className = cls;
+    if (value) item.textContent = value;
+    if (parent) parent.append(item);
+    return item;
+  }
+
+  function svgEl(tag, attrs, parent) {
+    const item = document.createElementNS(SVG_NS, tag);
+    for (const [name, value] of Object.entries(attrs || {})) item.setAttribute(name, value);
+    if (parent) parent.append(item);
+    return item;
+  }
+
+  function forkIcon(size) {
+    const svg = svgEl('svg', {
+      viewBox: '0 0 24 24',
+      width: String(size || 16),
+      height: String(size || 16),
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.8',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    });
+    svgEl('path', { d: 'M3 12h4M7 12l6-6h5M7 12l6 6h5M7 12h11' }, svg);
+    svgEl('circle', { cx: '3', cy: '12', r: '1.6', fill: 'currentColor', stroke: 'none' }, svg);
+    svgEl('circle', { cx: '19', cy: '6', r: '1.6', fill: 'currentColor', stroke: 'none' }, svg);
+    svgEl('circle', { cx: '19', cy: '12', r: '1.6', fill: 'currentColor', stroke: 'none' }, svg);
+    svgEl('circle', { cx: '19', cy: '18', r: '1.6', fill: 'currentColor', stroke: 'none' }, svg);
+    return svg;
+  }
+
+  function workspaceOf(record) {
+    const own = detailOf(record && record.workspace);
+    if (own) return own;
+    try {
+      if (typeof config !== 'undefined' && config && typeof config.workspace === 'string') {
+        return config.workspace;
+      }
+    } catch {
+      // Page configuration is absent in isolated tests.
+    }
+    return '';
+  }
+
+  function entryKey(workspace, id) {
+    return String(workspace || '') + '\u0000' + String(id || '');
+  }
+
+  function localeTag() {
+    try {
+      if (typeof document !== 'undefined' && document.documentElement?.lang) {
+        return document.documentElement.lang;
+      }
+    } catch {
+      // Fall back to the language flag below.
+    }
+    return typeof en !== 'undefined' && en ? 'en-GB' : 'zh-CN';
+  }
+
+  function clockText(ms) {
+    const value = numberOf(ms);
+    if (value === null) return '';
+    try {
+      return new Date(value).toLocaleTimeString(localeTag(), {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      });
+    } catch {
+      return '';
+    }
+  }
+
+  function staticLabels() {
+    return {
+      title:
+        typeof t === 'function'
+          ? t('Parallel execution') || 'Parallel execution'
+          : 'Parallel execution',
+      live: typeof t === 'function' ? t('Live') || 'Live' : 'Live',
+      elapsed: typeof t === 'function' ? t('Elapsed time') || 'Elapsed time' : 'Elapsed time',
+      plan: typeof t === 'function' ? t('Plan') || 'Plan' : 'Plan',
+      workers: typeof t === 'function' ? t('Workers') || 'Workers' : 'Workers',
+      synthesis: typeof t === 'function' ? t('Synthesis') || 'Synthesis' : 'Synthesis',
+      time: typeof t === 'function' ? t('Time') || 'Time' : 'Time',
+      details: typeof t === 'function' ? t('Details') || 'Details' : 'Details',
+      noOutput:
+        typeof t === 'function'
+          ? t('No output recorded yet.') || 'No output recorded yet.'
+          : 'No output recorded yet.',
+      noOverlap:
+        typeof t === 'function'
+          ? t('No worker overlap') || 'No worker overlap'
+          : 'No worker overlap',
+    };
+  }
+
+  function summaryStats(model) {
+    const stats = [];
+    const count = model.workers.length;
+    stats.push(
+      formatLabel(
+        count === 1 ? '{n} worker' : '{n} workers',
+        { n: count },
+        count === 1 ? '{n} worker' : '{n} workers',
+      ),
+    );
+    if (count > 1) {
+      if (model.overlap.overlappingWorkers > 0) {
+        const overlapping = model.overlap.overlappingWorkers;
+        stats.push(
+          formatLabel(
+            overlapping === 1 ? '{n} overlapping worker' : '{n} overlapping workers',
+            { n: overlapping },
+            overlapping === 1 ? '{n} overlapping worker' : '{n} overlapping workers',
+          ),
+        );
+      } else {
+        stats.push(translate('No worker overlap', 'No worker overlap'));
+      }
+      if (model.overlap.maxConcurrent > 1) {
+        stats.push(
+          formatLabel(
+            'Up to {n} concurrent',
+            { n: model.overlap.maxConcurrent },
+            'Up to {n} concurrent',
+          ),
+        );
+      }
+    }
+    return stats;
+  }
+
+  function laneTitle(entry, model) {
+    if (!entry) return '';
+    const parts = [entry.name || entry.id, entry.phaseLabel, entry.stateLabel];
+    if (entry.elapsed) parts.push(entry.elapsed);
+    const overlapLabel = overlapBadgeText(entry);
+    if (overlapLabel) parts.push(overlapLabel);
+    return parts.filter(Boolean).join(' · ');
+  }
+
+  function overlapBadgeText(entry) {
+    if (!entry || entry.phase !== 'worker' || !entry.overlapCount) return '';
+    const count = entry.overlapCount;
+    const key = count === 1 ? 'Overlaps {n} worker' : 'Overlaps {n} workers';
+    const label = formatLabel(key, { n: count }, key);
+    return entry.overlapMs ? label + ' · ' + formatDuration(entry.overlapMs) : label;
+  }
+
+  function buildLaneRow(entry, parent) {
+    const details = el('details', 'parallelLaneDetails', '', parent);
+    details.dataset.parallelKey = entry.key;
+    details.dataset.phase = entry.phase;
+    details.dataset.state = entry.state;
+    const summary = el('summary', 'parallelRow', '', details);
+    summary.title = laneTitle(entry);
+    const rail = el('span', 'parallelRail', '', summary);
+    rail.dataset.phase = entry.phase;
+    rail.setAttribute('aria-hidden', 'true');
+    const meta = el('div', 'parallelLaneMeta', '', summary);
+    const top = el('div', 'parallelLaneTop', '', meta);
+    const dot = el('span', 'parallelAgentDot', '', top);
+    dot.dataset.state = entry.state;
+    dot.setAttribute('aria-hidden', 'true');
+    const name = el('strong', 'parallelLaneName', entry.name || entry.id, top);
+    name.title = entry.name || entry.id;
+    el('span', 'parallelPhaseChip', entry.phaseLabel, top).dataset.phase = entry.phase;
+    const state = el('span', 'parallelState', '', top);
+    state.dataset.state = entry.state;
+    el('i', 'parallelStateDot', '', state);
+    state.append(document.createTextNode(entry.stateLabel));
+    const info = el('div', 'parallelMetaLine', '', meta);
+    if (entry.elapsed) {
+      const elapsed = el('span', 'parallelElapsed', entry.elapsed, info);
+      elapsed.dataset.parallelElapsed = 'true';
+      elapsed.title = translate('Elapsed time', 'Elapsed time') + ': ' + entry.elapsed;
+    }
+    if (entry.phase === 'worker' && entry.overlapCount > 0) {
+      const overlap = el('span', 'parallelOverlap', overlapBadgeText(entry), info);
+      overlap.title = overlapBadgeText(entry);
+    }
+    if (entry.task) {
+      const task = el('div', 'parallelTask', entry.task, meta);
+      task.title = entry.task;
+    }
+    const track = el('div', 'parallelTrack', '', summary);
+    const bar = el('div', 'parallelBar', '', track);
+    bar.dataset.state = entry.state;
+    bar.style.left = entry.leftPct.toFixed(2) + '%';
+    bar.style.width = entry.widthPct.toFixed(2) + '%';
+    bar.title = laneTitle(entry);
+    const detail = el('div', 'parallelDetail', '', details);
+    if (entry.error && entry.error !== entry.detail) {
+      const error = el('div', 'parallelError', entry.error, detail);
+      error.title = entry.error;
+    }
+    if (entry.detail) {
+      el('pre', 'parallelOutput', entry.detail, detail);
+    } else {
+      const empty = el(
+        'pre',
+        'parallelOutput is-empty',
+        translate('No output recorded yet.', 'No output recorded yet.'),
+        detail,
+      );
+      empty.setAttribute(
+        'aria-label',
+        translate('No output recorded yet.', 'No output recorded yet.'),
+      );
+    }
+    return details;
+  }
+
+  function buildChartHeader(model, labels, parent) {
+    const head = el('header', 'parallelHead', '', parent);
+    const heading = el('div', 'parallelHeading', '', head);
+    const mark = el('span', 'parallelMark', '', heading);
+    mark.setAttribute('aria-hidden', 'true');
+    mark.append(forkIcon(18));
+    const titles = el('div', 'parallelTitleWrap', '', heading);
+    const row = el('div', 'parallelTitleRow', '', titles);
+    el('strong', 'parallelTitle', labels.title, row);
+    if (model.active) {
+      const live = el('span', 'parallelLive', '', row);
+      el('i', 'parallelLiveDot', '', live);
+      live.append(document.createTextNode(labels.live));
+    }
+    const sub = el('div', 'parallelSub', '', titles);
+    const status = el('span', 'parallelStatusChip', '', sub);
+    status.dataset.status = model.status || '';
+    el('i', 'parallelStatusDot', '', status);
+    status.append(document.createTextNode(model.statusLabel || model.status || ''));
+    if (model.elapsed) {
+      const elapsed = el('span', 'parallelElapsed parallelTotalElapsed', model.elapsed, sub);
+      elapsed.dataset.parallelElapsed = 'true';
+      elapsed.title = labels.elapsed + ': ' + model.elapsed;
+    }
+    const stats = el('div', 'parallelStats', '', head);
+    for (const item of summaryStats(model)) el('span', 'parallelStat', item, stats);
+  }
+
+  function buildAxis(model, labels, parent) {
+    const start = model.timeline.startMs;
+    const end = model.timeline.endMs;
+    if (start === null || end === null || model.timeline.spanMs === null) return;
+    const axis = el('div', 'parallelAxis', '', parent);
+    el('span', 'parallelAxisRail', '', axis).setAttribute('aria-hidden', 'true');
+    el('span', 'parallelAxisLabel', labels.time, axis);
+    const track = el('div', 'parallelAxisTrack', '', axis);
+    const startText = clockText(start);
+    const endText = clockText(end);
+    if (startText) el('span', 'parallelAxisTick is-start', startText, track);
+    if (endText) el('span', 'parallelAxisTick is-end', endText, track);
+  }
+
+  function buildChartFragment(model, labels) {
+    const fragment = document.createDocumentFragment();
+    buildChartHeader(model, labels, fragment);
+    buildAxis(model, labels, fragment);
+    const body = el('div', 'parallelChart', '', fragment);
+    if (model.plan) buildLaneRow(model.plan, body);
+    if (model.workers.length) {
+      const workers = el('div', 'parallelWorkersGroup', '', body);
+      for (const worker of model.workers) workers.append(buildLaneRow(worker, workers));
+    }
+    if (model.synthesis) buildLaneRow(model.synthesis, body);
+    return fragment;
+  }
+
+  function collectOpenKeys(container, state) {
+    if (!state) return;
+    for (const details of container.querySelectorAll('details[data-parallel-key]')) {
+      const key = details.dataset.parallelKey || '';
+      if (!key) continue;
+      if (details.open) state.openKeys.add(key);
+      else state.openKeys.delete(key);
+    }
+  }
+
+  function applyOpenKeys(container, state) {
+    if (!state) return;
+    for (const details of container.querySelectorAll('details[data-parallel-key]')) {
+      const key = details.dataset.parallelKey || '';
+      if (state.openKeys.has(key)) details.open = true;
+    }
+  }
+
+  function withPreservedScroll(node, mutate) {
+    if (!hasDom || !node || !node.isConnected) {
+      mutate();
+      return;
+    }
+    let scroller = null;
+    try {
+      scroller = node.closest('#log') || document.getElementById('log');
+    } catch {
+      scroller = null;
+    }
+    if (!scroller) {
+      mutate();
+      return;
+    }
+    const wasBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    mutate();
+    if (wasBottom) scroller.scrollTop = scroller.scrollHeight;
+  }
+
+  function modelSignature(model, labels, now) {
+    return JSON.stringify([
+      model.recordId,
+      model.status,
+      model.statusLabel,
+      model.active,
+      model.ticking,
+      model.elapsedMs,
+      model.elapsed,
+      model.timeline,
+      model.overlap.maxConcurrent,
+      model.overlap.overlappingWorkers,
+      model.overlap.workerSpanMs,
+      labels,
+      model.entries.map((entry) => [
+        entry.key,
+        entry.id,
+        entry.name,
+        entry.phase,
+        entry.phaseLabel,
+        entry.state,
+        entry.stateLabel,
+        entry.task,
+        entry.turn,
+        entry.detail,
+        entry.error,
+        entry.startedAtMs,
+        entry.endedAtMs,
+        entry.queuedAtMs,
+        entry.elapsedMs,
+        entry.elapsed,
+        entry.leftPct,
+        entry.widthPct,
+        entry.overlapCount,
+        entry.overlapMs,
+      ]),
+      model.ticking ? Math.floor(now / 1000) : 0,
+    ]);
+  }
+
+  function paintChart(section, record, options = {}) {
+    if (!hasDom || !section || !record) return null;
+    const now = numberOf(options.now) ?? Date.now();
+    const model = buildParallelTrace({ record, now });
+    if (!model) return null;
+    const variant = options.variant || section.dataset.parallelVariant || 'chat';
+    const labels = staticLabels();
+    const sig = modelSignature(model, labels, now);
+    let state = chartStates.get(section);
+    if (!state) {
+      state = { recordId: model.recordId, sig: '', openKeys: new Set() };
+      chartStates.set(section, state);
+    }
+    if (state.recordId !== model.recordId) {
+      state.recordId = model.recordId;
+      state.sig = '';
+      state.openKeys = new Set();
+    }
+    if (state.sig === sig && section.querySelector('.parallelHead')) return model;
+    collectOpenKeys(section, state);
+    state.sig = sig;
+    // Restore open details by re-applying keys after the rebuilt DOM exists.
+    const fragment = buildChartFragment(model, labels);
+    const applyKeys = () => {
+      section.replaceChildren(fragment);
+      applyOpenKeys(section, state);
+      section.dataset.parallelTrace = model.recordId;
+      section.dataset.parallelVariant = variant;
+      section.dataset.status = model.status || '';
+      section.dataset.parallelActive = model.active ? 'true' : 'false';
+      section.setAttribute('aria-label', labels.title);
+    };
+    if (variant === 'chat' && options.adjustScroll !== false && section.isConnected) {
+      withPreservedScroll(section, applyKeys);
+    } else {
+      applyKeys();
+    }
+    return model;
+  }
+
+  function pruneEntries() {
+    for (const [key, entry] of [...entries]) {
+      if (!entry || !entry.node || !entry.node.isConnected) entries.delete(key);
+    }
+  }
+
+  function parallelTraceMount(record, parent, options = {}) {
+    if (!hasDom || !record || !parent || !isParallelRecord(record)) return null;
+    pruneEntries();
+    const section = el('section', 'parallelTrace', '', parent);
+    const workspace = workspaceOf(record);
+    const id = detailOf(record.id);
+    section.dataset.parallelTrace = id;
+    section.dataset.parallelVariant = options.variant || 'chat';
+    section.setAttribute('aria-label', translate('Parallel execution', 'Parallel execution'));
+    const model = paintChart(section, record, { ...options, variant: options.variant || 'chat' });
+    if (!model) {
+      section.remove();
+      return null;
+    }
+    entries.set(entryKey(workspace, id), {
+      node: section,
+      workspace,
+      id,
+      record,
+    });
+    return section;
+  }
+
+  function parallelTraceSync(record, options = {}) {
+    if (!hasDom || !record || !isParallelRecord(record)) return null;
+    pruneEntries();
+    const entry = entries.get(entryKey(workspaceOf(record), detailOf(record.id)));
+    if (!entry || !entry.node || !entry.node.isConnected) return null;
+    entry.record = record;
+    return paintChart(entry.node, record, {
+      ...options,
+      variant: 'chat',
+      adjustScroll: options.adjustScroll !== false,
+    });
+  }
+
+  // Monitor mode: reuse the chart inside the selected execution trace canvas
+  // and replace any sequential trace content for parallel runs.
+  function parallelTraceRender(container, record, options = {}) {
+    if (!hasDom || !container) return null;
+    const existing = container.querySelector(':scope > .parallelTrace');
+    if (!record || !isParallelRecord(record)) {
+      if (existing) existing.remove();
+      return null;
+    }
+    let section = existing;
+    if (!section) {
+      container.replaceChildren();
+      section = el('section', 'parallelTrace parallelTraceMonitor', '', container);
+      section.dataset.parallelVariant = 'monitor';
+    }
+    section.setAttribute('aria-label', translate('Parallel execution', 'Parallel execution'));
+    const model = paintChart(section, record, {
+      ...options,
+      variant: 'monitor',
+      adjustScroll: false,
+    });
+    if (!model) section.remove();
+    return model;
+  }
+
+  function hideStrip() {
+    if (!hasDom) return;
+    const nodes = [...document.querySelectorAll('[data-parallel-trace-strip]')];
+    const node = nodes[0] || stripState.node;
+    for (const extra of nodes.slice(1)) extra.remove();
+    if (!node) return;
+    node.hidden = true;
+    node.dataset.status = '';
+    node.dataset.parallelActive = 'false';
+    if (node.childNodes.length) node.replaceChildren();
+    stripState.node = node;
+    stripState.sig = '';
+    stripState.ticking = false;
+    stripState.startedAtMs = null;
+  }
+
+  function ensureStripNode() {
+    const stage = document.getElementById('stage');
+    if (!stage) return null;
+    const nodes = [...document.querySelectorAll('[data-parallel-trace-strip]')];
+    let node = nodes[0] || null;
+    for (const extra of nodes.slice(1)) extra.remove();
+    if (!node) {
+      node = el('div', 'parallelStrip', '');
+      node.dataset.parallelTraceStrip = '';
+      node.hidden = true;
+      node.setAttribute('role', 'group');
+      node.setAttribute('aria-label', translate('Parallel execution', 'Parallel execution'));
+    }
+    const logNode = document.getElementById('log');
+    const anchor = logNode && logNode.parentNode === stage ? logNode : null;
+    if (node.parentNode !== stage || (anchor && node.nextSibling !== anchor)) {
+      stage.insertBefore(node, anchor || stage.firstChild);
+    }
+    stripState.node = node;
+    return node;
+  }
+
+  function buildStripContent(node, model, labels) {
+    const inner = el('div', 'parallelStripInner', '');
+    const mark = el('span', 'parallelStripMark', '', inner);
+    mark.setAttribute('aria-hidden', 'true');
+    mark.append(forkIcon(14));
+    const flow = el('div', 'parallelStripFlow', '', inner);
+    flow.setAttribute('role', 'list');
+    const appendChip = (entry) => {
+      const chip = el('span', 'parallelStripChip', '', flow);
+      chip.dataset.state = entry.state;
+      chip.setAttribute('role', 'listitem');
+      chip.title = laneTitle(entry, model);
+      el('i', 'parallelStripDot', '', chip).setAttribute('aria-hidden', 'true');
+      el('span', 'parallelStripName', entry.name || entry.id, chip);
+      el('span', 'parallelStripState', entry.stateLabel, chip);
+    };
+    if (model.plan) {
+      appendChip(model.plan);
+      if (model.workers.length) {
+        const split = el('span', 'parallelStripSep', '', flow);
+        split.setAttribute('aria-hidden', 'true');
+        split.append(forkIcon(12));
+      }
+    }
+    if (model.workers.length) {
+      const group = el('span', 'parallelStripGroup', '', flow);
+      group.setAttribute('role', 'listitem');
+      group.setAttribute('aria-label', labels.workers + ' · ' + model.workers.length);
+      for (const worker of model.workers) {
+        const holder = el('span', 'parallelStripGroupItem', '', group);
+        const chip = el('span', 'parallelStripChip', '', holder);
+        chip.dataset.state = worker.state;
+        chip.title = laneTitle(worker, model);
+        el('i', 'parallelStripDot', '', chip).setAttribute('aria-hidden', 'true');
+        el('span', 'parallelStripName', worker.name || worker.id, chip);
+        el('span', 'parallelStripState', worker.stateLabel, chip);
+      }
+    }
+    if (model.workers.length && model.synthesis) {
+      const join = el('span', 'parallelStripSep', '', flow);
+      join.setAttribute('aria-hidden', 'true');
+      join.textContent = '⋈';
+    }
+    if (model.synthesis) appendChip(model.synthesis);
+    if (model.elapsed) {
+      const elapsed = el('span', 'parallelStripElapsed', model.elapsed, inner);
+      elapsed.dataset.parallelStripElapsed = '';
+      elapsed.title = labels.elapsed + ': ' + model.elapsed;
+    }
+    node.replaceChildren(inner);
+  }
+
+  // Compact status strip above the scrollable log for active parallel runs.
+  // It reads the same model as the inline chart and never issues requests.
+  function parallelTraceStripSync(record, options = {}) {
+    if (!hasDom) return;
+    if (!record || !isParallelRecord(record)) {
+      hideStrip();
+      return;
+    }
+    const now = numberOf(options.now) ?? Date.now();
+    const model = buildParallelTrace({ record, now });
+    if (!model || !model.active || !model.entries.length) {
+      hideStrip();
+      return;
+    }
+    const node = ensureStripNode();
+    if (!node) return;
+    node.hidden = false;
+    node.dataset.status = model.status || '';
+    node.dataset.parallelActive = 'true';
+    const labels = staticLabels();
+    node.setAttribute('aria-label', labels.title);
+    const sig = modelSignature(model, labels, now);
+    stripState.ticking = model.ticking;
+    stripState.startedAtMs = model.startedAtMs;
+    if (sig !== stripState.sig || !node.firstChild) {
+      stripState.sig = sig;
+      buildStripContent(node, model, labels);
+    }
+  }
+
+  if (typeof globalThis !== 'undefined') {
+    globalThis.parallelTraceIsParallel = isParallelRecord;
+    globalThis.buildParallelTrace = buildParallelTrace;
+    globalThis.parallelTraceMount = parallelTraceMount;
+    globalThis.parallelTraceSync = parallelTraceSync;
+    globalThis.parallelTraceRender = parallelTraceRender;
+    globalThis.parallelTraceStripSync = parallelTraceStripSync;
+    globalThis.parallelTraceFormatDuration = formatDuration;
+  }
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      buildParallelTrace,
+      parallelTraceIsParallel: isParallelRecord,
+      parallelTraceFormatDuration: formatDuration,
+      parallelTraceMount,
+      parallelTraceSync,
+      parallelTraceRender,
+      parallelTraceStripSync,
+    };
+  }
+})();

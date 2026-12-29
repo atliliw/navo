@@ -68,6 +68,7 @@ const label = (s) =>
     }[s],
   );
 const active = (r) => r && ['queued', 'running'].includes(r.status);
+const parallelTeamMode = () => typeof isParallelTeamActive === 'function' && isParallelTeamActive();
 const agent = (a) => {
   const name =
     typeof profileEngineName === 'function'
@@ -130,17 +131,23 @@ function preferences() {
     b = profile(reviewer.value)?.name || '—';
   el('leadIcon').innerHTML = icon(engine);
   el('leadIcon').className = engine;
-  el('sub').textContent = format(
-    peer.checked ? '{lead} leads · {peer} reviews' : '{lead} works independently',
-    { lead: a, peer: b },
-  );
-  if (
-    peer.checked &&
-    typeof sameModelReview === 'function' &&
-    sameModelReview(leadProfile, profile(reviewer.value), apiConnections)
-  ) {
-    el('sub').textContent +=
-      ' · ' + t('Same connection and model: not an independent model check.');
+  const parallel = parallelTeamMode();
+  if (parallel) {
+    el('sub').textContent =
+      typeof parallelTeamSummary === 'function' ? parallelTeamSummary() : t('Parallel team');
+  } else {
+    el('sub').textContent = format(
+      peer.checked ? '{lead} leads · {peer} reviews' : '{lead} works independently',
+      { lead: a, peer: b },
+    );
+    if (
+      peer.checked &&
+      typeof sameModelReview === 'function' &&
+      sameModelReview(leadProfile, profile(reviewer.value), apiConnections)
+    ) {
+      el('sub').textContent +=
+        ' · ' + t('Same connection and model: not an independent model check.');
+    }
   }
   const issue = teamIssue();
   if (issue) el('sub').textContent = issue;
@@ -149,9 +156,11 @@ function preferences() {
   if (typeof renderApiNotice === 'function') renderApiNotice();
   if (typeof renderPlan === 'function') renderPlan();
   if (typeof syncTeamBuilder === 'function') syncTeamBuilder();
+  else if (typeof syncParallelTeam === 'function') syncParallelTeam();
 }
 function teamIssue() {
   if (!config) return '';
+  if (parallelTeamMode()) return typeof parallelTeamIssue === 'function' ? parallelTeamIssue() : '';
   const required = [lead.value, peer.checked && reviewer.value].filter(Boolean);
   for (const id of required) {
     const person = profile(id);
@@ -226,6 +235,72 @@ function translate() {
 // An earlier poll or open must never replace a newer selection or its draft.
 let epoch = 0;
 const drafts = new Map();
+// The queued response has no events yet and SessionRecord does not persist
+// parallel_ids. Remember submitted workers by record id until history is
+// available from the persisted parallel events.
+const parallelSubmissions = new Map();
+function rememberParallelSubmission(recordId, workerIds) {
+  if (typeof recordId !== 'string' || !recordId) return;
+  const workers = (Array.isArray(workerIds) ? workerIds : []).filter(
+    (id) => typeof id === 'string' && id,
+  );
+  if (workers.length) parallelSubmissions.set(recordId, workers);
+  else parallelSubmissions.delete(recordId);
+}
+function isParallelEvent(event, phase) {
+  return (
+    !!event &&
+    typeof event === 'object' &&
+    String(event.type).toLowerCase() === 'parallel' &&
+    String(event.phase).toLowerCase() === phase
+  );
+}
+// Derive stable worker profile ids in turn order from persisted events.
+function parallelWorkersFromEvents(events) {
+  const byAgent = new Map();
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!isParallelEvent(event, 'worker')) continue;
+    const agent = typeof event.agent === 'string' ? event.agent.trim() : '';
+    const turn = Number(event.turn);
+    if (!agent || !Number.isFinite(turn)) continue;
+    const known = byAgent.get(agent);
+    if (!known || turn < known.turn) byAgent.set(agent, { agent, turn });
+  }
+  return [...byAgent.values()]
+    .sort((left, right) => left.turn - right.turn)
+    .map((entry) => entry.agent);
+}
+function parallelTeamForRecord(next) {
+  if (!next || typeof next !== 'object') return null;
+  const events = Array.isArray(next.events) ? next.events : [];
+  const eventWorkers = parallelWorkersFromEvents(events);
+  const remembered =
+    typeof next.id === 'string' && next.id ? parallelSubmissions.get(next.id) : null;
+  const workers = eventWorkers.length
+    ? eventWorkers
+    : Array.isArray(remembered)
+      ? remembered.slice()
+      : [];
+  if (!workers.length) return null;
+  const plan = events.find((event) => isParallelEvent(event, 'plan'));
+  const planLead = typeof plan?.agent === 'string' ? plan.agent.trim() : '';
+  const leadId = [next.assignment?.lead?.id, next.lead_id, planLead]
+    .map((id) => (typeof id === 'string' ? id.trim() : ''))
+    .find(Boolean);
+  return leadId ? { leadId, workers } : null;
+}
+function restoreParallelHistory(next) {
+  if (typeof restoreParallelTeamDraft !== 'function') return false;
+  const team = parallelTeamForRecord(next);
+  // Never guess a replacement when the recorded lead is unavailable.
+  if (!team || !profile(team.leadId)?.enabled) return false;
+  peer.checked = false;
+  selectors(team.leadId, '', '');
+  if (!restoreParallelTeamDraft({ parallel: true, parallelWorkers: team.workers })) return false;
+  if (typeof noteTeamManual === 'function') noteTeamManual();
+  preferences();
+  return true;
+}
 function saveDraft() {
   const key = draftKey();
   if (task.value || references.length)
@@ -243,6 +318,8 @@ function saveDraft() {
       baselineReset: !!el('baselineReset')?.checked,
       handoff: typeof pendingHandoff !== 'undefined' ? pendingHandoff : null,
       apiFiles: typeof apiFilesDraft === 'function' ? apiFilesDraft() : null,
+      parallel: parallelTeamMode(),
+      parallelWorkers: typeof parallelTeamWorkers === 'function' ? parallelTeamWorkers() : [],
     });
   else drafts.delete(key);
 }
@@ -251,24 +328,28 @@ function restoreDraft(next = null) {
   task.value = draft?.text || '';
   references = draft?.references || [];
   renderReferences();
+  const draftParallel = draft?.parallel === true && !draft?.workflow;
   // A handoff is addressed to a particular agent. Browsing another chat
   // must never silently replace it with the global default.
   if (
     draft &&
     !active(next) &&
     profile(draft.lead)?.enabled &&
-    (!draft.review || profile(draft.reviewer)?.enabled) &&
+    (draftParallel || !draft.review || profile(draft.reviewer)?.enabled) &&
     (!draft.workflow || catalog.workflows.some((f) => f.id === draft.workflow && usable(f)))
   ) {
-    peer.checked = draft.review;
+    peer.checked = draftParallel ? false : draft.review;
     // A restored draft is an explicit choice for this task; project defaults
     // must not silently replace it.
     if (typeof noteTeamManual === 'function') noteTeamManual();
     selectors(draft.lead, draft.reviewer, draft.workflow);
+    if (typeof restoreParallelTeamDraft === 'function')
+      restoreParallelTeamDraft(draftParallel ? draft : { parallel: false, parallelWorkers: [] });
     el('suite').value = draft.suite;
     el('repairs').value = draft.repairs;
     if (typeof restorePlanDraft === 'function') restorePlanDraft(draft);
     if (typeof restoreApiFiles === 'function') restoreApiFiles(draft.apiFiles);
+    preferences();
   } else {
     if (draft && !active(next))
       warn(t('Previous configuration unavailable. Check the team before sending.'));
@@ -278,6 +359,9 @@ function restoreDraft(next = null) {
 }
 
 function configureSession(next) {
+  // Fresh tasks and sessions without a draft start from the recorded team,
+  // never from a stale parallel selection.
+  if (typeof resetParallelTeam === 'function') resetParallelTeam();
   // Existing sessions keep their recorded assignment. Only a fresh task may
   // inherit the project default team.
   if (typeof notePolicySession === 'function') notePolicySession(next);
@@ -319,6 +403,10 @@ function configureSession(next) {
     assignment?.workflow?.id,
   );
   if (typeof applyProjectPolicyDefault === 'function') applyProjectPolicyDefault();
+  // Parallel sessions record workers in parallel events instead of assignment
+  // fields. Restore that team so queued, running and historical records show
+  // the correct mode instead of falling back to single-agent defaults.
+  restoreParallelHistory(next);
 }
 
 async function openSession(requested, { record = null, background = false, folder = null } = {}) {
@@ -396,6 +484,9 @@ async function refreshCurrentTurn(ticket) {
   if (ticket !== epoch || busy) return;
   current = next;
   liveParent = live;
+  // Worker events arrive after the plan finishes; restore the running record's
+  // team as soon as persisted events reveal it.
+  if (!parallelTeamMode()) restoreParallelHistory(next);
   render();
   if (!active(next)) showFiles();
 }
@@ -433,6 +524,33 @@ async function sync() {
 
 function sessionRequest(text) {
   if (!folders.includes(config.workspace)) throw Error(t('Re-add this project first'));
+  if (parallelTeamMode()) {
+    const issue = teamIssue();
+    if (issue) throw Error(issue);
+    const request = {
+      task: text,
+      references: references.map(({ id, part }) => ({ id, part })),
+      project: config.workspace,
+      delivery: null,
+      profile_id: lead.value,
+      parallel_ids: typeof parallelTeamWorkers === 'function' ? parallelTeamWorkers() : [],
+      peer_review: false,
+      reviewer_id: null,
+      workflow_id: null,
+      revision: catalog.revision,
+      parent_id: current?.workspace === config.workspace ? selected : null,
+    };
+    // Pin every API participant, including workers behind a local CLI lead.
+    const involved = [lead.value, ...request.parallel_ids]
+      .map((id) => profile(id))
+      .filter((person) => person && isApiProfile(person));
+    if (involved.length)
+      request.connection_revisions =
+        typeof parallelTeamConnectionRevisions === 'function'
+          ? parallelTeamConnectionRevisions(involved, apiConnections)
+          : connectionRevisionsFor(involved, apiConnections);
+    return request;
+  }
   if (!lead.value || (peer.checked && !reviewer.value))
     throw Error(t('Enable matching agents first'));
   const suite = el('suite').value;
@@ -543,8 +661,17 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
           : '';
       const leadProfile = profile(lead.value);
       const reviewerProfile = peer.checked ? profile(reviewer.value) : null;
-      const consent =
-        typeof apiConsentModel === 'function'
+      const parallelRequest =
+        Array.isArray(request.parallel_ids) && request.parallel_ids.length > 0;
+      const consent = parallelRequest
+        ? typeof parallelTeamConsentModel === 'function'
+          ? parallelTeamConsentModel({
+              leadProfile,
+              workerProfiles: request.parallel_ids.map((id) => profile(id)).filter(Boolean),
+              connections: apiConnections,
+            })
+          : { required: false, entries: [] }
+        : typeof apiConsentModel === 'function'
           ? apiConsentModel({
               request,
               leadProfile,
@@ -568,6 +695,8 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
     submittedRequest = request;
     const record = await api('sessions', request);
     if (!checkSuite) {
+      if (Array.isArray(request.parallel_ids))
+        rememberParallelSubmission(record.id, request.parallel_ids);
       task.value = '';
       references = [];
       renderReferences();

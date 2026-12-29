@@ -4,7 +4,7 @@
 
 The first launch uses Simplified Chinese for Chinese browser locales and English otherwise. Use **ZH** or **EN** in the header to switch languages. The browser remembers this preference. Project names, chat history, agent output and file contents stay in their original language. Windows controls the language of native system menus. Keep interface text in English and add translations in `web/locales/zh-CN.json`.
 
-Navo runs Claude Code, Codex and Custom API agents on a project. Assign a lead, request a peer review, and follow the work in a local web interface. The optional delivery mode runs the project's tests before accepting a result. Custom API agents do not require Claude Code or Codex.
+Navo runs Claude Code, Codex and Custom API agents on a project. Assign a lead, request a peer review, or run a parallel team that splits a question across several agents, and follow the work in a local web interface. The optional delivery mode runs the project's tests before accepting a result. Custom API agents do not require Claude Code or Codex.
 
 ## Get started
 
@@ -63,6 +63,14 @@ Click **Add project folder** beside **Projects**. The Windows picker opens near 
 Each task binds to a folder at submission. One desktop instance runs tasks sequentially. Other instances and the A2A server use separate queues. Stopping a task leaves existing file changes in place.
 
 Send follow-ups in the same composer, including while a response is running. The sidebar keeps one entry titled from the first request. **New task** starts a separate conversation. Selecting an earlier turn or replying from another window continues the latest turn. Existing replies to the same message are shown in send order without modifying the original files. The task board still tracks each run separately. The prompt includes up to six earlier exchanges, capped at 12,000 characters. Each CLI turn starts a fresh process; each Custom API turn sends one HTTP request. While a task runs, the UI polls for progress every 400 ms. Expand the timeline to inspect output and message handoffs. **Files** shows current disk contents and previews up to 256 KiB per file.
+
+### Parallel team
+
+Choose **New task → Parallel team**, select a lead and 2–8 distinct workers, then send a question. Use this mode for read-only analysis of the context you supply. For changes to project files, choose a verified delivery task.
+
+The lead assigns one subtask to each worker. An invalid plan stops the run before workers start. Each worker receives the task and supplied context, works concurrently with the others and returns its findings to the lead. The lead combines the findings into one reply. A successful run normally uses one call per worker plus two calls for planning and synthesis.
+
+Follow the overlapping timelines in chat or open **Activity → Execution trace** to inspect the assignments and results.
 
 ### Custom API agents
 

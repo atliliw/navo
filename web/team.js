@@ -15,6 +15,7 @@
       flow: el('flow'),
       single: el('teamModeSingle'),
       team: el('teamModeTeam'),
+      parallel: el('teamModeParallel'),
       leadRole: el('leadRole'),
       reviewerRole: el('reviewerRole'),
       relation: el('teamRelation'),
@@ -131,6 +132,14 @@
       t('Reviewer');
     const issue = typeof teamIssue === 'function' ? teamIssue() : '';
     if (issue) return { text: issue, tone: 'error' };
+    const parallel = typeof isParallelTeamActive === 'function' && isParallelTeamActive();
+    if (parallel) {
+      return {
+        text:
+          typeof parallelTeamSummary === 'function' ? parallelTeamSummary() : t('Parallel team'),
+        tone: typeof parallelTeamTone === 'function' ? parallelTeamTone() : 'normal',
+      };
+    }
     if (workflowActive && workflow) {
       const text = team
         ? format('Workflow {name}: {lead} runs first, then {reviewer} reviews in sequence.', {
@@ -166,22 +175,29 @@
     };
   }
 
-  function renderMode(nodes, team, locked, workflowActive) {
+  function renderMode(nodes, team, locked, workflowActive, parallel) {
     const singleDisabled = locked || workflowActive;
     const teamDisabled =
       locked || workflowActive || !nodes.reviewer?.value || (nodes.peer.disabled && !team);
+    const parallelDisabled = locked || workflowActive;
     if (nodes.single) {
-      nodes.single.setAttribute('aria-pressed', String(!team));
+      nodes.single.setAttribute('aria-pressed', String(!team && !parallel));
       nodes.single.disabled = singleDisabled;
     }
     if (nodes.team) {
-      nodes.team.setAttribute('aria-pressed', String(team));
+      nodes.team.setAttribute('aria-pressed', String(team && !parallel));
       nodes.team.disabled = teamDisabled;
       const needsReviewer = teamDisabled && !locked && !workflowActive;
       nodes.team.title = needsReviewer
         ? t('No compatible reviewer is available for this lead agent.')
         : '';
       nodes.team.setAttribute('aria-label', t('Agent team'));
+    }
+    if (nodes.parallel) {
+      nodes.parallel.setAttribute('aria-pressed', String(parallel));
+      nodes.parallel.disabled = parallelDisabled;
+      nodes.parallel.setAttribute('aria-label', t('Parallel team'));
+      nodes.parallel.title = workflowActive ? t('Choose Custom team to use a parallel team.') : '';
     }
     if (nodes.single) nodes.single.setAttribute('aria-label', t('Single agent'));
   }
@@ -200,17 +216,29 @@
   }
 
   function renderTeam(nodes) {
-    const team = !!nodes.peer.checked;
     const locked = !!nodes.flow?.disabled;
     const workflowId = nodes.flow?.value || '';
     const workflow = workflowFor(workflowId);
+    const parallelKnown = typeof isParallelTeamActive === 'function';
+    // A workflow or sequential team choice supersedes the parallel mode;
+    // clear the parallel flag so incompatible modes can never be dispatched.
+    if (workflowId && parallelKnown && isParallelTeamActive()) {
+      if (typeof deactivateParallelTeam === 'function') deactivateParallelTeam();
+    }
+    let parallel = !workflowId && parallelKnown && isParallelTeamActive();
+    let team = !!nodes.peer.checked;
+    if (parallel && team) {
+      if (typeof deactivateParallelTeam === 'function') deactivateParallelTeam();
+      parallel = false;
+    }
     nodes.builder.classList.toggle('is-team', team);
-    nodes.builder.classList.toggle('is-single', !team);
+    nodes.builder.classList.toggle('is-single', !team && !parallel);
+    nodes.builder.classList.toggle('is-parallel', parallel);
     nodes.builder.classList.toggle('is-locked', locked);
     const reviewerVisible = team && !nodes.reviewer.hidden;
     if (nodes.reviewerRole) nodes.reviewerRole.hidden = !reviewerVisible;
     if (nodes.relation) nodes.relation.hidden = !reviewerVisible;
-    renderMode(nodes, team, locked, !!workflowId);
+    renderMode(nodes, team, locked, !!workflowId, parallel);
     renderWorkflowNote(nodes, workflowId, workflow);
     decorateOptions(nodes.lead);
     decorateOptions(nodes.reviewer);
@@ -234,6 +262,7 @@
     syncing = true;
     try {
       renderTeam(nodes);
+      if (typeof syncParallelTeam === 'function') syncParallelTeam();
     } finally {
       syncing = false;
     }
@@ -244,7 +273,16 @@
     if (!nodes.peer || !nodes.builder) return;
     if (nodes.peer.disabled || nodes.flow?.disabled || nodes.flow?.value) return;
     if (team && !nodes.reviewer?.value) return;
-    if (nodes.peer.checked === team) return;
+    const parallelActive = typeof isParallelTeamActive === 'function' && isParallelTeamActive();
+    if (parallelActive && typeof deactivateParallelTeam === 'function') deactivateParallelTeam();
+    if (nodes.peer.checked === team) {
+      if (parallelActive) {
+        if (typeof noteTeamManual === 'function') noteTeamManual();
+        if (typeof preferences === 'function') preferences();
+        else syncTeamBuilder();
+      }
+      return;
+    }
     nodes.peer.checked = team;
     // Trigger the existing change handler so validation, storage and drafts
     // continue to follow the original #peer checkbox.

@@ -1,6 +1,23 @@
 // Render an ordered conversation. Only the latest turn has a full event
 // stream, while earlier turns use lightweight summaries and transcript links.
 let liveParent = null;
+
+// Resolve the parallel trace module at call time so classic script order and
+// Node-style test loaders both work regardless of registration timing.
+function chatParallelApi(name) {
+  const root = typeof globalThis !== 'undefined' ? globalThis : null;
+  return root && typeof root[name] === 'function' ? root[name] : null;
+}
+
+function chatIsParallelRecord(r) {
+  const check = chatParallelApi('parallelTraceIsParallel');
+  if (!check || !r) return false;
+  try {
+    return check(r) === true;
+  } catch {
+    return false;
+  }
+}
 function renderLive(parent, text) {
   const parts = text.split(/(^› [^\n]*)/gm);
   let tools = [];
@@ -183,6 +200,7 @@ function renderRunDetails(r, assigned) {
 
 function renderLatestTurn(r) {
   const running = active(r);
+  const parallel = chatIsParallelRecord(r);
   const assigned = (key) => {
     const people = [r.assignment?.lead, r.assignment?.reviewer].filter(Boolean);
     const found = people.find((p) => p.id === key || p.engine === key);
@@ -204,18 +222,38 @@ function renderLatestTurn(r) {
   const roleIcon = roleProfile?.engine || (Object.hasOwn(icons, r.lead_agent) ? r.lead_agent : '');
   node('div', r.task, 'question content', article);
   showSources(r, article);
-  // The compact topology and timeline stay visible for every turn, including
-  // single-agent runs, while the existing Run trace button remains below it.
-  if (typeof chatTraceMount === 'function') {
-    try {
-      chatTraceMount(r, article, { liveParent });
-    } catch (error) {
-      warn(error);
+  // Parallel runs use a fork/join chart with their own expandable outputs;
+  // sequential runs keep the existing compact topology and timeline.
+  let runningAgent = null;
+  if (chatIsParallelRecord(r)) {
+    const mountParallel = chatParallelApi('parallelTraceMount');
+    if (mountParallel) {
+      try {
+        mountParallel(r, article, { liveParent });
+      } catch (error) {
+        warn(error);
+      }
     }
+    // Parallel runs skip renderRunDetails, so keep the monitor drill-down
+    // entry point available alongside the fork/join chart.
+    if (!article.querySelector(':scope > .traceRunButton')) {
+      const trace = node('button', t('Run trace'), 'reportLink traceRunButton', article);
+      trace.type = 'button';
+      trace.onclick = () => openRunTrace(r.id);
+    }
+  } else {
+    // The compact topology and timeline stay visible for every turn, including
+    // single-agent runs, while the existing Run trace button remains below it.
+    if (typeof chatTraceMount === 'function') {
+      try {
+        chatTraceMount(r, article, { liveParent });
+      } catch (error) {
+        warn(error);
+      }
+    }
+    runningAgent = renderRunDetails(r, assigned);
   }
-  const runningAgent = renderRunDetails(r, assigned);
   if (r.delivery || r.purpose) evidence(r, article);
-  const role = r.delivery && running && !runningAgent ? 'navo' : runningAgent || r.lead_agent;
   const local = r.delivery?.check_only;
   const failedCheck = r.status === 'failed' && latestReport(r)?.passed === false;
   if (local || failedCheck) {
@@ -224,25 +262,35 @@ function renderLatestTurn(r) {
     if (running && r.live) renderLive(article, r.live);
     return;
   }
-  const by = node(
-    'div',
-    (r.delivery && running && !runningAgent ? 'Navo' : assigned(role)) +
-      (r.status === 'completed' && !r.delivery && !r.purpose ? '' : ' · ' + runLabel(r)),
-    'by ' + (roleIcon || role),
-    article,
-  );
-  const iconKey =
-    role === 'navo' ? 'navo' : Object.hasOwn(icons, role) ? role : roleProfile?.engine || roleIcon;
-  if (iconKey && Object.hasOwn(icons, iconKey))
-    by.insertAdjacentHTML('afterbegin', icon(iconKey, 21));
-  if (running) node('i', '', r.status, by);
-  if (r.output) handoffButton(r, by);
-  if (r.output)
-    node('button', t('Copy'), '', by).onclick = () =>
-      navigator.clipboard
-        .writeText(r.output)
-        .then(() => warn(t('Copied')))
-        .catch(warn);
+  // Active parallel runs rely on the fork/join chart and strip for per-agent
+  // state. Rendering the shared lead byline below them would misleadingly show
+  // the lead as running while workers execute, so keep it for terminal runs.
+  if (!parallel || !running) {
+    const role = r.delivery && running && !runningAgent ? 'navo' : runningAgent || r.lead_agent;
+    const by = node(
+      'div',
+      (r.delivery && running && !runningAgent ? 'Navo' : assigned(role)) +
+        (r.status === 'completed' && !r.delivery && !r.purpose ? '' : ' · ' + runLabel(r)),
+      'by ' + (roleIcon || role),
+      article,
+    );
+    const iconKey =
+      role === 'navo'
+        ? 'navo'
+        : Object.hasOwn(icons, role)
+          ? role
+          : roleProfile?.engine || roleIcon;
+    if (iconKey && Object.hasOwn(icons, iconKey))
+      by.insertAdjacentHTML('afterbegin', icon(iconKey, 21));
+    if (running) node('i', '', r.status, by);
+    if (r.output) handoffButton(r, by);
+    if (r.output)
+      node('button', t('Copy'), '', by).onclick = () =>
+        navigator.clipboard
+          .writeText(r.output)
+          .then(() => warn(t('Copied')))
+          .catch(warn);
+  }
   if (running && r.live) renderLive(article, r.live);
   else
     node(
@@ -270,12 +318,39 @@ function render() {
     turns = conversation(selected),
     history = turns.slice(0, -1);
   // Keep the compact progress strip above the log in sync on every poll,
-  // including when the article itself is left untouched below.
-  if (typeof chatTraceStripSync === 'function') {
-    try {
-      chatTraceStripSync(r);
-    } catch (error) {
-      warn(error);
+  // including when the article itself is left untouched below. Parallel runs
+  // own a compact fork/join strip; the sequential strip must not linger.
+  const parallel = chatIsParallelRecord(r);
+  const syncParallelStrip = chatParallelApi('parallelTraceStripSync');
+  if (parallel) {
+    if (typeof chatTraceStripSync === 'function') {
+      try {
+        chatTraceStripSync(null);
+      } catch (error) {
+        warn(error);
+      }
+    }
+    if (syncParallelStrip) {
+      try {
+        syncParallelStrip(r);
+      } catch (error) {
+        warn(error);
+      }
+    }
+  } else {
+    if (syncParallelStrip) {
+      try {
+        syncParallelStrip(null);
+      } catch (error) {
+        warn(error);
+      }
+    }
+    if (typeof chatTraceStripSync === 'function') {
+      try {
+        chatTraceStripSync(r);
+      } catch (error) {
+        warn(error);
+      }
     }
   }
   // Live output can change between two events. Avoid rebuilding the article
@@ -299,7 +374,16 @@ function render() {
     // The existing poll already calls render() on every tick. Let the compact
     // trace react to chain updates in place without rebuilding the article or
     // taking over the reader's scroll position.
-    if (typeof chatTraceSync === 'function') {
+    if (parallel) {
+      const syncParallel = chatParallelApi('parallelTraceSync');
+      if (syncParallel) {
+        try {
+          syncParallel(r);
+        } catch (error) {
+          warn(error);
+        }
+      }
+    } else if (typeof chatTraceSync === 'function') {
       try {
         chatTraceSync(r);
       } catch (error) {

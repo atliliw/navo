@@ -6,6 +6,8 @@
 //! share the same clock, call counter and usage counters without changing
 //! the public signatures of the execution modules.
 
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -160,10 +162,6 @@ struct Inner {
     calls: u32,
     reported_tokens: u64,
     missing_usage: u32,
-    /// Number of terminal usage events recorded by the active scope. A call
-    /// guard compares this count with its starting value to distinguish a
-    /// reported zero from a missing usage event.
-    usage_events: u64,
     phase: String,
     phase_started: Instant,
     phases: Vec<PhaseReport>,
@@ -176,6 +174,9 @@ struct Inner {
     inherited_calls: u32,
     /// Indexes into `ledger` for calls whose guard is still alive.
     active_calls: Vec<usize>,
+    /// Ledger indexes that received a terminal usage event. Tracking this per
+    /// call keeps concurrent or overlapping reservations independent.
+    reported_calls: HashSet<usize>,
     lead_id: String,
     reviewer_id: Option<String>,
     stop_reason: Option<String>,
@@ -225,6 +226,27 @@ impl Inner {
         }
     }
 
+    /// Resolve the phase that should receive a usage event. Normal scopes keep
+    /// flushing the shared phase clock; parallel scopes never touch the shared
+    /// phase and instead use the call's recorded phase.
+    fn event_phase_name(&mut self, target: Option<usize>, parallel_phase: Option<&str>) -> String {
+        if let Some(ctx_phase) = parallel_phase {
+            if let Some(index) = target {
+                if let Some(call) = self.ledger.get(index) {
+                    return call.phase.clone();
+                }
+            }
+            return ctx_phase.to_string();
+        }
+        if self.phase.is_empty() {
+            self.phase = "run".to_string();
+        }
+        self.flush_phase(Instant::now());
+        self.phase.clone()
+    }
+
+    /// Flush the shared phase clock and return the entry for the current
+    /// coordinator phase, creating it if the phase is still empty.
     fn current_phase_mut(&mut self) -> &mut PhaseReport {
         let now = Instant::now();
         if self.phase.is_empty() {
@@ -288,7 +310,6 @@ impl Budget {
             calls: 0,
             reported_tokens: 0,
             missing_usage: 0,
-            usage_events: 0,
             phase: String::new(),
             phase_started: now,
             phases: Vec::new(),
@@ -298,6 +319,7 @@ impl Budget {
             ledger: Vec::new(),
             inherited_calls: 0,
             active_calls: Vec::new(),
+            reported_calls: HashSet::new(),
             lead_id: String::new(),
             reviewer_id: None,
             stop_reason: None,
@@ -368,28 +390,28 @@ impl Budget {
     {
         self.begin()?;
         let current = self.clone();
-        BUDGET
-            .scope(
-                current.clone(),
-                async move {
-                    let mut guard = ScopeGuard::new(current.clone());
-                    let result = match current.deadline() {
-                        Some(deadline) => match tokio::time::timeout_at(deadline, future).await {
-                            Ok(result) => result,
-                            Err(_) => {
-                                current.stop(STOP_MAX_SECONDS);
-                                let max = current.limit_seconds().unwrap_or_default();
-                                Err(anyhow!(
-                                    "Agent run timed out: execution time limit of {max} second(s) reached"
-                                ))
-                            }
-                        },
-                        None => future.await,
-                    };
-                    guard.complete();
-                    result
+        let scoped = async move {
+            let mut guard = ScopeGuard::new(current.clone());
+            let result = match current.deadline() {
+                Some(deadline) => match tokio::time::timeout_at(deadline, future).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        current.stop(STOP_MAX_SECONDS);
+                        let max = current.limit_seconds().unwrap_or_default();
+                        Err(anyhow!(
+                            "Agent run timed out: execution time limit of {max} second(s) reached"
+                        ))
+                    }
                 },
-            )
+                None => future.await,
+            };
+            guard.complete();
+            result
+        };
+        // Each task tracks its own active ledger index so overlapping calls
+        // attribute usage to the reservation made by that task.
+        BUDGET
+            .scope(self.clone(), CALL_INDEX.scope(Cell::new(None), scoped))
             .await
     }
 
@@ -465,6 +487,11 @@ impl Budget {
     }
 
     pub(crate) fn set_phase(&self, name: &str) {
+        // Diagnostic phase switches inside a parallel worker must not mutate
+        // the shared phase used by the coordinator or other workers.
+        if parallel_context().is_some() {
+            return;
+        }
         self.lock().set_phase(name);
     }
 
@@ -480,31 +507,45 @@ impl Budget {
     }
 
     pub(crate) fn reserve_call(&self) -> Result<CallGuard> {
+        let parallel = parallel_context();
         let mut inner = self.lock();
         call_gate(&mut inner)?;
         inner.calls = inner.calls.saturating_add(1);
-        let usage_before = inner.usage_events;
-        if inner.phase.is_empty() {
-            inner.phase = "run".to_string();
-        }
-        let phase = inner.phase.clone();
-        let profile_id = inner.profile_for_phase(&phase);
+        let (phase, profile_id, parallel_call) = match &parallel {
+            Some(context) => (context.phase.clone(), context.profile_id.clone(), true),
+            None => {
+                if inner.phase.is_empty() {
+                    inner.phase = "run".to_string();
+                }
+                let phase = inner.phase.clone();
+                let profile_id = inner.profile_for_phase(&phase);
+                (phase, profile_id, false)
+            }
+        };
         let index = inner.ledger.len();
         inner.ledger.push(CallRecord {
             call_id: uuid::Uuid::new_v4().to_string(),
-            phase,
+            phase: phase.clone(),
             profile_id,
             ..CallRecord::default()
         });
         inner.active_calls.push(index);
-        let entry = inner.current_phase_mut();
-        entry.calls = entry.calls.saturating_add(1);
+        if parallel_call {
+            // Parallel workers record their fixed phase without flushing or
+            // mutating the coordinator's shared phase timing.
+            let entry = inner.phase_entry_mut(&phase);
+            entry.calls = entry.calls.saturating_add(1);
+        } else {
+            let entry = inner.current_phase_mut();
+            entry.calls = entry.calls.saturating_add(1);
+        }
+        let previous_call = CALL_INDEX.try_with(|cell| cell.replace(Some(index))).ok();
         Ok(CallGuard {
             budget: self.clone(),
-            usage_before,
             started: false,
             started_at: None,
             index,
+            previous_call,
         })
     }
 
@@ -524,20 +565,25 @@ impl Budget {
         stop_reason: Option<&str>,
     ) {
         let total = input.saturating_add(output);
+        let parallel = parallel_context();
+        let task_call = current_call_index();
         let mut inner = self.lock();
-        // Count the terminal event even when the token total is zero so a
-        // reported zero is not confused with missing usage.
-        inner.usage_events = inner.usage_events.saturating_add(1);
+        let target = task_call.or_else(|| inner.active_calls.last().copied());
         inner.reported_tokens = inner.reported_tokens.saturating_add(total);
         inner.cache_read_tokens = inner.cache_read_tokens.saturating_add(cache_read);
         inner.cache_write_tokens = inner.cache_write_tokens.saturating_add(cache_write);
+        let phase_name = inner.event_phase_name(
+            target,
+            parallel.as_ref().map(|context| context.phase.as_str()),
+        );
         {
-            let entry = inner.current_phase_mut();
+            let entry = inner.phase_entry_mut(&phase_name);
             entry.reported_tokens = entry.reported_tokens.saturating_add(total);
             entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(cache_read);
             entry.cache_write_tokens = entry.cache_write_tokens.saturating_add(cache_write);
         }
-        if let Some(index) = inner.active_calls.last().copied() {
+        let mut reported_index = None;
+        if let Some(index) = target {
             if let Some(call) = inner.ledger.get_mut(index) {
                 call.input_tokens = call.input_tokens.saturating_add(input);
                 call.output_tokens = call.output_tokens.saturating_add(output);
@@ -546,7 +592,13 @@ impl Budget {
                 if let Some(reason) = stop_reason {
                     call.stop_reason = Some(reason.to_string());
                 }
+                reported_index = Some(index);
             }
+        }
+        // Count the terminal event per call, even for reported zeros, so
+        // concurrent calls cannot mask each other's missing usage.
+        if let Some(index) = reported_index {
+            inner.reported_calls.insert(index);
         }
     }
 
@@ -563,15 +615,22 @@ impl Budget {
         if cache_read == 0 && cache_write == 0 && stop_reason.is_none() {
             return;
         }
+        let parallel = parallel_context();
+        let task_call = current_call_index();
         let mut inner = self.lock();
+        let target = task_call.or_else(|| inner.active_calls.last().copied());
         inner.cache_read_tokens = inner.cache_read_tokens.saturating_add(cache_read);
         inner.cache_write_tokens = inner.cache_write_tokens.saturating_add(cache_write);
+        let phase_name = inner.event_phase_name(
+            target,
+            parallel.as_ref().map(|context| context.phase.as_str()),
+        );
         {
-            let entry = inner.current_phase_mut();
+            let entry = inner.phase_entry_mut(&phase_name);
             entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(cache_read);
             entry.cache_write_tokens = entry.cache_write_tokens.saturating_add(cache_write);
         }
-        if let Some(index) = inner.active_calls.last().copied() {
+        if let Some(index) = target {
             if let Some(call) = inner.ledger.get_mut(index) {
                 call.cache_read_tokens = call.cache_read_tokens.saturating_add(cache_read);
                 call.cache_write_tokens = call.cache_write_tokens.saturating_add(cache_write);
@@ -600,8 +659,9 @@ impl Budget {
         }
     }
 
-    fn finish_call(&self, index: usize, started: bool, reported: bool, elapsed_ms: u64) {
+    fn finish_call(&self, index: usize, started: bool, elapsed_ms: u64) {
         let mut inner = self.lock();
+        let reported = inner.reported_calls.remove(&index);
         inner.active_calls.retain(|active| *active != index);
         let phase = inner.ledger.get(index).map(|call| call.phase.clone());
         if started && !reported {
@@ -630,10 +690,6 @@ impl Budget {
                 }
             }
         }
-    }
-
-    fn has_usage_event_since(&self, baseline: u64) -> bool {
-        self.lock().usage_events > baseline
     }
 
     /// Stop a run whose reported usage exceeded a configured token limit.
@@ -703,12 +759,13 @@ fn call_gate(inner: &mut Inner) -> Result<()> {
 #[derive(Debug)]
 pub(crate) struct CallGuard {
     budget: Budget,
-    /// Usage-event count when the call was reserved.
-    usage_before: u64,
     started: bool,
     started_at: Option<Instant>,
     /// Index of this call in the budget ledger.
     index: usize,
+    /// Task-local call index that was active before this reservation, restored
+    /// when the guard drops so nested or sequential calls stay isolated.
+    previous_call: Option<Option<usize>>,
 }
 
 impl CallGuard {
@@ -731,9 +788,11 @@ impl Drop for CallGuard {
             .started_at
             .map(|started| started.elapsed().as_millis() as u64)
             .unwrap_or(0);
-        let reported = self.budget.has_usage_event_since(self.usage_before);
+        if let Some(previous) = self.previous_call {
+            let _ = CALL_INDEX.try_with(|cell| cell.set(previous));
+        }
         self.budget
-            .finish_call(self.index, self.started, reported, elapsed_ms);
+            .finish_call(self.index, self.started, elapsed_ms);
     }
 }
 
@@ -765,8 +824,45 @@ impl Drop for ScopeGuard {
     }
 }
 
+/// Fixed identity for one task running inside a parallel scope.
+#[derive(Clone, Debug)]
+struct ParallelContext {
+    profile_id: String,
+    phase: String,
+}
+
 tokio::task_local! {
     static BUDGET: Budget;
+    static PARALLEL: ParallelContext;
+    /// Ledger index of the call reserved by the current task.
+    static CALL_INDEX: Cell<Option<usize>>;
+}
+
+fn parallel_context() -> Option<ParallelContext> {
+    PARALLEL.try_with(Clone::clone).ok()
+}
+
+fn current_call_index() -> Option<usize> {
+    CALL_INDEX.try_with(|cell| cell.get()).ok().flatten()
+}
+
+/// Run `future` inside the parent budget with a fixed profile and phase.
+///
+/// Spawned tasks do not inherit task-local state, so parallel workers wrap
+/// their futures with this function to share the coordinator's budget, keep
+/// their ledger attribution isolated and avoid mutating the shared phase.
+pub(crate) async fn parallel_scope<F: std::future::Future>(
+    parent: Option<Budget>,
+    profile_id: String,
+    phase: String,
+    future: F,
+) -> F::Output {
+    let context = ParallelContext { profile_id, phase };
+    let scoped = PARALLEL.scope(context, CALL_INDEX.scope(Cell::new(None), future));
+    match parent {
+        Some(budget) => BUDGET.scope(budget, scoped).await,
+        None => scoped.await,
+    }
 }
 
 /// Budget active for the current task, if any.
@@ -1379,5 +1475,347 @@ mod tests {
             report.ledger[0].stop_reason.as_deref(),
             Some(STOP_MAX_SECONDS)
         );
+    }
+
+    #[tokio::test]
+    async fn parallel_scope_attributes_out_of_order_calls_without_leaks() {
+        use tokio::sync::Notify;
+
+        let budget = Budget::new(RunLimits::default(), None).unwrap();
+        let ready_a = Arc::new(Notify::new());
+        let ready_b = Arc::new(Notify::new());
+        let go_a = Arc::new(Notify::new());
+        let go_b = Arc::new(Notify::new());
+        let scope_budget = budget.clone();
+        let (ra, ga, rb, gb) = (ready_a.clone(), go_a.clone(), ready_b.clone(), go_b.clone());
+        budget
+            .scope(async move {
+                let ba = scope_budget.clone();
+                let handle_a = tokio::spawn(parallel_scope(
+                    Some(ba),
+                    "profile-a".to_string(),
+                    "alpha".to_string(),
+                    async move {
+                        let mut call = reserve_call()?.expect("budget");
+                        call.mark_started();
+                        call.mark_prompt_bytes(10);
+                        ra.notify_one();
+                        ga.notified().await;
+                        current()
+                            .unwrap()
+                            .record_usage(1, 2, 3, 4, Some("end_turn"));
+                        drop(call);
+                        Ok::<_, anyhow::Error>(())
+                    },
+                ));
+                ready_a.notified().await;
+                let bb = scope_budget.clone();
+                let handle_b = tokio::spawn(parallel_scope(
+                    Some(bb),
+                    "profile-b".to_string(),
+                    "beta".to_string(),
+                    async move {
+                        let mut call = reserve_call()?.expect("budget");
+                        call.mark_started();
+                        call.mark_prompt_bytes(20);
+                        rb.notify_one();
+                        gb.notified().await;
+                        current().unwrap().record_usage(30, 40, 5, 6, None);
+                        drop(call);
+                        Ok::<_, anyhow::Error>(())
+                    },
+                ));
+                ready_b.notified().await;
+                // A records usage while B is still the most recent reservation.
+                go_a.notify_one();
+                handle_a.await.unwrap()?;
+                go_b.notify_one();
+                handle_b.await.unwrap()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+
+        let report = budget.report();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.reported_tokens, 73);
+        assert_eq!(report.missing_usage, 0);
+        assert_eq!(report.prompt_bytes, 30);
+        assert_eq!(report.cache_read_tokens, 8);
+        assert_eq!(report.cache_write_tokens, 10);
+        assert!(report.stop_reason.is_none());
+        assert_eq!(report.ledger.len(), 2);
+
+        let first = &report.ledger[0];
+        assert_eq!(first.phase, "alpha");
+        assert_eq!(first.profile_id, "profile-a");
+        assert_eq!(first.prompt_bytes, 10);
+        assert_eq!((first.input_tokens, first.output_tokens), (1, 2));
+        assert_eq!((first.cache_read_tokens, first.cache_write_tokens), (3, 4));
+        assert!(!first.missing_usage);
+        assert_eq!(first.stop_reason.as_deref(), Some("end_turn"));
+
+        let second = &report.ledger[1];
+        assert_eq!(second.phase, "beta");
+        assert_eq!(second.profile_id, "profile-b");
+        assert_eq!(second.prompt_bytes, 20);
+        assert_eq!((second.input_tokens, second.output_tokens), (30, 40));
+        assert_eq!(
+            (second.cache_read_tokens, second.cache_write_tokens),
+            (5, 6)
+        );
+        assert!(!second.missing_usage);
+        assert!(second.stop_reason.is_none());
+        assert_ne!(first.call_id, second.call_id);
+
+        let alpha = report
+            .phases
+            .iter()
+            .find(|phase| phase.phase == "alpha")
+            .unwrap();
+        assert_eq!(
+            (
+                alpha.calls,
+                alpha.reported_tokens,
+                alpha.missing_usage,
+                alpha.prompt_bytes,
+                alpha.cache_read_tokens,
+                alpha.cache_write_tokens,
+            ),
+            (1, 3, 0, 10, 3, 4)
+        );
+        let beta = report
+            .phases
+            .iter()
+            .find(|phase| phase.phase == "beta")
+            .unwrap();
+        assert_eq!(
+            (
+                beta.calls,
+                beta.reported_tokens,
+                beta.missing_usage,
+                beta.prompt_bytes,
+                beta.cache_read_tokens,
+                beta.cache_write_tokens,
+            ),
+            (1, 70, 0, 20, 5, 6)
+        );
+        assert!(report.phases.iter().all(|phase| phase.phase != "run"));
+
+        let inner = budget.lock();
+        assert!(inner.active_calls.is_empty());
+        assert!(inner.reported_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn parallel_scope_keeps_shared_phase_for_coordinator() {
+        let budget = Budget::new(RunLimits::default(), None).unwrap();
+        let scope_budget = budget.clone();
+        budget
+            .scope(async move {
+                set_phase("plan");
+                let worker_budget = scope_budget.clone();
+                let handle = tokio::spawn(parallel_scope(
+                    Some(worker_budget),
+                    "worker".to_string(),
+                    "worker-phase".to_string(),
+                    async move {
+                        // A diagnostic phase switch must not leak into the
+                        // coordinator's shared phase or the worker ledger.
+                        set_phase("diagnose");
+                        let mut call = reserve_call()?.expect("budget");
+                        call.mark_started();
+                        current().unwrap().record_usage(2, 3, 0, 0, None);
+                        Ok::<_, anyhow::Error>(())
+                    },
+                ));
+                handle.await.unwrap()?;
+
+                // The coordinator keeps its own phase after the worker ran.
+                let mut call = reserve_call()?.expect("budget");
+                call.mark_started();
+                current().unwrap().record_usage(4, 5, 0, 0, None);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+
+        let report = budget.report();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.reported_tokens, 14);
+        assert_eq!(report.ledger[0].phase, "worker-phase");
+        assert_eq!(report.ledger[0].profile_id, "worker");
+        assert_eq!(
+            (
+                report.ledger[0].input_tokens,
+                report.ledger[0].output_tokens
+            ),
+            (2, 3)
+        );
+        assert_eq!(report.ledger[1].phase, "plan");
+        assert_eq!(
+            (
+                report.ledger[1].input_tokens,
+                report.ledger[1].output_tokens
+            ),
+            (4, 5)
+        );
+        let phases: Vec<_> = report
+            .phases
+            .iter()
+            .map(|phase| phase.phase.as_str())
+            .collect();
+        assert_eq!(phases, ["plan", "worker-phase"]);
+        assert_eq!(report.phases[0].calls, 1);
+        assert_eq!(report.phases[0].reported_tokens, 9);
+        assert_eq!(report.phases[1].calls, 1);
+        assert_eq!(report.phases[1].reported_tokens, 5);
+    }
+
+    #[tokio::test]
+    async fn parallel_missing_usage_is_tracked_per_call() {
+        use tokio::sync::Notify;
+
+        let budget = Budget::new(RunLimits::default(), None).unwrap();
+        let ready_a = Arc::new(Notify::new());
+        let go_a = Arc::new(Notify::new());
+        let scope_budget = budget.clone();
+        let (ra, ga) = (ready_a.clone(), go_a.clone());
+        budget
+            .scope(async move {
+                let ba = scope_budget.clone();
+                let handle_a = tokio::spawn(parallel_scope(
+                    Some(ba),
+                    "profile-a".to_string(),
+                    "alpha".to_string(),
+                    async move {
+                        let mut call = reserve_call()?.expect("budget");
+                        call.mark_started();
+                        ra.notify_one();
+                        ga.notified().await;
+                        drop(call);
+                        Ok::<_, anyhow::Error>(())
+                    },
+                ));
+                ready_a.notified().await;
+
+                let bb = scope_budget.clone();
+                let handle_b = tokio::spawn(parallel_scope(
+                    Some(bb),
+                    "profile-b".to_string(),
+                    "beta".to_string(),
+                    async move {
+                        let mut call = reserve_call()?.expect("budget");
+                        call.mark_started();
+                        current().unwrap().record_usage(10, 20, 0, 0, None);
+                        drop(call);
+                        Ok::<_, anyhow::Error>(())
+                    },
+                ));
+                handle_b.await.unwrap()?;
+                // B reported usage, but A's own call still has none.
+                go_a.notify_one();
+                handle_a.await.unwrap()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+
+        let report = budget.report();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.reported_tokens, 30);
+        assert_eq!(report.missing_usage, 1);
+        let first = &report.ledger[0];
+        assert_eq!(first.profile_id, "profile-a");
+        assert!(first.missing_usage);
+        assert_eq!(first.stop_reason.as_deref(), Some(STOP_MISSING_USAGE));
+        let second = &report.ledger[1];
+        assert_eq!(second.profile_id, "profile-b");
+        assert!(!second.missing_usage);
+        let alpha = report.phases.iter().find(|p| p.phase == "alpha").unwrap();
+        assert_eq!(alpha.missing_usage, 1);
+        let beta = report.phases.iter().find(|p| p.phase == "beta").unwrap();
+        assert_eq!(beta.missing_usage, 0);
+        assert_eq!(beta.reported_tokens, 30);
+    }
+
+    #[tokio::test]
+    async fn parallel_scope_shares_atomic_call_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Barrier;
+
+        let budget = Budget::new(
+            RunLimits {
+                max_agent_calls: Some(2),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let barrier = Arc::new(Barrier::new(4));
+        let successes = Arc::new(AtomicUsize::new(0));
+        let failures = Arc::new(AtomicUsize::new(0));
+        let scope_budget = budget.clone();
+        let (b, ok, fail) = (barrier.clone(), successes.clone(), failures.clone());
+        budget
+            .scope(async move {
+                let mut handles = Vec::new();
+                for index in 0..4 {
+                    let worker_budget = scope_budget.clone();
+                    let barrier = b.clone();
+                    let successes = ok.clone();
+                    let failures = fail.clone();
+                    handles.push(tokio::spawn(parallel_scope(
+                        Some(worker_budget),
+                        format!("worker-{index}"),
+                        "worker".to_string(),
+                        async move {
+                            barrier.wait().await;
+                            match reserve_call() {
+                                Ok(Some(mut call)) => {
+                                    call.mark_started();
+                                    current().unwrap().record_usage(1, 1, 0, 0, None);
+                                    successes.fetch_add(1, Ordering::SeqCst);
+                                    drop(call);
+                                }
+                                Ok(None) => {}
+                                Err(_) => {
+                                    failures.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        },
+                    )));
+                }
+                for handle in handles {
+                    handle.await.unwrap()?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(successes.load(Ordering::SeqCst), 2);
+        assert_eq!(failures.load(Ordering::SeqCst), 2);
+        let report = budget.report();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.reported_tokens, 4);
+        assert_eq!(report.missing_usage, 0);
+        assert_eq!(report.stop_reason.as_deref(), Some(STOP_MAX_AGENT_CALLS));
+        assert_eq!(report.ledger.len(), 2);
+        let inner = budget.lock();
+        assert!(inner.active_calls.is_empty());
+        assert!(inner.reported_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn parallel_scope_without_parent_runs_without_budget() {
+        let result = parallel_scope(None, "worker".to_string(), "worker".to_string(), async {
+            assert!(current().is_none());
+            set_phase("diagnose");
+            reserve_call().unwrap().is_none()
+        })
+        .await;
+        assert!(result);
     }
 }

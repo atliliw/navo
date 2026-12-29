@@ -1,0 +1,739 @@
+/* Parallel fork/join execution chart for chat and the Activity execution trace. */
+.parallelTrace {
+  --pt-line: #ffffff14;
+  --pt-muted: #97a6c4;
+  --pt-soft: #c7d2e8;
+  --pt-status: #8fa3c6;
+  --pt-accent: #6fd3c7;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  margin: 12px 0 14px;
+  padding: 14px 15px 13px;
+  overflow: hidden;
+  border: 1px solid #ffffff1a;
+  border-radius: 17px;
+  background:
+    radial-gradient(ellipse 58% 180px at 90% -30%, #2f8f8a33, transparent 72%),
+    radial-gradient(ellipse 40% 150px at 4% 120%, #5b4bbf2e, transparent 72%),
+    linear-gradient(150deg, #131d2c 0%, #101724 54%, #0c111c 100%);
+  box-shadow:
+    inset 0 1px 0 #ffffff0b,
+    0 10px 30px #0000002e;
+  color: var(--fg, #eef2ff);
+}
+.parallelTrace::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 100%;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--pt-status), transparent);
+  opacity: 0.55;
+  pointer-events: none;
+}
+.parallelTrace[data-status='running'],
+.parallelTrace[data-status='queued'],
+.parallelTrace[data-parallel-active='true'] {
+  --pt-status: #79baff;
+}
+.parallelTrace[data-status='completed'] {
+  --pt-status: #58d3a8;
+}
+.parallelTrace[data-status='failed'] {
+  --pt-status: #ff7f92;
+}
+.parallelTrace[data-status='cancelled'] {
+  --pt-status: #e5b567;
+}
+.parallelTraceMonitor {
+  margin: 0;
+  padding: 10px 4px 8px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  box-shadow: none;
+}
+.parallelTraceMonitor::before {
+  display: none;
+}
+
+.parallelHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  min-width: 0;
+}
+.parallelHeading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.parallelMark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid #ffffff1c;
+  border-radius: 10px;
+  background: #ffffff0a;
+  color: var(--pt-status);
+}
+.parallelTitleWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.parallelTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.parallelTitle {
+  overflow: hidden;
+  color: #f2f6ff;
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.parallelLive {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border: 1px solid #79baff55;
+  border-radius: 999px;
+  background: #4b8df81f;
+  color: #a9d6ff;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.parallelLiveDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #79baff;
+  box-shadow: 0 0 0 3px #79baff26;
+  animation: parallelPulse 1.8s ease-in-out infinite;
+}
+.parallelSub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  color: var(--pt-muted);
+  font-size: 11px;
+}
+.parallelStatusChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--pt-soft);
+  font-weight: 600;
+}
+.parallelStatusDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--pt-status);
+  box-shadow: 0 0 0 3px #ffffff0f;
+}
+.parallelStatusChip[data-status='running'] .parallelStatusDot,
+.parallelStatusChip[data-status='queued'] .parallelStatusDot {
+  background: #79baff;
+}
+.parallelStatusChip[data-status='completed'] .parallelStatusDot {
+  background: #58d3a8;
+}
+.parallelStatusChip[data-status='failed'] .parallelStatusDot {
+  background: #ff7f92;
+}
+.parallelStatusChip[data-status='cancelled'] .parallelStatusDot {
+  background: #e5b567;
+}
+.parallelElapsed {
+  font-variant-numeric: tabular-nums;
+}
+.parallelStats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.parallelStat {
+  padding: 2px 8px;
+  border: 1px solid #ffffff14;
+  border-radius: 999px;
+  background: #ffffff08;
+  color: #b6c4df;
+  font-size: 10px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.parallelAxis {
+  display: grid;
+  grid-template-columns: 18px minmax(170px, 230px) minmax(0, 1fr);
+  column-gap: 10px;
+  align-items: center;
+  color: #8394b4;
+  font-size: 10px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.parallelAxisRail {
+  width: 18px;
+}
+.parallelAxisLabel {
+  padding-left: 2px;
+}
+.parallelAxisTrack {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  padding-bottom: 2px;
+  border-bottom: 1px solid #ffffff12;
+}
+.parallelAxisTick {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.parallelAxisTick.is-end {
+  color: #a8b8d4;
+}
+
+.parallelChart {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+}
+.parallelWorkersGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+}
+.parallelLaneDetails {
+  margin: 0;
+  padding: 0;
+  border-radius: 10px;
+}
+.parallelLaneDetails[open] {
+  background: #ffffff05;
+}
+.parallelRow {
+  display: grid;
+  grid-template-columns: 18px minmax(170px, 230px) minmax(0, 1fr);
+  column-gap: 10px;
+  align-items: center;
+  min-height: 38px;
+  padding: 5px 0;
+  list-style: none;
+  cursor: pointer;
+  border-radius: 10px;
+  transition: background 140ms ease;
+}
+.parallelRow::-webkit-details-marker {
+  display: none;
+}
+.parallelRow:hover {
+  background: #ffffff07;
+}
+.parallelRow:focus-visible {
+  outline: 2px solid #79baffaa;
+  outline-offset: 1px;
+}
+.parallelRail {
+  position: relative;
+  align-self: stretch;
+  min-height: 34px;
+}
+.parallelRail::before {
+  content: '';
+  position: absolute;
+  left: 8px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  border-radius: 2px;
+  background: #34435f;
+}
+.parallelRail::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  width: 9px;
+  height: 2px;
+  border-radius: 2px;
+  background: #34435f;
+  transform: translateY(-50%);
+}
+.parallelRail[data-phase='plan']::before {
+  top: 50%;
+}
+.parallelRail[data-phase='synthesis']::before {
+  bottom: 50%;
+}
+.parallelLaneDetails[data-state='running'] .parallelRail::before,
+.parallelLaneDetails[data-state='running'] .parallelRail::after {
+  background: #4b8df8;
+}
+.parallelLaneDetails[data-state='failed'] .parallelRail::before,
+.parallelLaneDetails[data-state='failed'] .parallelRail::after {
+  background: #e07a8a;
+}
+.parallelLaneMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.parallelLaneTop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 7px;
+  min-width: 0;
+}
+.parallelAgentDot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #94a1b9;
+  box-shadow: 0 0 0 3px #ffffff0d;
+}
+.parallelAgentDot[data-state='running'] {
+  background: #79baff;
+  box-shadow: 0 0 0 3px #79baff2a;
+}
+.parallelAgentDot[data-state='completed'] {
+  background: #58d3a8;
+}
+.parallelAgentDot[data-state='failed'] {
+  background: #ff7f92;
+}
+.parallelAgentDot[data-state='cancelled'] {
+  background: #e5b567;
+}
+.parallelLaneName {
+  overflow: hidden;
+  max-width: 150px;
+  color: #f1f5ff;
+  font-size: 12px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.parallelPhaseChip {
+  padding: 1px 6px;
+  border: 1px solid #ffffff14;
+  border-radius: 999px;
+  background: #ffffff08;
+  color: #a9b8d4;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.parallelPhaseChip[data-phase='plan'] {
+  color: #b9a9ff;
+  border-color: #9c8cff3d;
+  background: #8a79ff17;
+}
+.parallelPhaseChip[data-phase='worker'] {
+  color: #8fdcd4;
+  border-color: #6fd3c740;
+  background: #6fd3c717;
+}
+.parallelPhaseChip[data-phase='synthesis'] {
+  color: #ffd08f;
+  border-color: #f0b36b3d;
+  background: #f0b36b17;
+}
+.parallelState {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 1px solid #ffffff12;
+  border-radius: 999px;
+  background: #ffffff08;
+  color: #9aa8c3;
+  font-size: 9px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.parallelStateDot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.parallelState[data-state='running'] {
+  color: #a9d6ff;
+  border-color: #79baff4d;
+  background: #4b8df81f;
+}
+.parallelState[data-state='completed'] {
+  color: #8de5c4;
+  border-color: #58d3a84d;
+  background: #2f9d7a1f;
+}
+.parallelState[data-state='failed'] {
+  color: #ffb3be;
+  border-color: #ff7f9252;
+  background: #d9536a1f;
+}
+.parallelState[data-state='cancelled'] {
+  color: #f3d08b;
+  border-color: #e5b56752;
+  background: #b9872e1f;
+}
+.parallelMetaLine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  color: var(--pt-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.parallelMetaLine:empty {
+  display: none;
+}
+.parallelOverlap {
+  padding: 0 5px;
+  border: 1px solid #6fd3c73d;
+  border-radius: 999px;
+  background: #6fd3c714;
+  color: #9ce2da;
+  font-size: 9px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.parallelTask {
+  color: var(--pt-soft);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.parallelTrack {
+  position: relative;
+  min-width: 0;
+  height: 24px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: #0b111dcc;
+  box-shadow: inset 0 0 0 1px #ffffff0c;
+}
+.parallelTrack::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: linear-gradient(to right, #ffffff12 1px, transparent 1px);
+  background-size: 25% 100%;
+  pointer-events: none;
+}
+.parallelBar {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  min-width: 3px;
+  border-radius: 999px;
+  background: #64748b;
+  box-shadow: 0 0 12px #00000026;
+}
+.parallelBar[data-state='queued'] {
+  min-width: 9px;
+  background: repeating-linear-gradient(135deg, #8d9bb455 0 3px, #8d9bb422 3px 6px), #5c6b86;
+}
+.parallelBar[data-state='running'] {
+  background: linear-gradient(90deg, #3f7de6, #79baff);
+  box-shadow: 0 0 14px #4b8df85c;
+  animation: parallelPulse 1.8s ease-in-out infinite;
+}
+.parallelBar[data-state='completed'] {
+  background: linear-gradient(90deg, #35a987, #6cdfb8);
+  box-shadow: 0 0 12px #58d3a845;
+}
+.parallelBar[data-state='failed'] {
+  background: linear-gradient(90deg, #d9536a, #ff8fa0);
+  box-shadow: 0 0 12px #ff7f9252;
+}
+.parallelBar[data-state='cancelled'] {
+  background: linear-gradient(90deg, #b9872e, #e8bf72);
+}
+.parallelDetail {
+  padding: 2px 0 10px 28px;
+}
+.parallelError {
+  margin-bottom: 6px;
+  padding: 6px 8px;
+  border: 1px solid #ff7f9252;
+  border-radius: 8px;
+  background: #d9536a17;
+  color: #ffb7c0;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.parallelOutput {
+  max-height: 280px;
+  margin: 0;
+  padding: 9px 10px;
+  overflow: auto;
+  border: 1px solid #ffffff12;
+  border-radius: 9px;
+  background: #080d17cc;
+  color: #dbe5f8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.parallelOutput.is-empty {
+  color: #8494b2;
+  font-family: inherit;
+  font-style: italic;
+}
+
+/* Compact live status strip placed above the scrollable chat log. */
+.parallelStrip {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 0 2px;
+  box-sizing: border-box;
+}
+.parallelStrip[hidden] {
+  display: none;
+}
+.parallelStripInner {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: min(780px, calc(100% - 64px));
+  height: 34px;
+  min-width: 0;
+  padding: 0 12px;
+  box-sizing: border-box;
+  overflow: hidden;
+  border: 1px solid #ffffff1a;
+  border-radius: 12px;
+  background:
+    radial-gradient(ellipse 60% 120px at 88% -40%, #2f8f8a2e, transparent 72%),
+    linear-gradient(148deg, #151d30 0%, #101624 58%, #0c111c 100%);
+  box-shadow:
+    inset 0 1px 0 #ffffff0b,
+    0 6px 18px #00000026;
+  color: #eef2ff;
+}
+.parallelStripMark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: #79baff;
+}
+.parallelStripFlow {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  white-space: nowrap;
+}
+.parallelStripFlow::-webkit-scrollbar {
+  display: none;
+}
+.parallelStripGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px;
+  border-left: 1px dashed #ffffff1c;
+  border-right: 1px dashed #ffffff1c;
+}
+.parallelStripGroupItem {
+  display: inline-flex;
+  min-width: 0;
+}
+.parallelStripSep {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: #6fd3c7;
+  font-size: 12px;
+  opacity: 0.85;
+}
+.parallelStripChip {
+  --ps-state: #94a1b9;
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 3px 8px;
+  border: 1px solid #ffffff14;
+  border-radius: 999px;
+  background: #ffffff08;
+  box-sizing: border-box;
+  line-height: 1.3;
+  transition: border-color 160ms ease;
+}
+.parallelStripChip[data-state='running'] {
+  --ps-state: #79baff;
+  border-color: #79baff52;
+  background: #4b8df81f;
+}
+.parallelStripChip[data-state='queued'] {
+  --ps-state: #a7b4cc;
+}
+.parallelStripChip[data-state='completed'] {
+  --ps-state: #58d3a8;
+  border-color: #58d3a845;
+}
+.parallelStripChip[data-state='failed'] {
+  --ps-state: #ff7f92;
+  border-color: #ff7f9252;
+  background: #d9536a1a;
+}
+.parallelStripChip[data-state='cancelled'] {
+  --ps-state: #e5b567;
+}
+.parallelStripDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ps-state);
+}
+.parallelStripChip[data-state='running'] .parallelStripDot {
+  box-shadow: 0 0 0 3px #79baff2a;
+  animation: parallelPulse 1.8s ease-in-out infinite;
+}
+.parallelStripName {
+  overflow: hidden;
+  max-width: 120px;
+  color: #eef2ff;
+  font-size: 11px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+}
+.parallelStripState {
+  flex: none;
+  color: #9aa8c3;
+  font-size: 9.5px;
+}
+.parallelStripElapsed {
+  flex: none;
+  color: #a9b8d4;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes parallelPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .parallelBar[data-state='running'],
+  .parallelLiveDot,
+  .parallelStripChip[data-state='running'] .parallelStripDot {
+    animation: none;
+  }
+}
+
+@media (max-width: 600px) {
+  .parallelTrace {
+    padding: 12px 11px 11px;
+    border-radius: 14px;
+  }
+  .parallelHead {
+    align-items: flex-start;
+  }
+  .parallelStats {
+    width: 100%;
+  }
+  .parallelAxis,
+  .parallelRow {
+    grid-template-columns: 14px minmax(0, 1fr);
+    column-gap: 8px;
+  }
+  .parallelAxisRail,
+  .parallelRail {
+    grid-column: 1;
+    grid-row: 1 / span 2;
+    width: 14px;
+  }
+  .parallelRail::before,
+  .parallelRail::after {
+    left: 6px;
+  }
+  .parallelRail::after {
+    width: 8px;
+  }
+  .parallelAxisLabel {
+    display: none;
+  }
+  .parallelAxisTrack {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .parallelLaneMeta {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .parallelTrack {
+    grid-column: 2;
+    grid-row: 2;
+    margin-top: 3px;
+  }
+  .parallelDetail {
+    padding-left: 22px;
+  }
+  .parallelStripInner {
+    width: calc(100% - 24px);
+  }
+  .parallelStripState {
+    display: none;
+  }
+}

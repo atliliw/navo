@@ -14,6 +14,7 @@ pub mod delivery;
 pub mod mailbox;
 pub mod mock_agent;
 pub mod orchestrator;
+pub mod parallel;
 mod projects;
 pub mod providers;
 pub mod registry;

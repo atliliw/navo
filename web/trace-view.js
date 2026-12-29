@@ -73,6 +73,23 @@ function traceViewWorkspace() {
     : '';
 }
 
+// Resolve the parallel trace module at call time; the script is registered
+// alongside the other classic trace scripts and may load after this file.
+function traceViewParallelApi(name) {
+  const root = typeof globalThis !== 'undefined' ? globalThis : null;
+  return root && typeof root[name] === 'function' ? root[name] : null;
+}
+
+function traceViewIsParallelRecord(record) {
+  const check = traceViewParallelApi('parallelTraceIsParallel');
+  if (!check || !record) return false;
+  try {
+    return check(record) === true;
+  } catch {
+    return false;
+  }
+}
+
 function traceViewChainSummaryRows(rows) {
   return (Array.isArray(rows) ? rows : []).map((row) => [
     row.id,
@@ -1114,16 +1131,49 @@ function traceViewRender() {
   const rows = traceViewRows();
   const hasSelected = !!state.selectedId;
   const isError = hasSelected && state.errorId === state.selectedId && !!state.error;
+  const parallel = !!record && traceViewIsParallelRecord(record);
   let mode = 'chart';
   if (isError) mode = 'error';
   else if (!record) mode = hasSelected ? 'loading' : 'empty';
+  else if (parallel) mode = 'parallel';
   else if (!steps.length) mode = 'noSteps';
-  const chartVisible = mode === 'chart';
+  const chartVisible = mode === 'chart' || mode === 'parallel';
   const wasChartVisible = !dom.chartWrap.hidden;
   dom.panel.hidden = chartVisible;
   dom.chartWrap.hidden = !chartVisible;
-  dom.inspector.hidden = !chartVisible;
+  dom.inspector.hidden = mode !== 'chart';
   dom.notice.hidden = true;
+  if (mode === 'parallel') {
+    dom.sessions.hidden = true;
+    state.noticeSig = '';
+    dom.notice.textContent = '';
+    // The sequential canvas is replaced by the fork/join chart; force a full
+    // rebuild when a sequential run is selected again.
+    state.chartDirty = true;
+    if (state.pendingReveal) state.pendingReveal = false;
+    let failure = '';
+    const renderParallel = traceViewParallelApi('parallelTraceRender');
+    if (!renderParallel) {
+      failure = t('Could not render parallel trace.');
+    } else {
+      try {
+        if (!renderParallel(dom.canvas, record, { now: Date.now() })) {
+          failure = t('Could not render parallel trace.');
+        }
+      } catch (error) {
+        failure = (error && error.message) || t('Could not render parallel trace.');
+      }
+    }
+    if (failure) {
+      dom.notice.hidden = false;
+      dom.notice.className = 'traceNotice st-failed';
+      dom.notice.textContent = failure;
+    }
+    traceViewUpdateStatus();
+    traceViewRestoreFocus();
+    state.justAttached = false;
+    return;
+  }
   if (chartVisible) {
     traceViewRenderSessionNav();
     const status = String(state.trace?.status || record.status || '').toLowerCase();

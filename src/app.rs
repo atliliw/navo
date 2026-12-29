@@ -637,6 +637,165 @@ pub struct CreateSessionRequest {
     /// Exact connection revisions pinned by the client for API agents.
     #[serde(default)]
     pub connection_revisions: Option<HashMap<String, u64>>,
+    /// Worker profile ids for parallel ordinary chat (2 to 8 distinct enabled
+    /// profiles, none equal to the lead). Omitted for normal sessions.
+    #[serde(default)]
+    pub parallel_ids: Option<Vec<String>>,
+}
+
+/// Maximum number of parallel worker profiles allowed in one chat.
+const MAX_PARALLEL_WORKERS: usize = 8;
+/// Minimum number of parallel worker profiles allowed in one chat.
+const MIN_PARALLEL_WORKERS: usize = 2;
+
+/// Validate worker profile ids for a parallel chat request.
+///
+/// The list must contain 2 to 8 non-empty, distinct profile ids. Registry
+/// existence, enabled state and separation from the lead are checked later
+/// while holding the registry lock.
+fn validate_parallel_worker_ids(ids: &[String]) -> Result<(), String> {
+    if !(MIN_PARALLEL_WORKERS..=MAX_PARALLEL_WORKERS).contains(&ids.len()) {
+        return Err(format!(
+            "Parallel chat requires {MIN_PARALLEL_WORKERS} to {MAX_PARALLEL_WORKERS} worker profiles"
+        ));
+    }
+    let mut seen = HashSet::new();
+    for raw in ids {
+        let id = raw.trim();
+        if id.is_empty() {
+            return Err("Parallel worker profile ids must not be empty".into());
+        }
+        if !seen.insert(id) {
+            return Err("Parallel worker profiles must be distinct".into());
+        }
+    }
+    Ok(())
+}
+
+/// Reject request options that cannot be combined with parallel ordinary chat.
+///
+/// Parallel chat is read-only analysis: it has no delivery plan, reviewer,
+/// workflow, lead runtime override or API file selections.
+fn validate_parallel_options(
+    request: &CreateSessionRequest,
+    default_peer_review: bool,
+) -> Result<(), String> {
+    let ids = request
+        .parallel_ids
+        .as_deref()
+        .ok_or_else(|| "Missing parallel_ids".to_string())?;
+    validate_parallel_worker_ids(ids)?;
+    if request
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        return Err("Parallel chat requires profile_id for the lead agent".into());
+    }
+    if request.delivery.is_some() {
+        return Err("Parallel chat does not support verified delivery".into());
+    }
+    if request.peer_review.unwrap_or(default_peer_review) {
+        return Err("Parallel chat requires peer_review false".into());
+    }
+    if request.reviewer_id.is_some() {
+        return Err("Parallel chat does not accept reviewer_id".into());
+    }
+    if request.workflow_id.is_some() {
+        return Err("Parallel chat does not accept workflow_id".into());
+    }
+    if request.lead_agent.is_some() {
+        return Err("Omit lead_agent when selecting parallel participants with profile_id".into());
+    }
+    if request.isolate {
+        return Err("Parallel chat cannot run in an isolated delivery workspace".into());
+    }
+    if request.resume_candidate {
+        return Err("Parallel chat does not support candidate continuation".into());
+    }
+    if request.new_baseline {
+        return Err("Parallel chat does not use test baselines".into());
+    }
+    if request
+        .api_files
+        .as_ref()
+        .is_some_and(|files| !files.is_empty())
+    {
+        return Err("Parallel chat cannot include api_files".into());
+    }
+    Ok(())
+}
+
+/// Resolve enabled worker profiles from the current registry.
+///
+/// Workers must exist, be enabled, be distinct from each other and differ from
+/// the lead profile. The returned profiles keep the requested order.
+fn resolve_parallel_workers(
+    registry: &Registry,
+    lead: &Profile,
+    ids: &[String],
+) -> Result<Vec<Profile>, String> {
+    validate_parallel_worker_ids(ids)?;
+    let mut seen = HashSet::new();
+    let mut workers = Vec::with_capacity(ids.len());
+    for raw in ids {
+        let id = raw.trim();
+        if id == lead.id {
+            return Err("Parallel workers must be different from the lead profile".into());
+        }
+        if !seen.insert(id.to_owned()) {
+            return Err("Parallel worker profiles must be distinct".into());
+        }
+        let profile = registry
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .ok_or_else(|| format!("Unknown worker agent: {id}"))?;
+        if !profile.enabled {
+            return Err(format!("Agent \"{}\" is disabled", profile.name.trim()));
+        }
+        workers.push(profile.clone());
+    }
+    Ok(workers)
+}
+
+/// Register parallel participants with the execution hub so API dispatch,
+/// pinned connection checks and role instructions cover the lead and workers.
+///
+/// Parallel chat never mutates the shared `hub.claude` or `hub.codex` argument
+/// lists. Each CLI profile keeps its own model for per-profile argument
+/// building, and profiles without a model fall back to the genuine original
+/// CLI configuration instead of another profile's model.
+fn configure_parallel_participants(
+    hub: &mut HubConfig,
+    lead: &Profile,
+    workers: &[Profile],
+    _mock: bool,
+) {
+    // Parallel ordinary chat has one lead and no reviewer.
+    hub.lead_agent = lead.runtime_id().to_string();
+    hub.reviewer_agent = None;
+    hub.peer_review = false;
+    let participants =
+        std::iter::once((lead, "lead")).chain(workers.iter().map(|worker| (worker, "worker")));
+    for (profile, role) in participants {
+        let runtime = profile.runtime_id().to_string();
+        if profile.engine == "api" {
+            hub.api_profiles.insert(runtime.clone(), profile.clone());
+        }
+        let assignment = format!(
+            "Your assignment: {} ({role}).\n{}",
+            profile.name, profile.instructions
+        );
+        hub.roles.insert(runtime.clone(), assignment.clone());
+        if profile.id != runtime {
+            // Events carry the stable profile id, so also key the role by it
+            // for CLI profiles whose runtime id is their engine name.
+            hub.roles.insert(profile.id.clone(), assignment);
+        }
+    }
 }
 
 /// API error response.
@@ -897,6 +1056,7 @@ fn validate_api_file_refs(refs: &[ApiFileRef]) -> Result<(), ApiError> {
 fn validate_api_connections(
     state: &DesktopState,
     assignment: Option<&Assignment>,
+    workers: &[Profile],
     requested: &HashMap<String, u64>,
 ) -> Result<HashMap<String, u64>, ApiError> {
     let mut validated = HashMap::new();
@@ -919,6 +1079,7 @@ fn validate_api_connections(
             profiles.push(reviewer);
         }
     }
+    profiles.extend(workers.iter());
     for profile in profiles {
         if profile.engine != "api" {
             continue;
@@ -1059,6 +1220,12 @@ async fn create_session(
     Json(mut request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<SessionRecord>), ApiError> {
     let plan = request.delivery;
+    if request.parallel_ids.is_some() {
+        validate_parallel_options(&request, state.hub.peer_review)
+            .map_err(ApiError::bad_request)?;
+    }
+    let parallel_requested = request.parallel_ids.is_some();
+    let parallel_ids = request.parallel_ids.take().unwrap_or_default();
     let check_only = plan.is_some_and(|p| p.check_only);
     if check_only
         && (plan.is_some_and(|p| p.repairs != 0)
@@ -1134,8 +1301,8 @@ async fn create_session(
             }
         }
     }
-    let assignment = if check_only {
-        None
+    let (assignment, parallel_workers) = if check_only {
+        (None, Vec::new())
     } else {
         let guard = state.sessions.registry.lock().unwrap();
         let registry = guard.as_ref().map_err(|e| ApiError::internal(e.clone()))?;
@@ -1145,16 +1312,30 @@ async fn create_session(
                 "Agent configuration changed. Refresh before submitting.".into(),
             ));
         }
-        Some(
-            registry
-                .assign(
-                    effective_profile.as_deref().unwrap_or(&lead_agent),
-                    peer_review,
-                    request.reviewer_id.as_deref(),
-                    request.workflow_id.as_deref(),
-                )
-                .map_err(ApiError::bad_request)?,
-        )
+        let (peer, reviewer, workflow) = if parallel_requested {
+            (false, None, None)
+        } else {
+            (
+                peer_review,
+                request.reviewer_id.as_deref(),
+                request.workflow_id.as_deref(),
+            )
+        };
+        let assignment = registry
+            .assign(
+                effective_profile.as_deref().unwrap_or(&lead_agent),
+                peer,
+                reviewer,
+                workflow,
+            )
+            .map_err(ApiError::bad_request)?;
+        let workers = if parallel_requested {
+            resolve_parallel_workers(registry, &assignment.lead, &parallel_ids)
+                .map_err(ApiError::bad_request)?
+        } else {
+            Vec::new()
+        };
+        (Some(assignment), workers)
     };
     let api_lead = assignment
         .as_ref()
@@ -1166,15 +1347,21 @@ async fn create_session(
         ));
     }
     // API agents pin exact connection revisions and usable credentials before
-    // any session record or candidate workspace is created.
-    let validated_revisions =
-        validate_api_connections(&state, assignment.as_ref(), &requested_revisions)?;
+    // any session record or candidate workspace is created. Parallel workers
+    // are validated here together with the lead so every participant's
+    // connection is pinned before any work is enqueued.
+    let validated_revisions = validate_api_connections(
+        &state,
+        assignment.as_ref(),
+        &parallel_workers,
+        &requested_revisions,
+    )?;
     let api_involved = assignment.as_ref().is_some_and(|a| {
         a.lead.engine == "api"
             || a.reviewer
                 .as_ref()
                 .is_some_and(|reviewer| reviewer.engine == "api")
-    });
+    }) || parallel_workers.iter().any(|worker| worker.engine == "api");
     let api_edits = match api_lead {
         Some(lead) if plan.is_some_and(|p| !p.check_only) => {
             if !lead.allow_edits {
@@ -1303,9 +1490,12 @@ async fn create_session(
     let now = now_ms();
     let isolated = request.isolate;
     let request_limits = request.limits;
-    // API chats must persist their usage ledger even without a delivery plan.
-    let report_budget =
-        request.limits.is_some() || plan.is_some_and(|p| !p.check_only) || api_involved;
+    // API and parallel chats must persist their usage ledger even without a
+    // delivery plan.
+    let report_budget = request.limits.is_some()
+        || plan.is_some_and(|p| !p.check_only)
+        || api_involved
+        || parallel_requested;
     let resume_candidate = request.resume_candidate;
     let new_baseline = request.new_baseline;
     let api_edit_files = if api_edits {
@@ -1353,8 +1543,27 @@ async fn create_session(
     hub.data_dir = data_dir.clone();
     hub.api_files.clear();
     hub.connection_revisions = validated_revisions;
-    if let Some(assignment) = assignment {
-        assignment.configure(&mut hub, state.mock);
+    let parallel_lead = if parallel_requested {
+        assignment.as_ref().map(|a| a.lead.clone())
+    } else {
+        None
+    };
+    if let Some(assignment) = assignment.as_ref() {
+        if parallel_requested {
+            // Do not call `assignment.configure` for parallel chat: it appends
+            // the lead's CLI model to the shared hub arguments, which would
+            // leak into same-engine workers. Parallel configuration updates
+            // roles, API profiles and lead/reviewer flags only, leaving the
+            // base CLI arguments intact for each profile's own model selection.
+            configure_parallel_participants(
+                &mut hub,
+                &assignment.lead,
+                &parallel_workers,
+                state.mock,
+            );
+        } else {
+            assignment.configure(&mut hub, state.mock);
+        }
     }
     let sessions = state.sessions.clone();
     tokio::spawn(async move {
@@ -1571,6 +1780,19 @@ async fn create_session(
                         }
                     }
                     result
+                } else if let Some(lead) = parallel_lead.as_ref() {
+                    // Parallel ordinary chat runs inside the same budget and
+                    // cancellation scope as sequential chat. The parallel
+                    // module drives planning, concurrent worker calls and the
+                    // lead synthesis while emitting standard turn events.
+                    Box::pin(crate::parallel::run(
+                        &execution_hub,
+                        &prompt,
+                        lead,
+                        &parallel_workers,
+                        sink,
+                    ))
+                    .await
                 } else {
                     Box::pin(run_task_observed(&execution_hub, &prompt, sink))
                         .await
@@ -1954,6 +2176,293 @@ mod tests {
         let mut registry = Registry::default();
         registry.profiles.push(profile);
         assert!(validate_registry_connections(dir.path(), &registry).is_err());
+    }
+
+    fn parallel_profile(id: &str, engine: &str, enabled: bool) -> Profile {
+        Profile {
+            id: id.into(),
+            name: format!("Name {id}"),
+            engine: engine.into(),
+            model: if engine == "api" {
+                "model-a".into()
+            } else {
+                String::new()
+            },
+            instructions: format!("Instructions for {id}"),
+            enabled,
+            connection_id: if engine == "api" {
+                "conn-1".into()
+            } else {
+                String::new()
+            },
+            allow_edits: false,
+        }
+    }
+
+    fn parallel_request(profile_id: Option<&str>, workers: &[&str]) -> CreateSessionRequest {
+        CreateSessionRequest {
+            references: Vec::new(),
+            task: "Analyze the question".into(),
+            lead_agent: None,
+            peer_review: Some(false),
+            profile_id: profile_id.map(str::to_owned),
+            reviewer_id: None,
+            workflow_id: None,
+            revision: None,
+            project: None,
+            delivery: None,
+            parent_id: None,
+            isolate: false,
+            limits: None,
+            resume_candidate: false,
+            new_baseline: false,
+            api_files: None,
+            connection_revisions: None,
+            parallel_ids: Some(workers.iter().map(|id| (*id).to_owned()).collect()),
+        }
+    }
+
+    #[test]
+    fn parallel_request_validation_checks_worker_counts_and_incompatible_options() {
+        assert!(
+            validate_parallel_options(&parallel_request(Some("lead"), &["a", "b"]), true).is_ok()
+        );
+        let eight = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        assert!(validate_parallel_options(&parallel_request(Some("lead"), &eight), true).is_ok());
+        for bad in [
+            &["a"][..],
+            &["a", "b", "c", "d", "e", "f", "g", "h", "i"][..],
+        ] {
+            let error =
+                validate_parallel_options(&parallel_request(Some("lead"), bad), true).unwrap_err();
+            assert!(error.contains("2 to 8"), "{error}");
+        }
+        for bad in [&["a", "a"][..], &["a", " "][..], &["a", ""][..]] {
+            assert!(validate_parallel_options(&parallel_request(Some("lead"), bad), true).is_err());
+        }
+        assert!(validate_parallel_options(&parallel_request(None, &["a", "b"]), true).is_err());
+        assert!(validate_parallel_options(&parallel_request(Some(""), &["a", "b"]), true).is_err());
+
+        let mut request = parallel_request(Some("lead"), &["a", "b"]);
+        request.peer_review = Some(true);
+        assert!(validate_parallel_options(&request, true)
+            .unwrap_err()
+            .contains("peer_review"));
+        let mut request = parallel_request(Some("lead"), &["a", "b"]);
+        request.peer_review = None;
+        assert!(validate_parallel_options(&request, true)
+            .unwrap_err()
+            .contains("peer_review"));
+        assert!(validate_parallel_options(&request, false).is_ok());
+
+        let mut request = parallel_request(Some("lead"), &["a", "b"]);
+        request.reviewer_id = Some("a".into());
+        assert!(validate_parallel_options(&request, true).is_err());
+        let mut request = parallel_request(Some("lead"), &["a", "b"]);
+        request.workflow_id = Some("flow".into());
+        assert!(validate_parallel_options(&request, true).is_err());
+        let mut request = parallel_request(Some("lead"), &["a", "b"]);
+        request.delivery = Some(crate::delivery::Plan {
+            suite: crate::delivery::Suite::Node,
+            repairs: 0,
+            check_only: false,
+        });
+        assert!(validate_parallel_options(&request, true)
+            .unwrap_err()
+            .contains("delivery"));
+        let mut request = parallel_request(Some("lead"), &["a", "b"]);
+        request.lead_agent = Some("claude".into());
+        assert!(validate_parallel_options(&request, true).is_err());
+        let mut request = parallel_request(Some("lead"), &["a", "b"]);
+        request.isolate = true;
+        assert!(validate_parallel_options(&request, true).is_err());
+        let mut request = parallel_request(Some("lead"), &["a", "b"]);
+        request.resume_candidate = true;
+        assert!(validate_parallel_options(&request, true).is_err());
+        let mut request = parallel_request(Some("lead"), &["a", "b"]);
+        request.new_baseline = true;
+        assert!(validate_parallel_options(&request, true).is_err());
+        let mut request = parallel_request(Some("lead"), &["a", "b"]);
+        request.api_files = Some(vec![ApiFileRef {
+            path: "shipping.js".into(),
+            sha256: "abc".into(),
+        }]);
+        assert!(validate_parallel_options(&request, true).is_err());
+    }
+
+    #[test]
+    fn parallel_workers_must_exist_be_enabled_distinct_and_differ_from_lead() {
+        let mut registry = Registry::default();
+        registry
+            .profiles
+            .push(parallel_profile("lead", "api", true));
+        registry
+            .profiles
+            .push(parallel_profile("worker_a", "api", true));
+        registry
+            .profiles
+            .push(parallel_profile("worker_b", "codex", true));
+        registry
+            .profiles
+            .push(parallel_profile("sleeping", "api", false));
+        let lead = registry.profiles[2].clone();
+        assert_eq!(lead.id, "lead");
+
+        let workers =
+            resolve_parallel_workers(&registry, &lead, &["worker_a".into(), "worker_b".into()])
+                .unwrap();
+        assert_eq!(
+            workers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["worker_a", "worker_b"]
+        );
+
+        assert!(
+            resolve_parallel_workers(&registry, &lead, &["worker_a".into()])
+                .unwrap_err()
+                .contains("2 to 8")
+        );
+        assert!(
+            resolve_parallel_workers(&registry, &lead, &["lead".into(), "worker_a".into()])
+                .unwrap_err()
+                .contains("different from the lead")
+        );
+        assert!(resolve_parallel_workers(
+            &registry,
+            &lead,
+            &["worker_a".into(), "worker_a".into()]
+        )
+        .unwrap_err()
+        .contains("distinct"));
+        assert!(
+            resolve_parallel_workers(&registry, &lead, &["ghost".into(), "worker_a".into()])
+                .unwrap_err()
+                .contains("Unknown worker")
+        );
+        assert!(resolve_parallel_workers(
+            &registry,
+            &lead,
+            &["sleeping".into(), "worker_a".into()]
+        )
+        .unwrap_err()
+        .contains("disabled"));
+    }
+
+    #[test]
+    fn parallel_participants_populate_api_profiles_and_roles() {
+        let lead = parallel_profile("lead", "api", true);
+        let api_worker = parallel_profile("worker_a", "api", true);
+        let cli_worker = parallel_profile("helper", "codex", true);
+        let mut hub = HubConfig::new(".");
+        configure_parallel_participants(&mut hub, &lead, &[api_worker, cli_worker], false);
+        assert!(hub.api_profiles.contains_key("lead"));
+        assert!(hub.api_profiles.contains_key("worker_a"));
+        assert!(!hub.api_profiles.contains_key("helper"));
+        assert!(hub.roles["lead"].contains("Instructions for lead"));
+        assert!(hub.roles["worker_a"].contains("Instructions for worker_a"));
+        // CLI events use the stable profile id while dispatch uses the engine.
+        assert!(hub.roles["helper"].contains("Instructions for helper"));
+        assert!(hub.roles["codex"].contains("Instructions for helper"));
+    }
+
+    #[test]
+    fn parallel_configuration_isolates_same_engine_cli_worker_models() {
+        let mut lead = parallel_profile("lead_claude", "claude", true);
+        lead.model = "model-lead".into();
+        let mut worker_a = parallel_profile("worker_claude_a", "claude", true);
+        worker_a.model = "model-worker-a".into();
+        let mut worker_b = parallel_profile("worker_claude_b", "claude", true);
+        worker_b.model = "model-worker-b".into();
+        let fallback_worker = parallel_profile("worker_codex", "codex", true);
+        let workers = vec![worker_a, worker_b, fallback_worker];
+
+        let mut hub = HubConfig::new(".");
+        // Simulate a genuine base CLI configuration with its own fallback model.
+        hub.claude
+            .args
+            .extend(["--model".into(), "base-claude".into()]);
+        hub.codex.args.push("--base-flag".into());
+        let base_claude_args = hub.claude.args.clone();
+        let base_codex_args = hub.codex.args.clone();
+
+        configure_parallel_participants(&mut hub, &lead, &workers, false);
+
+        // No participant appends model flags to the shared CLI arguments, so
+        // same-engine workers cannot receive the lead's or another worker's model.
+        assert_eq!(hub.claude.args, base_claude_args);
+        assert_eq!(hub.codex.args, base_codex_args);
+        assert!(!hub
+            .claude
+            .args
+            .windows(2)
+            .any(|pair| pair[0] == "--model" && pair[1] == "model-lead"));
+        // Parallel chat is a single-lead run without a reviewer.
+        assert_eq!(hub.lead_agent, "claude");
+        assert_eq!(hub.reviewer_agent, None);
+        assert!(!hub.peer_review);
+        // Each profile retains its own model and empty-model fallback signal.
+        assert_eq!(lead.model, "model-lead");
+        assert_eq!(workers[0].model, "model-worker-a");
+        assert_eq!(workers[1].model, "model-worker-b");
+        assert!(workers[2].model.is_empty());
+        // Stable profile roles stay distinct even for the same CLI engine.
+        assert!(hub.roles["lead_claude"].contains("Instructions for lead_claude"));
+        assert!(hub.roles["worker_claude_a"].contains("Instructions for worker_claude_a"));
+        assert!(hub.roles["worker_claude_b"].contains("Instructions for worker_claude_b"));
+        assert!(hub.roles["worker_codex"].contains("Instructions for worker_codex"));
+    }
+
+    #[test]
+    fn parallel_connection_pins_cover_every_api_worker() {
+        let folder = tempfile::tempdir().unwrap();
+        let data_dir = folder.path().to_path_buf();
+        let hub = HubConfig::new(&data_dir);
+        let state = DesktopState {
+            hub,
+            data_dir: data_dir.clone(),
+            mock: false,
+            sessions: SessionStore::load(data_dir.clone()),
+        };
+        let connection = crate::connections::save(
+            &data_dir,
+            crate::connections::SaveConnection {
+                id: None,
+                revision: None,
+                name: "Local gateway".into(),
+                base_url: "http://127.0.0.1:11434".into(),
+                protocol: "openai_chat".into(),
+                auth_mode: "none".into(),
+                api_key: None,
+                enabled: true,
+                stream: false,
+            },
+        )
+        .unwrap();
+        let mut worker = parallel_profile("worker_a", "api", true);
+        worker.connection_id = connection.id.clone();
+        let workers = vec![worker];
+
+        let missing =
+            validate_api_connections(&state, None, &workers, &HashMap::new()).unwrap_err();
+        assert_eq!(missing.0, StatusCode::BAD_REQUEST);
+        assert!(missing.1.contains("Connection revision is required"));
+
+        let stale = validate_api_connections(
+            &state,
+            None,
+            &workers,
+            &HashMap::from([(connection.id.clone(), connection.revision + 1)]),
+        )
+        .unwrap_err();
+        assert_eq!(stale.0, StatusCode::CONFLICT);
+
+        let pinned = validate_api_connections(
+            &state,
+            None,
+            &workers,
+            &HashMap::from([(connection.id.clone(), connection.revision)]),
+        )
+        .unwrap();
+        assert_eq!(pinned.get(&connection.id), Some(&connection.revision));
     }
 
     #[test]
