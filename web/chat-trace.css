@@ -1,0 +1,987 @@
+/* Compact live execution topology and timeline shown inline inside chat. */
+.chatTrace {
+  --ct-line: #ffffff14;
+  --ct-muted: #97a6c4;
+  --ct-soft: #c7d2e8;
+  --ct-status: #94a1b9;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+  margin: 12px 0 14px;
+  padding: 14px 15px 13px;
+  overflow: hidden;
+  border: 1px solid #ffffff1a;
+  border-radius: 17px;
+  background:
+    radial-gradient(ellipse 62% 180px at 92% -30%, #4268ba33, transparent 72%),
+    linear-gradient(150deg, #151d30 0%, #101624 54%, #0c111c 100%);
+  box-shadow:
+    inset 0 1px 0 #ffffff0b,
+    0 10px 30px #0000002e;
+  color: var(--fg, #eef2ff);
+}
+.chatTrace::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 100%;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--ct-status), transparent);
+  opacity: 0.55;
+  pointer-events: none;
+}
+.chatTrace[data-status='running'],
+.chatTrace[data-chat-trace-active='true'] {
+  --ct-status: #79baff;
+}
+.chatTrace[data-status='queued'] {
+  --ct-status: #f0bd6f;
+}
+.chatTrace[data-status='completed'] {
+  --ct-status: #5edcb4;
+}
+.chatTrace[data-status='failed'] {
+  --ct-status: #ff8a98;
+}
+.chatTrace[data-status='cancelled'] {
+  --ct-status: #94a1b9;
+}
+
+/* Lane tones keep agents, links and timeline dots visually connected. */
+.chatTrace [data-tone='0'] {
+  --ct-tone: #7db4ff;
+}
+.chatTrace [data-tone='1'] {
+  --ct-tone: #f0b36b;
+}
+.chatTrace [data-tone='2'] {
+  --ct-tone: #b293ff;
+}
+.chatTrace [data-tone='3'] {
+  --ct-tone: #58d3c0;
+}
+.chatTrace [data-tone='4'] {
+  --ct-tone: #ff8fa8;
+}
+.chatTrace [data-tone='5'] {
+  --ct-tone: #8bd07c;
+}
+.chatTrace [data-tone='system'] {
+  --ct-tone: #9fb0cf;
+}
+
+.chatTraceHead {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  height: auto;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: inherit;
+}
+.chatTraceMark {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border: 1px solid #ffffff19;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #263d68, #17233c);
+  color: #a7c8ff;
+  box-shadow: inset 0 1px 0 #ffffff12;
+}
+.chatTraceTitleWrap {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+.chatTraceTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.chatTraceTitle {
+  color: #eef3ff;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.1px;
+  line-height: 1.3;
+}
+.chatTraceLive {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border: 1px solid #79baff45;
+  border-radius: 999px;
+  background: #79baff12;
+  color: #c3deff;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.chatTraceLiveDot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #79baff;
+  animation: chatTracePulse 1.4s ease-in-out infinite;
+}
+.chatTraceSub {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 20px;
+  color: var(--ct-muted);
+  font-size: 11.5px;
+}
+.chatTraceStatusChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid #ffffff14;
+  border-radius: 999px;
+  background: #ffffff08;
+  color: #c8d5ec;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.chatTraceStatusChip[data-status='running'] {
+  border-color: #6ea9ff45;
+  background: #6ea9ff12;
+  color: #c3deff;
+}
+.chatTraceStatusChip[data-status='queued'] {
+  border-color: #f0bd6f3d;
+  background: #f0bd6f10;
+  color: #f3d6a3;
+}
+.chatTraceStatusChip[data-status='completed'] {
+  border-color: #5edcb43d;
+  background: #5edcb410;
+  color: #b9eedd;
+}
+.chatTraceStatusChip[data-status='failed'] {
+  border-color: #ff8a9840;
+  background: #ff8a9812;
+  color: #ffc1c8;
+}
+.chatTraceStatusChip[data-status='cancelled'] {
+  border-color: #94a1b938;
+  color: #c2cce0;
+}
+.chatTraceStatusDot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: #71809c;
+}
+.chatTraceStatusChip[data-status='running'] .chatTraceStatusDot {
+  background: #79baff;
+  box-shadow: 0 0 0 3px #79baff24;
+  animation: chatTracePulse 1.4s ease-in-out infinite;
+}
+.chatTraceStatusChip[data-status='queued'] .chatTraceStatusDot {
+  background: #f0bd6f;
+  box-shadow: 0 0 0 3px #f0bd6f1f;
+}
+.chatTraceStatusChip[data-status='completed'] .chatTraceStatusDot {
+  background: #5edcb4;
+  box-shadow: 0 0 0 3px #5edcb421;
+}
+.chatTraceStatusChip[data-status='failed'] .chatTraceStatusDot {
+  background: #ff8a98;
+  box-shadow: 0 0 0 3px #ff8a9821;
+}
+.chatTraceStatusChip[data-status='cancelled'] .chatTraceStatusDot {
+  background: #94a1b9;
+}
+.chatTraceElapsed {
+  color: #aebad3;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.1px;
+  white-space: nowrap;
+}
+
+/* Cross-session chain trail: Original task -> Diagnosis -> Repair. */
+.chatTraceSessions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: -2px;
+  color: var(--ct-muted);
+  font-size: 11px;
+}
+.chatTraceSessionChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid #ffffff10;
+  border-radius: 999px;
+  background: #ffffff05;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.chatTraceSessionChip[data-focused='true'] {
+  border-color: #88bbff4a;
+  background: #88bbff14;
+  color: #d7e6ff;
+}
+.chatTraceSessionDot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #71809c;
+}
+.chatTraceSessionChip[data-status='running'] .chatTraceSessionDot {
+  background: #79baff;
+  animation: chatTracePulse 1.4s ease-in-out infinite;
+}
+.chatTraceSessionChip[data-status='queued'] .chatTraceSessionDot {
+  background: #f0bd6f;
+}
+.chatTraceSessionChip[data-status='completed'] .chatTraceSessionDot {
+  background: #5edcb4;
+}
+.chatTraceSessionChip[data-status='failed'] .chatTraceSessionDot {
+  background: #ff8a98;
+}
+.chatTraceSessionArrow {
+  color: #56647f;
+  font-size: 11px;
+}
+
+/* Agent cards: state, live activity and real accumulated turn time. */
+.chatTraceTopology {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.chatTraceAgents {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.chatTraceAgent {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 9px 11px 9px 13px;
+  overflow: hidden;
+  border: 1px solid #ffffff14;
+  border-radius: 12px;
+  background: linear-gradient(148deg, #1a2338d9, #111827 68%);
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+.chatTraceAgent::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--ct-tone, #8fa3c6);
+  opacity: 0.85;
+}
+.chatTraceAgent[data-state='active'] {
+  border-color: color-mix(in srgb, var(--ct-tone, #79baff) 52%, transparent);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--ct-tone, #79baff) 18%, transparent),
+    0 0 20px color-mix(in srgb, var(--ct-tone, #79baff) 15%, transparent);
+}
+.chatTraceAgent[data-state='waiting'] {
+  border-style: dashed;
+  background: linear-gradient(148deg, #171f31cc, #101622 68%);
+}
+.chatTraceAgent[data-state='failed'] {
+  border-color: #ff8a984a;
+  background: linear-gradient(148deg, #2a1c28d9, #15131d 68%);
+}
+.chatTraceAgent[data-state='stopped'] {
+  opacity: 0.82;
+}
+.chatTraceAgentTop {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.chatTraceAvatar {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border: 1px solid color-mix(in srgb, var(--ct-tone, #8fa3c6) 46%, transparent);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--ct-tone, #8fa3c6) 16%, transparent);
+  color: var(--ct-tone, #cbd6ec);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1;
+}
+.chatTraceAgentId {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+.chatTraceAgentName {
+  overflow: hidden;
+  color: #e7eeff;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chatTraceRole {
+  color: #8796b4;
+  font-size: 10.5px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.chatTraceState {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  padding: 2px 7px;
+  border: 1px solid #ffffff12;
+  border-radius: 999px;
+  background: #ffffff07;
+  color: #b8c5df;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.chatTraceStateDot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #7f8fae;
+}
+.chatTraceAgent[data-state='active'] .chatTraceState {
+  border-color: color-mix(in srgb, var(--ct-tone, #79baff) 46%, transparent);
+  background: color-mix(in srgb, var(--ct-tone, #79baff) 14%, transparent);
+  color: color-mix(in srgb, var(--ct-tone, #79baff) 78%, white);
+}
+.chatTraceAgent[data-state='active'] .chatTraceStateDot {
+  background: var(--ct-tone, #79baff);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ct-tone, #79baff) 22%, transparent);
+  animation: chatTracePulse 1.4s ease-in-out infinite;
+}
+.chatTraceAgent[data-state='waiting'] .chatTraceStateDot {
+  background: #f0bd6f;
+}
+.chatTraceAgent[data-state='completed'] .chatTraceStateDot {
+  background: #5edcb4;
+}
+.chatTraceAgent[data-state='failed'] .chatTraceState {
+  border-color: #ff8a9846;
+  background: #ff8a9812;
+  color: #ffc1c8;
+}
+.chatTraceAgent[data-state='failed'] .chatTraceStateDot {
+  background: #ff8a98;
+}
+.chatTraceDoing {
+  display: -webkit-box;
+  overflow: hidden;
+  color: #c2cde3;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.chatTraceAgent[data-state='waiting'] .chatTraceDoing {
+  color: #9eacc8;
+}
+.chatTraceAgent[data-state='failed'] .chatTraceDoing {
+  color: #ffb4be;
+}
+.chatTraceAgentMeta {
+  color: #7f8eab;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+
+/* Directional links: message, relay, review and cross-session handoff. */
+.chatTraceEdges {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.chatTraceEdge {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid #ffffff10;
+  border-radius: 10px;
+  background: #ffffff05;
+}
+.chatTraceEdgeMain {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: 11.5px;
+}
+.chatTraceEndpoint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: #dce6fa;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.chatTraceEndpointDot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--ct-tone, #8fa3c6);
+}
+.chatTraceEdgeMid {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #a5b4d2;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.chatTraceEdgeLine {
+  width: 15px;
+  height: 1px;
+  background: currentColor;
+  opacity: 0.6;
+}
+.chatTraceEdgeLabel {
+  padding: 1px 7px;
+  border: 1px solid #ffffff14;
+  border-radius: 999px;
+  background: #ffffff08;
+  color: #c7d2e8;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.chatTraceEdgeHead {
+  font-size: 12px;
+  line-height: 1;
+}
+.chatTraceEdgeCount {
+  color: #7f8eab;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.chatTraceEdgeDetail {
+  overflow: hidden;
+  color: #9eacc8;
+  font-size: 11px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chatTraceEdge[data-kind='handoff'] {
+  border-color: #b293ff38;
+  background: #b293ff0d;
+}
+.chatTraceEdge[data-kind='handoff'] .chatTraceEdgeMid {
+  color: #cbb8ff;
+}
+.chatTraceEdge[data-kind='handoff'] .chatTraceEdgeLabel {
+  border-color: #b293ff4a;
+  background: #b293ff17;
+  color: #e3d8ff;
+}
+.chatTraceEdge[data-kind='review'] {
+  border-color: #f0b36b38;
+  background: #f0b36b0c;
+}
+.chatTraceEdge[data-kind='review'] .chatTraceEdgeMid {
+  color: #f2c98d;
+}
+.chatTraceEdge[data-kind='review'] .chatTraceEdgeLabel {
+  border-color: #f0b36b4a;
+  background: #f0b36b18;
+  color: #f8dfb8;
+}
+.chatTraceEdge[data-kind='relay'] {
+  border-color: #58d3c032;
+  background: #58d3c00a;
+}
+.chatTraceEdge[data-kind='relay'] .chatTraceEdgeMid {
+  color: #9ce4d8;
+}
+.chatTraceEdge[data-kind='relay'] .chatTraceEdgeLabel {
+  border-color: #58d3c042;
+  background: #58d3c015;
+  color: #c2f2ea;
+}
+.chatTraceEdge[data-active='true'] {
+  border-color: #79baff52;
+  background: #79baff10;
+}
+.chatTraceEdge[data-active='true'] .chatTraceEdgeLine {
+  width: 20px;
+  background: repeating-linear-gradient(90deg, currentColor 0 4px, transparent 4px 8px);
+  animation: chatTraceFlow 1.1s linear infinite;
+}
+
+/* Errors stay visible above the topology and timeline. */
+.chatTraceErrors {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid #ff8a9842;
+  border-radius: 11px;
+  background: #ff8a980f;
+}
+.chatTraceErrorLine {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+}
+.chatTraceErrorIcon {
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin-top: 1px;
+  border-radius: 50%;
+  background: #ff8a9824;
+  color: #ffb4be;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+.chatTraceErrorText {
+  display: -webkit-box;
+  overflow: hidden;
+  color: #ffc4cb;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+/* Ordered execution timeline: one real event per row, never parallel tracks. */
+.chatTraceTimelineWrap {
+  min-width: 0;
+  padding-top: 2px;
+  border-top: 1px solid #ffffff0e;
+}
+.chatTraceTimeline {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.chatTraceMore {
+  margin: 4px 0 6px;
+  padding: 0;
+  border: 0;
+  color: #8fb3ec;
+  font-size: 11px;
+}
+.chatTraceMore > summary {
+  width: fit-content;
+  padding: 2px 0;
+  color: #8fb3ec;
+  font-size: 11px;
+  list-style-position: inside;
+}
+.chatTraceMore > summary:hover {
+  color: #b9d2ff;
+}
+.chatTraceTimelineEarlier {
+  margin-top: 5px;
+}
+.chatTraceSessionMarker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 6px 0 5px;
+  color: #9eb0cf;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+}
+.chatTraceSessionMarker::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: #ffffff0f;
+}
+.chatTraceSessionMarker:first-child {
+  margin-top: 2px;
+}
+.chatTraceTimelineWrap > .chatTraceTimeline > .chatTraceStep:first-child,
+.chatTraceTimelineEarlier > .chatTraceStep:first-child {
+  padding-top: 5px;
+}
+.chatTraceStep {
+  position: relative;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 7px;
+  padding-bottom: 6px;
+}
+.chatTraceStep::before {
+  content: '';
+  position: absolute;
+  top: 15px;
+  bottom: -2px;
+  left: 8px;
+  width: 1px;
+  background: #ffffff12;
+}
+.chatTraceStep:last-child::before {
+  display: none;
+}
+.chatTraceStepRail {
+  display: flex;
+  justify-content: center;
+  padding-top: 6px;
+}
+.chatTraceStepDot {
+  width: 9px;
+  height: 9px;
+  border: 2px solid #101624;
+  border-radius: 50%;
+  background: var(--ct-tone, #8fa3c6);
+  box-shadow: 0 0 0 1px #ffffff16;
+}
+.chatTraceStep[data-live='true'] .chatTraceStepDot {
+  background: var(--ct-tone, #79baff);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--ct-tone, #79baff) 55%, transparent),
+    0 0 0 4px color-mix(in srgb, var(--ct-tone, #79baff) 16%, transparent);
+  animation: chatTracePulse 1.4s ease-in-out infinite;
+}
+.chatTraceStep[data-failed='true'] .chatTraceStepDot {
+  background: #ff8a98;
+  box-shadow: 0 0 0 1px #ff8a9870;
+}
+.chatTraceStepBody {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px 8px 5px;
+  border: 1px solid #ffffff0a;
+  border-radius: 9px;
+  background: #ffffff04;
+}
+.chatTraceStep[data-live='true'] .chatTraceStepBody {
+  border-color: color-mix(in srgb, var(--ct-tone, #79baff) 32%, transparent);
+  background: color-mix(in srgb, var(--ct-tone, #79baff) 7%, transparent);
+}
+.chatTraceStep[data-failed='true'] .chatTraceStepBody {
+  border-color: #ff8a9838;
+  background: #ff8a980c;
+}
+.chatTraceStepTop {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  line-height: 1.4;
+}
+.chatTraceStepWho {
+  color: var(--ct-tone, #a9b8d6);
+  font-size: 11px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.chatTraceStepTitle {
+  color: #bcc8e0;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.chatTraceStepDur {
+  margin-left: auto;
+  color: #7f8eab;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.chatTraceStepDetail {
+  display: -webkit-box;
+  overflow: hidden;
+  color: #c8d3e8;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.chatTraceStep[data-failed='true'] .chatTraceStepDetail {
+  color: #ffb7c0;
+}
+.chatTraceNotice {
+  overflow: hidden;
+  color: #ffb4be;
+  font-size: 11px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Always-visible single-row progress strip above the scrollable log. */
+.chatTraceStrip {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 0 2px;
+  box-sizing: border-box;
+}
+.chatTraceStrip[hidden] {
+  display: none;
+}
+.chatTraceStripInner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: min(780px, calc(100% - 64px));
+  height: 34px;
+  min-width: 0;
+  padding: 0 12px;
+  box-sizing: border-box;
+  overflow: hidden;
+  border: 1px solid #ffffff1a;
+  border-radius: 12px;
+  background:
+    radial-gradient(ellipse 60% 120px at 88% -40%, #4268ba2e, transparent 72%),
+    linear-gradient(148deg, #151d30 0%, #101624 58%, #0c111c 100%);
+  box-shadow:
+    inset 0 1px 0 #ffffff0b,
+    0 6px 18px #00000026;
+  color: #eef2ff;
+}
+.chatTraceStripFlow {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.chatTraceStripAgent {
+  --cs-state: #94a1b9;
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 3px 8px;
+  border: 1px solid #ffffff14;
+  border-radius: 999px;
+  background: #ffffff08;
+  box-sizing: border-box;
+  line-height: 1.3;
+  transition:
+    border-color 0.2s,
+    background 0.2s;
+}
+.chatTraceStripAgent[data-state='active'],
+.chatTraceStripAgent[data-state='running'] {
+  --cs-state: #79baff;
+  border-color: #79baff4a;
+  background: #79baff14;
+}
+.chatTraceStripAgent[data-state='waiting'] {
+  --cs-state: #f0bd6f;
+  border-color: #f0bd6f3d;
+  background: #f0bd6f10;
+}
+.chatTraceStripAgent[data-state='completed'],
+.chatTraceStripAgent[data-state='success'] {
+  --cs-state: #5edcb4;
+  border-color: #5edcb43d;
+  background: #5edcb410;
+}
+.chatTraceStripAgent[data-state='failed'] {
+  --cs-state: #ff8a98;
+  border-color: #ff8a9846;
+  background: #ff8a9812;
+}
+.chatTraceStripAgent[data-state='stopped'] {
+  --cs-state: #94a1b9;
+  border-color: #94a1b938;
+  background: #94a1b90d;
+}
+.chatTraceStripDot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--cs-state);
+}
+.chatTraceStripAgent[data-state='active'] .chatTraceStripDot,
+.chatTraceStripAgent[data-state='running'] .chatTraceStripDot {
+  box-shadow: 0 0 0 3px #79baff24;
+  animation: chatTracePulse 1.4s ease-in-out infinite;
+}
+.chatTraceStripAgent[data-state='waiting'] .chatTraceStripDot {
+  box-shadow: 0 0 0 3px #f0bd6f1f;
+}
+.chatTraceStripAgent[data-state='completed'] .chatTraceStripDot,
+.chatTraceStripAgent[data-state='success'] .chatTraceStripDot {
+  box-shadow: 0 0 0 3px #5edcb421;
+}
+.chatTraceStripAgent[data-state='failed'] .chatTraceStripDot {
+  box-shadow: 0 0 0 3px #ff8a9821;
+}
+.chatTraceStripName {
+  overflow: hidden;
+  min-width: 0;
+  color: #e7eeff;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chatTraceStripState {
+  flex: none;
+  color: var(--cs-state);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.1px;
+  white-space: nowrap;
+}
+.chatTraceStripArrow {
+  flex: none;
+  color: #7d8dab;
+  font-size: 12px;
+  line-height: 1;
+}
+.chatTraceStripElapsed {
+  flex: none;
+  margin-left: auto;
+  color: #aebad3;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.1px;
+  white-space: nowrap;
+}
+
+@keyframes chatTracePulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+@keyframes chatTraceFlow {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 16px 0;
+  }
+}
+
+@media (max-width: 600px) {
+  .chatTrace {
+    padding: 12px 11px 11px;
+    border-radius: 15px;
+  }
+  .chatTraceAgents {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .chatTraceTitle {
+    font-size: 13px;
+  }
+  .chatTraceAgent {
+    padding: 8px 9px 8px 11px;
+  }
+  .chatTraceEdgeMain {
+    gap: 5px;
+  }
+  .chatTraceEdgeLine {
+    width: 10px;
+  }
+  .chatTraceStepTop {
+    gap: 4px;
+  }
+  .chatTraceStepDur {
+    margin-left: 0;
+  }
+  .chatTraceElapsed {
+    font-size: 11px;
+  }
+  .chatTraceStripInner {
+    width: calc(100% - 32px);
+    padding: 0 9px;
+    gap: 6px;
+  }
+  .chatTraceStripFlow {
+    gap: 4px;
+  }
+  .chatTraceStripAgent {
+    gap: 5px;
+    padding: 3px 7px;
+  }
+  .chatTraceStripName {
+    font-size: 11px;
+  }
+  .chatTraceStripState {
+    font-size: 10px;
+  }
+}
+
+@media (max-width: 560px) {
+  .chatTraceStripElapsed {
+    display: none;
+  }
+}

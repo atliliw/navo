@@ -3,6 +3,9 @@ let catalog = { revision: 0, profiles: [], workflows: [] },
   page = 'overview',
   fingerprint = '';
 let filterId = '';
+// Activity page view selection survives polling repaints and is only changed
+// by the page-head switch or an explicit openRunTrace call from chat.
+let monitorView = 'dashboard';
 const manager = el('manager'),
   flow = el('flow'),
   reviewer = el('reviewer');
@@ -65,6 +68,7 @@ function lockSelectors() {
   peer.disabled = locked || !!flow.value || !reviewer.value;
   reviewer.hidden = !peer.checked;
   reviewer.disabled = locked || !!flow.value;
+  if (typeof syncTeamBuilder === 'function') syncTeamBuilder();
 }
 lead.onchange =
   peer.onchange =
@@ -475,7 +479,12 @@ function paint(force = false) {
     ]),
   ]);
   if (!force && fingerprint === key) {
-    if (page === 'monitor') syncRunTrace();
+    if (page === 'monitor') {
+      // Only the visible Activity view refreshes on a poll, so hidden panels
+      // neither redraw nor issue requests and the chosen view stays selected.
+      if (monitorView === 'trace') syncRunTrace();
+      else if (typeof syncAgentMetrics === 'function') syncAgentMetrics();
+    }
     return;
   }
   fingerprint = key;
@@ -513,6 +522,7 @@ function paint(force = false) {
     '',
     text,
   );
+  if (page === 'monitor') monitorViewSwitch(top);
   const add = ['profiles', 'workflows'].includes(page);
   action(
     top,
@@ -539,14 +549,66 @@ function paint(force = false) {
     };
     board();
   } else if (page === 'monitor') {
-    renderRunTrace(manager);
+    // Render only the active Activity view; the switch below shows just its
+    // section, and the other view mounts lazily when chosen.
+    if (monitorView === 'trace') renderRunTrace(manager);
+    else if (typeof renderAgentMetrics === 'function') renderAgentMetrics(manager);
     stats(manager, true);
     if (typeof renderUsagePanel === 'function') usageBoard();
     const box = node('div', '', 'box', manager);
     head(box, 'Runs');
     list.forEach((r) => row(box, r));
     if (!list.length) node('div', t('No runs'), 'empty', box);
+    monitorApplyView();
   } else cards(page);
+}
+
+// Compact two-button view switch shown in the Activity page header.
+function monitorViewSwitch(parent) {
+  const group = node('div', '', 'monitorSwitch', parent);
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-label', t('Activity'));
+  for (const [view, label] of [
+    ['dashboard', 'Agent dashboard'],
+    ['trace', 'Execution trace'],
+  ]) {
+    const button = action(group, label, () => setMonitorView(view));
+    button.type = 'button';
+    button.dataset.monitorView = view;
+  }
+}
+
+// Show only the selected Activity section and keep the switch state in sync.
+function monitorApplyView() {
+  if (page !== 'monitor') return;
+  const trace = manager.querySelector(':scope > #runTrace');
+  for (const child of Array.from(manager.children)) {
+    if (child.classList.contains('pagehead')) continue;
+    if (child === trace) child.hidden = monitorView !== 'trace';
+    else child.hidden = monitorView !== 'dashboard';
+  }
+  for (const button of manager.querySelectorAll('.monitorSwitch [data-monitor-view]')) {
+    const chosen = button.dataset.monitorView === monitorView;
+    button.classList.toggle('chosen', chosen);
+    button.setAttribute('aria-pressed', String(chosen));
+  }
+}
+
+// Switch the Activity view and render the newly selected section once.
+// Called by the page-head buttons and by openRunTrace when coming from chat.
+function setMonitorView(view) {
+  const next = view === 'trace' ? 'trace' : 'dashboard';
+  const changed = next !== monitorView;
+  monitorView = next;
+  if (typeof page === 'undefined' || page !== 'monitor') return;
+  monitorApplyView();
+  if (next === 'trace') {
+    renderRunTrace(manager);
+  } else if (typeof renderAgentMetrics === 'function') {
+    renderAgentMetrics(manager);
+  }
+  monitorApplyView();
+  if (changed) manager.scrollTop = 0;
 }
 
 // Prompt bytes, reported tokens and missing usage are shown separately.

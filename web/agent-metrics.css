@@ -1,0 +1,913 @@
+/* Per-agent usage dashboard shown above the Activity run trace. */
+.agentMetrics {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  min-width: 0;
+  padding: 18px 20px 20px;
+  border: 1px solid #ffffff16;
+  border-radius: 16px;
+  background:
+    radial-gradient(ellipse 52% 190px at 8% -20%, #31528c30, transparent 72%),
+    linear-gradient(150deg, #141b2c 0%, #101521 56%, #0d121e 100%);
+  box-shadow: inset 0 1px 0 #ffffff0a;
+}
+
+.amHead {
+  height: auto;
+  padding: 0;
+  border-bottom: 0;
+  background: transparent;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+}
+
+.amHeading {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.amMark {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border: 1px solid #ffffff18;
+  border-radius: 11px;
+  background: linear-gradient(135deg, #273c66, #182540);
+  color: #a3c6ff;
+  box-shadow: inset 0 1px 0 #ffffff12;
+}
+
+.amHeading h3 {
+  margin: 0;
+  color: #eef3ff;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+}
+
+.amSub {
+  margin: 2px 0 0;
+  color: #8e9dbb;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.amControls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.amSegmented {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid #ffffff16;
+  border-radius: 10px;
+  background: #0b111dcc;
+}
+
+.amSegBtn {
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: transparent;
+  color: #95a2bf;
+  font-size: 11.5px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.amSegBtn:hover {
+  color: #dce9ff;
+  background: #ffffff0c;
+}
+
+.amSegBtn.chosen {
+  color: #e4efff;
+  background: #2a3f68;
+  box-shadow: inset 0 1px 0 #ffffff14;
+}
+
+.amSegBtn:focus-visible,
+.amRefresh:focus-visible {
+  outline: 2px solid #7db4ff;
+  outline-offset: 1px;
+}
+
+.amSegSmall .amSegBtn {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.amRefresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border: 1px solid #ffffff14;
+  border-radius: 9px;
+  background: #ffffff08;
+  color: #a9c6f7;
+  font-size: 11.5px;
+  line-height: 1.25;
+}
+
+.amRefresh:hover {
+  color: #e4efff;
+  background: #ffffff12;
+}
+
+.amKpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.amKpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid #ffffff12;
+  border-radius: 12px;
+  background: linear-gradient(135deg, #182238bb, #101521cc);
+}
+
+.amKpiLabel {
+  color: #93a2bf;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+
+.amKpi b {
+  color: #f1f6ff;
+  font-size: 23px;
+  font-weight: 600;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.amKpiDetail {
+  color: #8f9db9;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.amKpi.warn {
+  border-color: #ff8a9838;
+}
+
+.amKpi.warn .amKpiDetail {
+  color: #ffb3ba;
+}
+
+.amDefinition,
+.amFootNote {
+  margin: -3px 0 0;
+  color: #8d9cb9;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.amCharts {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  gap: 12px;
+}
+
+.amPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 15px;
+  border: 1px solid #ffffff12;
+  border-radius: 13px;
+  background: #0e1422b8;
+}
+
+.amPanelHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.amPanelHead h4 {
+  margin: 0;
+  color: #e8efff;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.1px;
+}
+
+.amPanelSub {
+  margin: 2px 0 0;
+  color: #8e9dbb;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.amLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 11px;
+  color: #aab8d3;
+  font-size: 11.5px;
+}
+
+.amLegendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.amDot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px #ffffff0d;
+}
+
+.amEmptySmall {
+  margin: 0;
+  padding: 18px 10px;
+  border: 1px dashed #ffffff18;
+  border-radius: 10px;
+  background: #ffffff05;
+  color: #91a0bc;
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.amState {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 28px 16px;
+  border: 1px dashed #ffffff18;
+  border-radius: 12px;
+  background: #ffffff05;
+  color: #97a6c2;
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.amState strong {
+  color: #e3ecff;
+  font-size: 13.5px;
+}
+
+.amError strong {
+  color: #ffb3ba;
+}
+
+.amState p {
+  margin: 0;
+  max-width: 460px;
+  line-height: 1.5;
+}
+
+.amSpinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid #ffffff20;
+  border-top-color: #7db4ff;
+  border-radius: 50%;
+  animation: amSpin 0.8s linear infinite;
+}
+
+@keyframes amSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.amNotices {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.amNotice {
+  margin: 0;
+  padding: 8px 11px;
+  border: 1px solid #f0b36b2e;
+  border-radius: 9px;
+  background: #f0b36b0d;
+  color: #e6c99f;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.amInlineError {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border: 1px solid #ff8a9840;
+  border-radius: 9px;
+  background: #ff8a9810;
+  color: #ffc1c8;
+  font-size: 12px;
+}
+
+.amTrendChart {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  grid-template-rows: 168px auto;
+  gap: 6px 8px;
+  align-items: stretch;
+}
+
+.amYAxis {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: space-between;
+  color: #7e8da9;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.amPlot {
+  position: relative;
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  border-bottom: 1px solid #ffffff1a;
+}
+
+.amGrid {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  pointer-events: none;
+}
+
+.amGrid i {
+  display: block;
+  height: 1px;
+  background: #ffffff0c;
+}
+
+.amGrid i:last-child {
+  background: transparent;
+}
+
+.amCols {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: clamp(2px, 0.5vw, 7px);
+  align-items: end;
+}
+
+.amDay {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  height: 100%;
+  border-radius: 7px 7px 0 0;
+  outline: none;
+}
+
+.amDay[tabindex='0']:hover,
+.amDay[tabindex='0']:focus-visible {
+  background: #ffffff0a;
+  box-shadow: inset 0 0 0 1px #ffffff12;
+}
+
+.amDay:focus-visible {
+  outline: 2px solid #7db4ff;
+  outline-offset: -2px;
+}
+
+.amStack {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 2px;
+  width: min(100%, 32px);
+  min-height: 3px;
+  border-radius: 4px 4px 0 0;
+  overflow: hidden;
+}
+
+.amSeg {
+  display: block;
+  flex-basis: 0;
+  min-height: 2px;
+}
+
+.amXAxis {
+  display: grid;
+  grid-column: 2;
+  grid-row: 2;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: clamp(2px, 0.5vw, 7px);
+  color: #7f8eaa;
+  font-size: 10px;
+  line-height: 1;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.amDayLabel {
+  display: block;
+  overflow: hidden;
+}
+
+.amTooltip {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 130px;
+  max-width: 220px;
+  padding: 9px 10px;
+  border: 1px solid #ffffff1c;
+  border-radius: 10px;
+  background: #0a101de8;
+  box-shadow: 0 10px 28px #00000066;
+  color: #dbe6fa;
+  font-size: 11.5px;
+  pointer-events: none;
+  transform: translateX(-50%);
+  backdrop-filter: blur(8px);
+}
+
+.amTooltip strong {
+  color: #f0f5ff;
+  font-size: 12px;
+}
+
+.amTipMeta {
+  margin-top: -3px;
+  color: #8d9cb9;
+  font-size: 10.5px;
+}
+
+.amTipRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.amTipName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: #b6c4dd;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.amTipRow b {
+  color: #eef4ff;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.amTipTotal {
+  padding-top: 5px;
+  border-top: 1px solid #ffffff14;
+}
+
+.amTipEmpty {
+  color: #9aa8c2;
+}
+
+.amDataTable {
+  margin-top: 2px;
+  font-size: 11.5px;
+}
+
+.amDataTable summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: max-content;
+  padding: 2px 0;
+  color: #8fb8ff;
+  list-style: none;
+  cursor: pointer;
+}
+
+.amDataTable summary::before {
+  content: '▸';
+  color: #7f9ac9;
+  font-size: 10px;
+}
+
+.amDataTable[open] summary::before {
+  content: '▾';
+}
+
+.amDataTable summary::-webkit-details-marker,
+.amAgentHead::-webkit-details-marker {
+  display: none;
+}
+
+.amTableScroll {
+  max-width: 100%;
+  overflow: auto;
+  border: 1px solid #ffffff10;
+  border-radius: 10px;
+  background: #0b101b66;
+}
+
+.amDataTable .amTableScroll {
+  margin-top: 6px;
+}
+
+.amTableScroll table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.amTableScroll th,
+.amTableScroll td {
+  padding: 7px 9px;
+  border-bottom: 1px solid #ffffff0c;
+  color: #c4d0e6;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.amTableScroll th {
+  color: #8d9cb9;
+  font-weight: 500;
+}
+
+.amTableScroll tr:last-child th,
+.amTableScroll tr:last-child td {
+  border-bottom: 0;
+}
+
+.amCompareList {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.amCompareRow {
+  display: grid;
+  grid-template-columns: minmax(88px, 126px) minmax(0, 1fr) auto;
+  gap: 9px;
+  align-items: center;
+  min-width: 0;
+}
+
+.amCompareName {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.amCompareNameText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.amCompareNameText b {
+  overflow: hidden;
+  color: #dfe8fb;
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.amMeta {
+  color: #8c9bb7;
+  font-size: 10.5px;
+}
+
+.amCompareNameText .amMeta {
+  overflow: hidden;
+  color: #8493af;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.amCompareTrack {
+  height: 10px;
+  min-width: 0;
+  border-radius: 4px;
+  background: #ffffff09;
+  overflow: hidden;
+}
+
+.amCompareBar {
+  display: flex;
+  gap: 2px;
+  height: 100%;
+  min-width: 2px;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.amCompareSeg {
+  display: block;
+  flex-basis: 0;
+  min-width: 2px;
+  border-radius: 2px;
+}
+
+.amCompareValue {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1.25;
+  text-align: right;
+}
+
+.amCompareValue b {
+  color: #eef4ff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.amCompareValue .amMeta {
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.amAgentsPanel {
+  gap: 0;
+}
+
+.amAgentsPanel .amPanelHead {
+  margin-bottom: 10px;
+}
+
+.amAgentHeader,
+.amAgentHead {
+  display: grid;
+  grid-template-columns: minmax(145px, 1.5fr) repeat(7, minmax(62px, 0.85fr)) 16px;
+  gap: 6px 9px;
+  align-items: center;
+}
+
+.amAgentHeader {
+  padding: 0 12px 8px;
+  color: #7f8eaa;
+  font-size: 10.5px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.amAgentList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.amAgentRow {
+  border: 1px solid #ffffff10;
+  border-radius: 11px;
+  background: #10162488;
+  overflow: hidden;
+}
+
+.amAgentRow[open] {
+  border-color: #ffffff1c;
+  background: #11182799;
+}
+
+.amAgentHead {
+  padding: 10px 12px;
+  list-style: none;
+  cursor: pointer;
+}
+
+.amAgentHead:hover {
+  background: #ffffff06;
+}
+
+.amAgentHead:focus-visible {
+  border-radius: 10px;
+  outline: 2px solid #7db4ff;
+  outline-offset: -2px;
+}
+
+.amAgentName {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.amAgentNameText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.amAgentNameText b {
+  overflow: hidden;
+  color: #e9f0ff;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.amAgentNameText .amMeta {
+  overflow: hidden;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.amCell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.amCellLabel {
+  display: none;
+}
+
+.amCell b {
+  color: #d9e4f8;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.amCell small {
+  overflow: hidden;
+  margin: 0;
+  color: #8291ad;
+  font-size: 9.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.amCell.warn b,
+.amWarnCell {
+  color: #ffb0b8;
+}
+
+.amChevron {
+  justify-self: end;
+  color: #8ea0c2;
+  font-size: 17px;
+  line-height: 1;
+  transition: transform 0.18s;
+}
+
+.amAgentRow[open] .amChevron {
+  transform: rotate(90deg);
+}
+
+.amAgentBody {
+  padding: 0 12px 12px;
+}
+
+.amAgentBody .amTableScroll {
+  max-height: 260px;
+}
+
+.amSessionTask {
+  display: inline-block;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  white-space: nowrap;
+}
+
+.amLegacyBadge {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 5px;
+  border: 1px solid #f0b36b35;
+  border-radius: 5px;
+  color: #e6c99f;
+  font-size: 9.5px;
+  vertical-align: middle;
+}
+
+@media (max-width: 1150px) {
+  .amCharts {
+    grid-template-columns: 1fr;
+  }
+
+  .amKpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .amAgentHeader {
+    display: none;
+  }
+
+  .amAgentHead {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    padding-right: 30px;
+  }
+
+  .amAgentName {
+    flex: 1 1 100%;
+  }
+
+  .amCell {
+    flex: 1 1 96px;
+    min-width: 74px;
+  }
+
+  .amCellLabel {
+    display: block;
+    color: #8291ad;
+    font-size: 9.5px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .amAgentHead .amCell:has(.amCellLabel) {
+    gap: 1px;
+  }
+
+  .amChevron {
+    position: absolute;
+    top: 11px;
+    right: 12px;
+  }
+}
+
+@media (max-width: 620px) {
+  .agentMetrics {
+    gap: 11px;
+    padding: 14px;
+  }
+
+  .amKpis {
+    grid-template-columns: 1fr;
+  }
+
+  .amTrendChart {
+    grid-template-columns: 34px minmax(0, 1fr);
+    grid-template-rows: 140px auto;
+  }
+
+  .amCompareRow {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .amCompareName {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .amCompareValue {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .amCompareTrack {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .amSessionTask {
+    max-width: 170px;
+  }
+}

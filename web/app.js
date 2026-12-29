@@ -148,6 +148,7 @@ function preferences() {
   el('send').disabled = busy || !config || !!issue || !!planProblem;
   if (typeof renderApiNotice === 'function') renderApiNotice();
   if (typeof renderPlan === 'function') renderPlan();
+  if (typeof syncTeamBuilder === 'function') syncTeamBuilder();
 }
 function teamIssue() {
   if (!config) return '';

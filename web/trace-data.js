@@ -47,6 +47,12 @@
     );
   }
 
+  // Localize step titles at build time so inline chat traces, which render
+  // titles directly, and the full trace view show the same current language.
+  function stepTitle(key) {
+    return translate(key, key);
+  }
+
   // Delivery phases reuse the labels already translated for the review views.
   const PHASE_LABELS = {
     snapshot: 'Checking original tests',
@@ -66,7 +72,7 @@
   function fallbackName(id) {
     if (id === 'claude') return 'Claude Code';
     if (id === 'codex') return 'Codex';
-    if (id === 'api') return 'Custom API';
+    if (id === 'api') return translate('Custom API', 'Custom API');
     if (id === SYSTEM_LANE) return SYSTEM_NAME;
     return id;
   }
@@ -87,7 +93,7 @@
     return {
       lane,
       kind,
-      title,
+      title: stepTitle(title),
       detail: detailOf(detail),
       durationMs: numberOf(extra.durationMs),
       turn: numberOf(extra.turn),
@@ -295,7 +301,7 @@
           turnStates.set(key, next);
           metaByStep.set(step, next);
         } else {
-          state.step.title = title;
+          state.step.title = stepTitle(title);
           state.step.detail = detail;
           state.step.durationMs = durationMs;
           state.step.live = false;
@@ -398,11 +404,11 @@
     for (const state of turnStates.values()) {
       if (state.finished) continue;
       if (ended) {
-        state.step.title = TITLES.stopped;
+        state.step.title = stepTitle(TITLES.stopped);
         state.step.failed = stoppedFailed;
         state.step.live = false;
       } else {
-        state.step.title = TITLES.working;
+        state.step.title = stepTitle(TITLES.working);
         state.step.failed = false;
       }
     }

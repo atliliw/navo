@@ -1264,6 +1264,10 @@ function openRunTrace(id) {
   const state = runTraceViewState;
   state.followTask = false;
   traceViewSwitchTask(id);
+  // Explicitly select the trace view before opening Activity so the dashboard
+  // default cannot hide the requested run, then reset the page scroll.
+  if (typeof setMonitorView === 'function') setMonitorView('trace');
   const tab = typeof el === 'function' ? el('tab-monitor') : null;
   if (tab) tab.click();
+  if (typeof manager !== 'undefined' && manager) manager.scrollTop = 0;
 }

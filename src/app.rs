@@ -3,6 +3,7 @@
 //! Session records track individual runs. The history index determines the
 //! order of turns, while the workspace lane controls when a run may execute.
 
+mod agent_metrics;
 mod api_files;
 mod assets;
 pub mod connections_api;
@@ -20,6 +21,9 @@ mod usage;
 mod workspaces;
 pub use recall::{Excerpt, Selection};
 
+pub use agent_metrics::{
+    AgentMetrics, AgentMetricsCoverage, AgentMetricsResponse, AgentSessionMetrics, AgentTaskSummary,
+};
 pub use files::FileEntry;
 
 use std::collections::{HashMap, HashSet};
@@ -750,6 +754,7 @@ pub fn build_router(mut state: DesktopState) -> Router {
         .route("/api/memory/search", post(recall::search))
         .route("/api/registry", get(registry).post(save_registry))
         .route("/api/sessions", get(list_sessions).post(create_session))
+        .route("/api/agent-metrics", get(agent_metrics::agent_metrics))
         .route("/api/preflight", get(workspaces::preflight))
         .route(
             "/api/project-policy",

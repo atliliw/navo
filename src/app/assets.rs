@@ -17,6 +17,8 @@ const APP_JS: &str = concat!(
     "\n",
     include_str!("../../web/pilot.js"),
     "\n",
+    include_str!("../../web/team.js"),
+    "\n",
     include_str!("../../web/app.js"),
     "\n",
     include_str!("../../web/chat.js"),
@@ -50,6 +52,10 @@ const APP_JS: &str = concat!(
     include_str!("../../web/trace-chart.js"),
     "\n",
     include_str!("../../web/trace-inspector.js"),
+    "\n",
+    include_str!("../../web/chat-trace.js"),
+    "\n",
+    include_str!("../../web/agent-metrics.js"),
     "\n",
     include_str!("../../web/manager.js"),
     "\n",
@@ -97,7 +103,13 @@ const STYLE_CSS: &str = concat!(
     "\n",
     include_str!("../../web/connections.css"),
     "\n",
-    include_str!("../../web/trace.css")
+    include_str!("../../web/trace.css"),
+    "\n",
+    include_str!("../../web/team.css"),
+    "\n",
+    include_str!("../../web/chat-trace.css"),
+    "\n",
+    include_str!("../../web/agent-metrics.css")
 );
 
 fn asset(content_type: &'static str, bytes: &'static [u8]) -> impl IntoResponse {

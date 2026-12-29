@@ -204,6 +204,15 @@ function renderLatestTurn(r) {
   const roleIcon = roleProfile?.engine || (Object.hasOwn(icons, r.lead_agent) ? r.lead_agent : '');
   node('div', r.task, 'question content', article);
   showSources(r, article);
+  // The compact topology and timeline stay visible for every turn, including
+  // single-agent runs, while the existing Run trace button remains below it.
+  if (typeof chatTraceMount === 'function') {
+    try {
+      chatTraceMount(r, article, { liveParent });
+    } catch (error) {
+      warn(error);
+    }
+  }
   const runningAgent = renderRunDetails(r, assigned);
   if (r.delivery || r.purpose) evidence(r, article);
   const role = r.delivery && running && !runningAgent ? 'navo' : runningAgent || r.lead_agent;
@@ -260,6 +269,15 @@ function render() {
   const r = current,
     turns = conversation(selected),
     history = turns.slice(0, -1);
+  // Keep the compact progress strip above the log in sync on every poll,
+  // including when the article itself is left untouched below.
+  if (typeof chatTraceStripSync === 'function') {
+    try {
+      chatTraceStripSync(r);
+    } catch (error) {
+      warn(error);
+    }
+  }
   // Live output can change between two events. Avoid rebuilding the article
   // on every poll, but keep the running parent visible above queued follow-ups.
   const key = JSON.stringify([
@@ -277,7 +295,19 @@ function render() {
     history.map((x) => [x.id, x.status, x.updated_at_ms]),
     liveParent?.live,
   ]);
-  if (lastRender === key) return;
+  if (lastRender === key) {
+    // The existing poll already calls render() on every tick. Let the compact
+    // trace react to chain updates in place without rebuilding the article or
+    // taking over the reader's scroll position.
+    if (typeof chatTraceSync === 'function') {
+      try {
+        chatTraceSync(r);
+      } catch (error) {
+        warn(error);
+      }
+    }
+    return;
+  }
   lastRender = key;
   updateComposer(r, turns);
   if (!r) return;

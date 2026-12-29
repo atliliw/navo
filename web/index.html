@@ -140,22 +140,98 @@
               <div id="planRecommendation"></div>
               <div id="planHandoff" hidden></div>
             </div>
-            <div class="controls">
-              <label class="picker">
-                <span id="leadIcon"></span>
-                <select id="lead" data-label="Lead agent" aria-label="Lead agent">
-                  <option value="claude">Claude Code</option>
-                  <option value="codex">Codex</option>
-                </select>
-                <span data-icon="down"></span>
-              </label>
-              <label class="pair">
-                <input type="checkbox" id="peer" />
-                <span data-t="Peer review"></span>
-              </label>
-              <select id="reviewer" data-label="Reviewer" aria-label="Reviewer"></select>
-              <button id="stop" hidden data-icon="stop"></button>
-              <button id="send" data-icon="up"></button>
+            <div class="controls teamBuilder is-single" id="teamBuilder">
+              <div class="teamMain">
+                <div class="teamHeader">
+                  <span class="teamTitle" data-t="Team"></span>
+                  <div
+                    class="teamModeSwitch"
+                    id="teamModeSwitch"
+                    role="group"
+                    data-label="Team mode"
+                  >
+                    <button
+                      type="button"
+                      class="teamModeOption"
+                      id="teamModeSingle"
+                      aria-pressed="false"
+                    >
+                      <span data-t="Single agent"></span>
+                    </button>
+                    <label class="teamSwitch" id="teamSwitch">
+                      <input type="checkbox" id="peer" data-label="Agent team" />
+                    </label>
+                    <button
+                      type="button"
+                      class="teamModeOption"
+                      id="teamModeTeam"
+                      aria-pressed="false"
+                    >
+                      <span data-t="Agent team"></span>
+                    </button>
+                  </div>
+                  <span class="teamWorkflowNote" id="teamWorkflowNote" hidden></span>
+                  <div class="teamSummary" id="teamSummary" role="status" aria-live="polite"></div>
+                </div>
+                <div class="teamRoles" id="teamRoles">
+                  <div class="teamRole teamRoleLead" id="leadRole" data-role="lead">
+                    <label class="teamRoleLabel" for="lead">
+                      <span class="teamRoleStep" aria-hidden="true">1</span>
+                      <span data-t="Lead"></span>
+                    </label>
+                    <label class="picker teamPicker" id="leadPicker">
+                      <span id="leadIcon"></span>
+                      <select id="lead" data-label="Lead agent" aria-label="Lead agent">
+                        <option value="claude">Claude Code</option>
+                        <option value="codex">Codex</option>
+                      </select>
+                      <span class="teamChevron" data-icon="down"></span>
+                    </label>
+                    <span class="teamRoleMeta" id="leadMeta"></span>
+                    <span class="teamRoleIssue" id="leadIssue" hidden></span>
+                  </div>
+                  <div class="teamRelation" id="teamRelation" aria-hidden="true" hidden>
+                    <span class="teamRelationTrack"></span>
+                    <span class="teamRelationBadge">
+                      <svg
+                        width="13"
+                        height="13"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2.1"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="M5 12h14M13 6l6 6-6 6" />
+                      </svg>
+                      <span data-t="Then reviews"></span>
+                    </span>
+                  </div>
+                  <div
+                    class="teamRole teamRoleReviewer"
+                    id="reviewerRole"
+                    data-role="reviewer"
+                    hidden
+                  >
+                    <label class="teamRoleLabel" for="reviewer">
+                      <span class="teamRoleStep" aria-hidden="true">2</span>
+                      <span data-t="Reviewer"></span>
+                    </label>
+                    <label class="picker teamPicker" id="reviewerPicker">
+                      <span id="reviewerIcon"></span>
+                      <select id="reviewer" data-label="Reviewer" aria-label="Reviewer"></select>
+                      <span class="teamChevron" data-icon="down"></span>
+                    </label>
+                    <span class="teamRoleMeta" id="reviewerMeta"></span>
+                    <span class="teamRoleIssue" id="reviewerIssue" hidden></span>
+                  </div>
+                </div>
+              </div>
+              <div class="teamActions">
+                <button id="stop" hidden data-icon="stop"></button>
+                <button id="send" data-icon="up"></button>
+              </div>
             </div>
           </div>
           <div id="templates"></div>

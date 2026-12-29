@@ -1,0 +1,821 @@
+/* Composer team builder: explicit mode switch, connected roles and readable
+   sequencing. Colors derive from the app tokens so dark and light themes share
+   the same structure. */
+#teamBuilder {
+  --team-surface: color-mix(in srgb, var(--panel, #10141f) 78%, transparent);
+  --team-surface-raised: color-mix(in srgb, var(--panel, #10141f) 92%, transparent);
+  --team-border: color-mix(in srgb, var(--fg, #eef2ff) 13%, transparent);
+  --team-border-strong: color-mix(in srgb, var(--fg, #eef2ff) 22%, transparent);
+  --team-soft: color-mix(in srgb, var(--fg, #eef2ff) 7%, transparent);
+  --team-lead: #7fb6ff;
+  --team-reviewer: #63d6b6;
+  --team-warn: #f3c477;
+  --team-error: #ff9eab;
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+  width: 100%;
+  flex-wrap: nowrap;
+  margin-top: 4px;
+  padding-top: 11px;
+  border-top: 1px solid var(--line);
+  color: var(--fg);
+}
+
+.teamMain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.teamHeader {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.teamTitle {
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.teamModeSwitch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--team-border);
+  background: var(--team-surface);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--fg) 6%, transparent);
+}
+
+#teamBuilder .teamModeOption {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--muted);
+  background: transparent;
+  white-space: nowrap;
+}
+
+#teamBuilder .teamModeOption:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--team-soft);
+}
+
+#teamBuilder .teamModeOption[aria-pressed='true'] {
+  color: #07122d;
+  background: linear-gradient(135deg, #9ac8ff, #7a8cff);
+  box-shadow: 0 2px 12px color-mix(in srgb, var(--sky) 38%, transparent);
+}
+
+#teamBuilder.is-team .teamModeOption#teamModeTeam[aria-pressed='true'] {
+  background: linear-gradient(135deg, #97c7ff, #7d8fff 55%, #6fdec0);
+}
+
+.teamSwitch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  cursor: pointer;
+}
+
+#teamBuilder #peer {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 30px;
+  height: 17px;
+  margin: 0;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--team-border-strong);
+  background: color-mix(in srgb, var(--fg) 18%, transparent);
+  cursor: pointer;
+  transition:
+    background 0.2s,
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+
+#teamBuilder #peer::before {
+  content: '';
+  display: block;
+  width: 11px;
+  height: 11px;
+  margin: 2px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 4px #0005;
+  transition: transform 0.2s ease;
+}
+
+#teamBuilder #peer:checked {
+  background: linear-gradient(135deg, #7fb6ff, #6ee0c0);
+  border-color: color-mix(in srgb, var(--sky) 65%, transparent);
+}
+
+#teamBuilder #peer:checked::before {
+  transform: translateX(13px);
+}
+
+#teamBuilder #peer:focus-visible {
+  outline: 2px solid var(--sky);
+  outline-offset: 2px;
+}
+
+#teamBuilder #peer:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.teamWorkflowNote {
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--sky) 25%, transparent);
+  background: color-mix(in srgb, var(--sky) 14%, transparent);
+  color: var(--sky);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.teamSummary {
+  flex: 1 1 180px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.teamSummary.is-warn {
+  color: var(--team-warn);
+}
+
+.teamSummary.is-error {
+  color: var(--team-error);
+}
+
+.teamRoles {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+
+#teamBuilder.is-single .teamRoles {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+#teamBuilder.is-single .teamRole {
+  max-width: 400px;
+}
+
+.teamRole {
+  --role: var(--team-lead);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 13px;
+  border: 1px solid color-mix(in srgb, var(--role) 26%, var(--team-border));
+  background:
+    radial-gradient(
+      120% 140% at 0% 0%,
+      color-mix(in srgb, var(--role) 13%, transparent),
+      transparent 58%
+    ),
+    var(--team-surface);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--fg) 6%, transparent),
+    0 4px 14px #00000012;
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+
+.teamRoleReviewer {
+  --role: var(--team-reviewer);
+}
+
+.teamRole:focus-within {
+  border-color: color-mix(in srgb, var(--role) 68%, transparent);
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--role) 22%, transparent),
+    0 6px 18px #00000018;
+}
+
+.teamRole.has-issue {
+  border-color: color-mix(in srgb, var(--team-error) 55%, var(--team-border));
+}
+
+.teamRoleLabel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.teamRoleStep {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--role) 34%, transparent);
+  background: color-mix(in srgb, var(--role) 16%, transparent);
+  color: var(--role);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+#teamBuilder .teamPicker {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--team-border);
+  background: var(--team-surface-raised);
+  color: var(--fg);
+  cursor: pointer;
+  transition:
+    border-color 0.18s,
+    box-shadow 0.18s,
+    background 0.18s;
+}
+
+#teamBuilder .teamPicker:hover {
+  border-color: var(--team-border-strong);
+}
+
+#teamBuilder .teamPicker:focus-within {
+  outline: none;
+  border-color: color-mix(in srgb, var(--role, var(--sky)) 70%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--role, var(--sky)) 22%, transparent);
+}
+
+#teamBuilder #lead,
+#teamBuilder #reviewer {
+  order: 0;
+  width: 100%;
+  max-width: none;
+}
+
+#teamBuilder .teamPicker select {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0 18px 0 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+
+#teamBuilder .teamPicker select:focus-visible {
+  outline: none;
+}
+
+#teamBuilder .teamPicker select:disabled {
+  cursor: default;
+}
+
+#teamBuilder .teamPicker:has(select:disabled) {
+  opacity: 0.72;
+  cursor: default;
+}
+
+#teamBuilder .teamPicker option {
+  background: var(--panel);
+  color: var(--fg);
+}
+
+#teamBuilder #leadIcon,
+#teamBuilder #reviewerIcon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 17px;
+  height: 17px;
+  color: var(--muted);
+}
+
+#teamBuilder .teamChevron {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  display: flex;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.teamRoleMeta {
+  display: block;
+  min-height: 15px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.teamRoleIssue {
+  display: block;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--team-error);
+  overflow-wrap: anywhere;
+}
+
+.teamRelation {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 92px;
+  max-width: 118px;
+  padding: 0 2px;
+  color: var(--muted);
+}
+
+.teamRelationTrack {
+  position: relative;
+  width: 100%;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--team-lead) 70%, transparent),
+    color-mix(in srgb, var(--team-reviewer) 75%, transparent)
+  );
+  opacity: 0.8;
+}
+
+.teamRelationTrack::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  border-top: 2px solid var(--team-reviewer);
+  border-right: 2px solid var(--team-reviewer);
+  border-radius: 1px;
+  transform: translateY(-50%) rotate(45deg);
+}
+
+.teamRelationBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--team-reviewer) 30%, var(--team-border));
+  background: color-mix(in srgb, var(--team-reviewer) 10%, var(--team-surface));
+  color: color-mix(in srgb, var(--team-reviewer) 80%, var(--fg));
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.teamRelationBadge svg {
+  flex: none;
+}
+
+.teamActions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+}
+
+.teamActions #stop,
+.teamActions #send {
+  margin-left: 0;
+}
+
+#teamBuilder.is-locked .teamModeSwitch {
+  opacity: 0.78;
+}
+
+#teamBuilder.is-locked .teamRole {
+  border-style: dashed;
+}
+
+@media (max-width: 700px) {
+  #teamBuilder {
+    gap: 8px;
+  }
+
+  .teamRoles {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  #teamBuilder.is-single .teamRole {
+    max-width: none;
+  }
+
+  .teamRelation {
+    flex-direction: row;
+    justify-content: center;
+    min-width: 0;
+    max-width: none;
+    padding: 1px 0;
+  }
+
+  .teamRelationTrack {
+    display: none;
+  }
+
+  .teamRelationBadge svg {
+    transform: rotate(90deg);
+  }
+}
+
+@media (max-width: 620px) {
+  .teamHeader {
+    gap: 5px 8px;
+  }
+
+  .teamSummary {
+    flex-basis: 100%;
+  }
+
+  .teamRole {
+    padding: 7px 8px;
+  }
+
+  #teamBuilder .teamModeOption {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+
+  .teamRelationBadge {
+    font-size: 10px;
+  }
+}
+
+@media (max-width: 420px) {
+  #teamBuilder {
+    gap: 7px;
+  }
+
+  .teamTitle {
+    display: none;
+  }
+
+  #teamBuilder .teamModeSwitch {
+    gap: 1px;
+  }
+
+  #teamBuilder .teamModeOption {
+    padding: 4px 7px;
+  }
+
+  .teamSwitch {
+    padding: 0 3px;
+  }
+}
+
+/* Top bar: the task title absorbs long text so the Files button keeps its
+   icon and label on a single line instead of wrapping into a vertical stack. */
+#title {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+header #files {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+header #files span {
+  white-space: nowrap;
+}
+
+/* Active chat composer: reclaim vertical reading space while keeping the
+   team switch, role pickers, warnings and focus styles visible. */
+.active #composer {
+  padding: 11px 12px 9px;
+  border-radius: 17px;
+}
+
+.active #references {
+  margin-bottom: 6px;
+}
+
+.active #task {
+  height: 46px;
+  margin-bottom: 6px;
+  padding: 2px 4px;
+  line-height: 1.5;
+}
+
+.active #route {
+  padding: 4px 0 6px;
+  gap: 8px;
+}
+
+.active #policyBar {
+  margin-bottom: 6px;
+}
+
+.active #apiNotice {
+  margin-bottom: 6px;
+  padding: 6px 9px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.active #ordinaryWarning {
+  margin-bottom: 6px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.active #checkNotice {
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.active #plan {
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 8px 10px;
+  max-height: min(200px, 28dvh);
+  font-size: 11.5px;
+}
+
+.active #teamBuilder {
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 7px;
+}
+
+.active .teamMain {
+  gap: 5px;
+}
+
+.active #teamBuilder .teamModeOption {
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
+.active #teamBuilder .teamSwitch {
+  padding: 0 4px;
+}
+
+.active #teamBuilder #peer {
+  width: 28px;
+  height: 16px;
+}
+
+.active #teamBuilder #peer::before {
+  width: 10px;
+  height: 10px;
+}
+
+.active #teamBuilder #peer:checked::before {
+  transform: translateX(12px);
+}
+
+.active .teamRole {
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 11px;
+}
+
+.active .teamRoleLabel {
+  font-size: 10px;
+}
+
+.active #teamBuilder .teamPicker {
+  padding: 5px 8px;
+}
+
+.active #teamBuilder .teamPicker select {
+  font-size: 12.5px;
+}
+
+.active .teamRoleMeta {
+  min-height: 0;
+  line-height: 1.3;
+}
+
+.active .teamActions #send {
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+}
+
+.active .teamActions #stop {
+  width: 32px;
+  height: 32px;
+}
+
+/* Locked (running) team builder: hide repeated titles, descriptions, relation
+   badge and duplicate role metadata. The switch, both role pickers, any role
+   issue message and the live status text stay available. */
+#teamBuilder.is-locked {
+  margin-top: 2px;
+  padding-top: 6px;
+}
+
+#teamBuilder.is-locked .teamMain {
+  gap: 4px;
+}
+
+#teamBuilder.is-locked .teamTitle,
+#teamBuilder.is-locked .teamWorkflowNote,
+#teamBuilder.is-locked .teamRoleMeta,
+#teamBuilder.is-locked .teamRelation {
+  display: none;
+}
+
+/* Keep the live status announcement for assistive technology without using
+   visual space while the run is in progress. */
+#teamBuilder.is-locked .teamSummary {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+#teamBuilder.is-locked .teamRoles {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 6px;
+}
+
+#teamBuilder.is-single.is-locked .teamRoles {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+#teamBuilder.is-locked .teamRole {
+  gap: 2px;
+  padding: 4px 7px;
+}
+
+#teamBuilder.is-locked .teamRoleLabel {
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+}
+
+#teamBuilder.is-locked .teamRoleStep {
+  width: 14px;
+  height: 14px;
+  font-size: 9px;
+}
+
+#teamBuilder.is-locked .teamPicker {
+  padding: 4px 7px;
+  border-radius: 8px;
+}
+
+#teamBuilder.is-locked .teamPicker select {
+  padding-right: 16px;
+  font-size: 12px;
+}
+
+#teamBuilder.is-locked .teamPicker:has(select:disabled) {
+  opacity: 0.84;
+}
+
+/* Reduce the follow-up textarea while a run is locked; it still scrolls and
+   keeps its normal focus treatment. */
+.active #composer:has(#teamBuilder.is-locked) #task {
+  height: 40px;
+  margin-bottom: 4px;
+  padding: 1px 4px;
+  line-height: 1.4;
+}
+
+/* Short viewports: compact the active composer further, with scrollable plan
+   and warning regions rather than hiding required notices. */
+@media (max-height: 850px) {
+  .active #dock {
+    padding: 8px 0 10px;
+  }
+
+  .active #hint {
+    margin-top: 5px;
+  }
+
+  .active #composer {
+    padding: 9px 11px 8px;
+    border-radius: 15px;
+  }
+
+  .active #task {
+    height: 40px;
+    margin-bottom: 4px;
+    line-height: 1.4;
+  }
+
+  .active #composer:has(#teamBuilder.is-locked) #task {
+    height: 36px;
+  }
+
+  .active #route {
+    padding: 3px 0 5px;
+    gap: 6px;
+  }
+
+  .active #apiNotice {
+    margin-bottom: 5px;
+    padding: 5px 8px;
+  }
+
+  .active #apiNotice .apiNoticeWarn {
+    margin-top: 3px;
+  }
+
+  .active #ordinaryWarning {
+    margin-bottom: 5px;
+    padding: 4px 7px;
+  }
+
+  .active #plan {
+    gap: 5px;
+    margin-bottom: 5px;
+    padding: 7px 9px;
+    max-height: min(130px, 19dvh);
+  }
+
+  .active #plan .planDirty {
+    max-height: 64px;
+  }
+
+  .active #plan .limitField input {
+    padding: 5px 7px;
+  }
+
+  .active #teamBuilder {
+    gap: 7px;
+    padding-top: 5px;
+  }
+
+  .active #teamBuilder .teamRole {
+    padding: 5px 7px;
+  }
+
+  .active #teamBuilder.is-locked .teamRole {
+    padding: 4px 7px;
+  }
+
+  .active #teamBuilder .teamPicker {
+    padding: 4px 7px;
+  }
+
+  .active .teamRoleMeta {
+    font-size: 10.5px;
+  }
+}
