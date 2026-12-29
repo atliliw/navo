@@ -66,11 +66,19 @@ Send follow-ups in the same composer, including while a response is running. The
 
 ### Parallel team
 
-Choose **New task → Parallel team**, select a lead and 2–8 distinct workers, then send a question. Use this mode for read-only analysis of the context you supply. For changes to project files, choose a verified delivery task.
+Choose **New task → Parallel team**, select a lead and 2–8 distinct workers, then send a question. Use this mode for read-only analysis of the context you supply.
 
 The lead assigns one subtask to each worker. An invalid plan stops the run before workers start. Each worker receives the task and supplied context, works concurrently with the others and returns its findings to the lead. The lead combines the findings into one reply. A successful run normally uses one call per worker plus two calls for planning and synthesis.
 
 Follow the overlapping timelines in chat or open **Activity → Execution trace** to inspect the assignments and results.
+
+### Parallel coding
+
+In a trusted Git project with a commit, choose **New task → Parallel coding**. Select a lead, 2–8 workers and a verification suite. Preview the existing text files the team may change. Every participant receives the approved contents, so check the destinations before sending. Each custom API profile needs file editing enabled.
+
+The lead assigns one change per worker. Navo applies each worker's structured edits in a separate detached Git worktree populated with the approved files. It merges the changes in selection order using the same starting content. If a three-way merge conflicts, the lead receives the base and both versions and proposes a resolution. Follow each worker, merge and conflict in the run trace.
+
+Review the combined diff and test results before choosing **Apply**. Invalid edits, unresolved conflicts or failed verification block automatic acceptance. The team cannot create or rename files in this mode. Verification runs project code locally, so only use repositories and test commands you trust.
 
 ### Custom API agents
 

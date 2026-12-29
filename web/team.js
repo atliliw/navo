@@ -16,6 +16,7 @@
       single: el('teamModeSingle'),
       team: el('teamModeTeam'),
       parallel: el('teamModeParallel'),
+      parallelCoding: el('teamModeParallelCoding'),
       leadRole: el('leadRole'),
       reviewerRole: el('reviewerRole'),
       relation: el('teamRelation'),
@@ -175,7 +176,7 @@
     };
   }
 
-  function renderMode(nodes, team, locked, workflowActive, parallel) {
+  function renderMode(nodes, team, locked, workflowActive, parallel, coding) {
     const singleDisabled = locked || workflowActive;
     const teamDisabled =
       locked || workflowActive || !nodes.reviewer?.value || (nodes.peer.disabled && !team);
@@ -194,10 +195,18 @@
       nodes.team.setAttribute('aria-label', t('Agent team'));
     }
     if (nodes.parallel) {
-      nodes.parallel.setAttribute('aria-pressed', String(parallel));
+      nodes.parallel.setAttribute('aria-pressed', String(parallel && !coding));
       nodes.parallel.disabled = parallelDisabled;
       nodes.parallel.setAttribute('aria-label', t('Parallel team'));
       nodes.parallel.title = workflowActive ? t('Choose Custom team to use a parallel team.') : '';
+    }
+    if (nodes.parallelCoding) {
+      nodes.parallelCoding.setAttribute('aria-pressed', String(parallel && coding));
+      nodes.parallelCoding.disabled = parallelDisabled;
+      nodes.parallelCoding.setAttribute('aria-label', t('Parallel coding'));
+      nodes.parallelCoding.title = workflowActive
+        ? t('Choose Custom team to use a parallel team.')
+        : t('Workers edit approved files in isolated worktrees; the lead merges results.');
     }
     if (nodes.single) nodes.single.setAttribute('aria-label', t('Single agent'));
   }
@@ -231,14 +240,17 @@
       if (typeof deactivateParallelTeam === 'function') deactivateParallelTeam();
       parallel = false;
     }
+    const coding =
+      parallel && typeof isParallelCodingActive === 'function' && isParallelCodingActive();
     nodes.builder.classList.toggle('is-team', team);
     nodes.builder.classList.toggle('is-single', !team && !parallel);
     nodes.builder.classList.toggle('is-parallel', parallel);
+    nodes.builder.classList.toggle('is-parallel-coding', coding);
     nodes.builder.classList.toggle('is-locked', locked);
     const reviewerVisible = team && !nodes.reviewer.hidden;
     if (nodes.reviewerRole) nodes.reviewerRole.hidden = !reviewerVisible;
     if (nodes.relation) nodes.relation.hidden = !reviewerVisible;
-    renderMode(nodes, team, locked, !!workflowId, parallel);
+    renderMode(nodes, team, locked, !!workflowId, parallel, coding);
     renderWorkflowNote(nodes, workflowId, workflow);
     decorateOptions(nodes.lead);
     decorateOptions(nodes.reviewer);

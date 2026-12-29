@@ -239,12 +239,12 @@ const drafts = new Map();
 // parallel_ids. Remember submitted workers by record id until history is
 // available from the persisted parallel events.
 const parallelSubmissions = new Map();
-function rememberParallelSubmission(recordId, workerIds) {
+function rememberParallelSubmission(recordId, workerIds, coding = false) {
   if (typeof recordId !== 'string' || !recordId) return;
   const workers = (Array.isArray(workerIds) ? workerIds : []).filter(
     (id) => typeof id === 'string' && id,
   );
-  if (workers.length) parallelSubmissions.set(recordId, workers);
+  if (workers.length) parallelSubmissions.set(recordId, { workers, coding: coding === true });
   else parallelSubmissions.delete(recordId);
 }
 function isParallelEvent(event, phase) {
@@ -276,18 +276,28 @@ function parallelTeamForRecord(next) {
   const eventWorkers = parallelWorkersFromEvents(events);
   const remembered =
     typeof next.id === 'string' && next.id ? parallelSubmissions.get(next.id) : null;
-  const workers = eventWorkers.length
-    ? eventWorkers
-    : Array.isArray(remembered)
-      ? remembered.slice()
+  const rememberedWorkers = Array.isArray(remembered)
+    ? remembered
+    : Array.isArray(remembered?.workers)
+      ? remembered.workers
       : [];
+  const workers = eventWorkers.length ? eventWorkers : rememberedWorkers.slice();
   if (!workers.length) return null;
   const plan = events.find((event) => isParallelEvent(event, 'plan'));
   const planLead = typeof plan?.agent === 'string' ? plan.agent.trim() : '';
   const leadId = [next.assignment?.lead?.id, next.lead_id, planLead]
     .map((id) => (typeof id === 'string' ? id.trim() : ''))
     .find(Boolean);
-  return leadId ? { leadId, workers } : null;
+  if (!leadId) return null;
+  // Parallel coding is identified by its merge/conflict phases or by a
+  // non-check delivery plan. Ordinary parallel chat has no delivery plan.
+  const eventCoding = events.some(
+    (event) => isParallelEvent(event, 'merge') || isParallelEvent(event, 'conflict'),
+  );
+  const deliveryCoding = !!(next.delivery && next.delivery.check_only !== true);
+  const rememberedCoding = !Array.isArray(remembered) && remembered?.coding === true;
+  const coding = eventCoding || deliveryCoding || (rememberedCoding && !eventWorkers.length);
+  return { leadId, workers, coding };
 }
 function restoreParallelHistory(next) {
   if (typeof restoreParallelTeamDraft !== 'function') return false;
@@ -296,7 +306,21 @@ function restoreParallelHistory(next) {
   if (!team || !profile(team.leadId)?.enabled) return false;
   peer.checked = false;
   selectors(team.leadId, '', '');
-  if (!restoreParallelTeamDraft({ parallel: true, parallelWorkers: team.workers })) return false;
+  if (
+    !restoreParallelTeamDraft({
+      parallel: true,
+      parallelCoding: team.coding,
+      parallelWorkers: team.workers,
+    })
+  )
+    return false;
+  if (team.coding && next?.delivery && typeof next.delivery.suite === 'string') {
+    // Coding history reopens with its verification suite and no repairs.
+    const suiteInput = el('suite');
+    if (suiteInput) suiteInput.value = next.delivery.suite;
+    const repairsInput = el('repairs');
+    if (repairsInput) repairsInput.value = '0';
+  }
   if (typeof noteTeamManual === 'function') noteTeamManual();
   preferences();
   return true;
@@ -319,6 +343,7 @@ function saveDraft() {
       handoff: typeof pendingHandoff !== 'undefined' ? pendingHandoff : null,
       apiFiles: typeof apiFilesDraft === 'function' ? apiFilesDraft() : null,
       parallel: parallelTeamMode(),
+      parallelCoding: typeof isParallelCodingActive === 'function' && isParallelCodingActive(),
       parallelWorkers: typeof parallelTeamWorkers === 'function' ? parallelTeamWorkers() : [],
     });
   else drafts.delete(key);
@@ -527,6 +552,7 @@ function sessionRequest(text) {
   if (parallelTeamMode()) {
     const issue = teamIssue();
     if (issue) throw Error(issue);
+    const coding = typeof isParallelCodingActive === 'function' && isParallelCodingActive();
     const request = {
       task: text,
       references: references.map(({ id, part }) => ({ id, part })),
@@ -540,6 +566,48 @@ function sessionRequest(text) {
       revision: catalog.revision,
       parent_id: current?.workspace === config.workspace ? selected : null,
     };
+    if (coding) {
+      // Parallel coding always runs a verified, isolated delivery with no
+      // repair attempts. Approved files are required even when every
+      // participant is a local CLI agent.
+      const suite = el('suite').value;
+      if (!suite) throw Error(t('Select Verify to run parallel coding.'));
+      const planProblem = typeof planIssue === 'function' ? planIssue() : '';
+      if (planProblem) throw Error(planProblem);
+      const files = typeof apiFilesPayloadCurrent === 'function' ? apiFilesPayloadCurrent() : [];
+      if (!files.length) {
+        const code =
+          typeof apiFilesIssueCode === 'function'
+            ? apiFilesIssueCode() || 'api_files_preview'
+            : 'api_files_preview';
+        throw Error(
+          t(
+            typeof apiFilesIssueMessage === 'function'
+              ? apiFilesIssueMessage(code)
+              : 'Preview the exact file text before sending.',
+          ),
+        );
+      }
+      const limits = typeof readPlanLimits === 'function' ? readPlanLimits() : null;
+      request.delivery = { suite, repairs: 0 };
+      request.api_files = files;
+      if (typeof sessionRequestExtras === 'function') {
+        Object.assign(
+          request,
+          sessionRequestExtras({
+            suite,
+            checkOnly: false,
+            isolate: true,
+            limits,
+            resumeCandidate: false,
+            newBaseline: !!el('baselineReset')?.checked,
+          }),
+        );
+      } else {
+        request.isolate = true;
+      }
+      if (request.isolate !== true) request.isolate = true;
+    }
     // Pin every API participant, including workers behind a local CLI lead.
     const involved = [lead.value, ...request.parallel_ids]
       .map((id) => profile(id))
@@ -663,12 +731,15 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
       const reviewerProfile = peer.checked ? profile(reviewer.value) : null;
       const parallelRequest =
         Array.isArray(request.parallel_ids) && request.parallel_ids.length > 0;
+      const parallelCodingRequest =
+        parallelRequest && typeof isParallelCodingActive === 'function' && isParallelCodingActive();
       const consent = parallelRequest
         ? typeof parallelTeamConsentModel === 'function'
           ? parallelTeamConsentModel({
               leadProfile,
               workerProfiles: request.parallel_ids.map((id) => profile(id)).filter(Boolean),
               connections: apiConnections,
+              coding: parallelCodingRequest,
             })
           : { required: false, entries: [] }
         : typeof apiConsentModel === 'function'
@@ -696,7 +767,11 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
     const record = await api('sessions', request);
     if (!checkSuite) {
       if (Array.isArray(request.parallel_ids))
-        rememberParallelSubmission(record.id, request.parallel_ids);
+        rememberParallelSubmission(
+          record.id,
+          request.parallel_ids,
+          typeof isParallelCodingActive === 'function' && isParallelCodingActive(),
+        );
       task.value = '';
       references = [];
       renderReferences();

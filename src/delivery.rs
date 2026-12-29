@@ -7,6 +7,7 @@ mod diagnostics;
 use crate::agent::{run_delivery_turn, AgentTurnInput};
 use crate::config::HubConfig;
 use crate::orchestrator::{CollaborationEvent as Event, EventSink};
+use crate::registry::Profile;
 use crate::runtime::{api, budget, capture_tail};
 use anyhow::{bail, Context, Result};
 pub(crate) use baseline::Baselines;
@@ -206,6 +207,49 @@ struct Run<'a> {
     first_prompt: Option<String>,
     /// Phase label for the first attempt (`implement` or `repair`).
     first_phase: &'static str,
+    /// Lead and worker profiles for a parallel coding delivery. Ordinary
+    /// deliveries leave this unset and keep the single-lead path.
+    coding: Option<ParallelCoding>,
+}
+
+/// Profiles used by parallel coding instead of the single lead runtime.
+pub(crate) struct ParallelCoding {
+    pub lead: Profile,
+    pub workers: Vec<Profile>,
+}
+
+/// Validate a parallel coding delivery before any paid model call.
+fn validate_parallel_coding(
+    hub: &HubConfig,
+    plan: Plan,
+    coding: Option<&ParallelCoding>,
+) -> Result<()> {
+    let Some(coding) = coding else {
+        return Ok(());
+    };
+    if plan.check_only {
+        bail!("Parallel coding requires a verified delivery");
+    }
+    if plan.repairs != 0 {
+        bail!("Parallel coding does not support repair attempts");
+    }
+    if hub.peer_review || hub.reviewer_agent.is_some() {
+        bail!("Parallel coding does not use a reviewer");
+    }
+    for profile in std::iter::once(&coding.lead).chain(coding.workers.iter()) {
+        if !profile.enabled {
+            bail!("Agent \"{}\" is disabled", profile.name.trim());
+        }
+    }
+    crate::parallel::coding::validate_edit_permissions(&coding.lead, &coding.workers)
+        .map_err(anyhow::Error::msg)?;
+    if coding.workers.is_empty() {
+        bail!("Parallel coding requires at least one worker profile");
+    }
+    if hub.api_files.is_empty() {
+        bail!("Parallel coding requires at least one approved file");
+    }
+    Ok(())
 }
 
 /// Raw provider output plus metadata for one model turn.
@@ -493,6 +537,44 @@ pub(crate) async fn deliver_with_baseline(
         FirstPrompt {
             prompt: None,
             phase: "implement",
+            coding: None,
+        },
+        plan,
+        sink,
+        cache,
+        expected,
+    )
+    .await
+}
+
+/// Run a verified isolated delivery with parallel coding. The lead and worker
+/// profiles drive planning, isolated worker edits, merging and conflict
+/// handling; the candidate still goes through the normal independent test
+/// verification and apply/undo lifecycle.
+// The parameter list mirrors the public delivery entry points in app.rs and
+// the delivery tests; grouping it into a struct would force caller changes
+// outside this module for no behavioral gain.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "signature is shared with callers in app.rs and tests"
+)]
+pub(crate) async fn deliver_parallel_coding(
+    hub: &HubConfig,
+    task: &str,
+    plan: Plan,
+    sink: EventSink,
+    cache: &Baselines,
+    expected: Option<&str>,
+    lead: Profile,
+    workers: Vec<Profile>,
+) -> Result<()> {
+    deliver_with_prompt(
+        hub,
+        task,
+        FirstPrompt {
+            prompt: None,
+            phase: "implement",
+            coding: Some(ParallelCoding { lead, workers }),
         },
         plan,
         sink,
@@ -520,6 +602,7 @@ pub(crate) async fn deliver_with_first_prompt(
         FirstPrompt {
             prompt: Some(first_prompt.to_owned()),
             phase: "repair",
+            coding: None,
         },
         plan,
         sink,
@@ -529,12 +612,15 @@ pub(crate) async fn deliver_with_first_prompt(
     .await
 }
 
-/// First-turn prompt override and the phase label recorded for that attempt.
+/// First-turn prompt override, its recorded phase label, and optional parallel
+/// coding configuration.
 struct FirstPrompt {
     /// Exact first-turn prompt sent verbatim instead of being wrapped.
     prompt: Option<String>,
     /// Phase label for the first attempt (`implement` or `repair`).
     phase: &'static str,
+    /// Lead and worker profiles for a parallel coding delivery.
+    coding: Option<ParallelCoding>,
 }
 
 async fn deliver_with_prompt(
@@ -567,6 +653,7 @@ async fn deliver_with_prompt(
         transcript,
         first_prompt: first.prompt,
         first_phase: first.phase,
+        coding: first.coding,
     };
     let mode = if plan.check_only {
         "Local test run"
@@ -594,6 +681,8 @@ async fn execute(
     cache: &Baselines,
     expected: Option<&str>,
 ) -> Result<()> {
+    validate_parallel_coding(run.hub, plan, run.coding.as_ref())?;
+    let coding = run.coding.take();
     let lead = run.hub.lead_agent.clone();
     let exe = executable(plan.suite.command().0)?;
     run.stage("snapshot", None)?;
@@ -692,7 +781,24 @@ async fn execute(
                 plan.suite.label(), tail(&previous,3500), tail(&feedback,12000)
             )
         };
-        let answer = if attempt == 1 {
+        let answer = if let Some(coding) = coding.as_ref() {
+            // Parallel coding drives its own plan, worker and merge turns and
+            // returns a summary without emitting Finished; delivery still runs
+            // the real verification and records the accepted result.
+            let files = run.hub.api_files.clone();
+            let sink = run.sink.clone();
+            let summary = crate::parallel::coding::implement(
+                run.hub,
+                task,
+                &coding.lead,
+                &coding.workers,
+                &files,
+                sink,
+            )
+            .await?;
+            run.note(&format!("## Parallel coding\n\n{summary}"))?;
+            summary
+        } else if attempt == 1 {
             match run.first_prompt.take() {
                 Some(first) => {
                     if lead_is_api {
@@ -1276,6 +1382,114 @@ mod tests {
             assert!(format!("{error:#}").contains(expected), "{error:#}");
             assert_eq!(budget.report().calls, 0);
         }
+    }
+
+    fn coding_profile(id: &str, allow_edits: bool) -> Profile {
+        Profile {
+            id: id.into(),
+            name: format!("Name {id}"),
+            engine: "claude".into(),
+            model: String::new(),
+            instructions: String::new(),
+            enabled: true,
+            connection_id: String::new(),
+            allow_edits,
+        }
+    }
+
+    fn coding_api_profile(id: &str, allow_edits: bool) -> Profile {
+        Profile {
+            id: id.into(),
+            name: format!("Name {id}"),
+            engine: "api".into(),
+            model: "model-a".into(),
+            instructions: String::new(),
+            enabled: true,
+            connection_id: "conn-1".into(),
+            allow_edits,
+        }
+    }
+
+    #[test]
+    fn parallel_coding_validation_requires_edit_permission_workers_and_files() {
+        let mut hub = HubConfig::new(".");
+        hub.peer_review = false;
+        hub.reviewer_agent = None;
+        let plan = Plan {
+            suite: Suite::Node,
+            repairs: 0,
+            check_only: false,
+        };
+        let cli_coding = |lead_edits: bool, worker_edits: bool| ParallelCoding {
+            lead: coding_profile("lead", lead_edits),
+            workers: vec![coding_profile("worker", worker_edits)],
+        };
+        let api_coding = |lead_edits: bool, worker_edits: bool| ParallelCoding {
+            lead: coding_api_profile("lead", lead_edits),
+            workers: vec![coding_api_profile("worker", worker_edits)],
+        };
+        let error =
+            validate_parallel_coding(&hub, plan, Some(&cli_coding(true, true))).unwrap_err();
+        assert!(error.to_string().contains("approved file"), "{error:#}");
+        hub.api_files.push(api_patch::ApprovedFile {
+            path: "app.js".into(),
+            sha256: "abc".into(),
+            content: "x".into(),
+        });
+        assert!(validate_parallel_coding(&hub, plan, Some(&cli_coding(true, true))).is_ok());
+        // CLI profiles never set allow_edits, so false must not block them.
+        assert!(validate_parallel_coding(&hub, plan, Some(&cli_coding(false, false))).is_ok());
+        let mixed = ParallelCoding {
+            lead: coding_profile("lead", false),
+            workers: vec![coding_api_profile("worker", true)],
+        };
+        assert!(validate_parallel_coding(&hub, plan, Some(&mixed)).is_ok());
+        let error =
+            validate_parallel_coding(&hub, plan, Some(&api_coding(false, true))).unwrap_err();
+        assert!(error.to_string().contains("edits"), "{error:#}");
+        let error =
+            validate_parallel_coding(&hub, plan, Some(&api_coding(true, false))).unwrap_err();
+        assert!(error.to_string().contains("edits"), "{error:#}");
+        let error = validate_parallel_coding(
+            &hub,
+            Plan { repairs: 1, ..plan },
+            Some(&cli_coding(true, true)),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("repair"), "{error:#}");
+        hub.peer_review = true;
+        let error =
+            validate_parallel_coding(&hub, plan, Some(&cli_coding(true, true))).unwrap_err();
+        assert!(error.to_string().contains("reviewer"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn parallel_coding_delivery_validates_before_any_model_call() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut hub = HubConfig::new(workspace.path());
+        hub.peer_review = false;
+        hub.reviewer_agent = None;
+        let lead = coding_api_profile("lead", false);
+        let worker = coding_api_profile("worker", true);
+        let sink: EventSink = Arc::new(|_| {});
+        let cache = Baselines::default();
+        let error = deliver_parallel_coding(
+            &hub,
+            "Fix it",
+            Plan {
+                suite: Suite::Node,
+                repairs: 0,
+                check_only: false,
+            },
+            sink,
+            &cache,
+            None,
+            lead,
+            vec![worker],
+        )
+        .await
+        .expect_err("read-only API lead must fail before any model call");
+        assert!(format!("{error:#}").contains("edits"), "{error:#}");
     }
 
     #[tokio::test]

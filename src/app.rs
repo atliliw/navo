@@ -672,10 +672,13 @@ fn validate_parallel_worker_ids(ids: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Reject request options that cannot be combined with parallel ordinary chat.
+/// Reject request options that cannot be combined with parallel runs.
 ///
-/// Parallel chat is read-only analysis: it has no delivery plan, reviewer,
-/// workflow, lead runtime override or API file selections.
+/// Without a delivery plan parallel chat is read-only analysis. With a
+/// non-check delivery plan the same roster performs parallel coding inside an
+/// isolated verified candidate. Coding requires an isolated task, zero repair
+/// attempts, approved files for every participant, no reviewer, no workflow
+/// and no handoff or candidate continuation.
 fn validate_parallel_options(
     request: &CreateSessionRequest,
     default_peer_review: bool,
@@ -694,9 +697,6 @@ fn validate_parallel_options(
     {
         return Err("Parallel chat requires profile_id for the lead agent".into());
     }
-    if request.delivery.is_some() {
-        return Err("Parallel chat does not support verified delivery".into());
-    }
     if request.peer_review.unwrap_or(default_peer_review) {
         return Err("Parallel chat requires peer_review false".into());
     }
@@ -709,23 +709,53 @@ fn validate_parallel_options(
     if request.lead_agent.is_some() {
         return Err("Omit lead_agent when selecting parallel participants with profile_id".into());
     }
-    if request.isolate {
-        return Err("Parallel chat cannot run in an isolated delivery workspace".into());
+    match request.delivery {
+        None => {
+            if request.isolate {
+                return Err("Parallel chat cannot run in an isolated delivery workspace".into());
+            }
+            if request.resume_candidate {
+                return Err("Parallel chat does not support candidate continuation".into());
+            }
+            if request.new_baseline {
+                return Err("Parallel chat does not use test baselines".into());
+            }
+            if request
+                .api_files
+                .as_ref()
+                .is_some_and(|files| !files.is_empty())
+            {
+                return Err("Parallel chat cannot include api_files".into());
+            }
+            Ok(())
+        }
+        Some(plan) if plan.check_only => {
+            Err("Parallel coding does not support local test runs".into())
+        }
+        Some(plan) => {
+            if plan.repairs != 0 {
+                return Err("Parallel coding requires delivery repairs to be 0".into());
+            }
+            if !request.isolate {
+                return Err("Parallel coding requires an isolated verified task".into());
+            }
+            if request.parent_id.is_some() || request.resume_candidate {
+                return Err(
+                    "Parallel coding does not support handoff or candidate continuation".into(),
+                );
+            }
+            if request
+                .api_files
+                .as_ref()
+                .is_none_or(|files| files.is_empty())
+            {
+                return Err(
+                    "Parallel coding requires approved api_files for every participant".into(),
+                );
+            }
+            Ok(())
+        }
     }
-    if request.resume_candidate {
-        return Err("Parallel chat does not support candidate continuation".into());
-    }
-    if request.new_baseline {
-        return Err("Parallel chat does not use test baselines".into());
-    }
-    if request
-        .api_files
-        .as_ref()
-        .is_some_and(|files| !files.is_empty())
-    {
-        return Err("Parallel chat cannot include api_files".into());
-    }
-    Ok(())
 }
 
 /// Resolve enabled worker profiles from the current registry.
@@ -764,17 +794,17 @@ fn resolve_parallel_workers(
 /// Register parallel participants with the execution hub so API dispatch,
 /// pinned connection checks and role instructions cover the lead and workers.
 ///
-/// Parallel chat never mutates the shared `hub.claude` or `hub.codex` argument
-/// lists. Each CLI profile keeps its own model for per-profile argument
-/// building, and profiles without a model fall back to the genuine original
-/// CLI configuration instead of another profile's model.
+/// Parallel chat and parallel coding never mutate the shared `hub.claude` or
+/// `hub.codex` argument lists. Each CLI profile keeps its own model for
+/// per-profile argument building, and profiles without a model fall back to the
+/// genuine original CLI configuration instead of another profile's model.
 fn configure_parallel_participants(
     hub: &mut HubConfig,
     lead: &Profile,
     workers: &[Profile],
     _mock: bool,
 ) {
-    // Parallel ordinary chat has one lead and no reviewer.
+    // Parallel runs have one lead and never a reviewer.
     hub.lead_agent = lead.runtime_id().to_string();
     hub.reviewer_agent = None;
     hub.peer_review = false;
@@ -1050,6 +1080,30 @@ fn validate_api_file_refs(refs: &[ApiFileRef]) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Approve the selected files against the project preview and verify every
+/// digest. Shared by API-only deliveries and parallel coding, where CLI
+/// participants also edit only the approved file set.
+fn approve_selected_files(project: &Path, refs: &[ApiFileRef]) -> Result<(), ApiError> {
+    let paths: Vec<String> = refs.iter().map(|file| file.path.clone()).collect();
+    let approved = crate::delivery::api_patch::approve(project, &paths)
+        .map_err(|err| ApiError::bad_request(format!("Cannot approve selected files: {err:#}")))?;
+    for requested in refs {
+        let Some(file) = approved.iter().find(|file| file.path == requested.path) else {
+            return Err(ApiError::bad_request(format!(
+                "Selected file is unavailable: {}",
+                requested.path
+            )));
+        };
+        if !file.sha256.eq_ignore_ascii_case(&requested.sha256) {
+            return Err(ApiError::conflict(format!(
+                "Selected file changed since preview: {}",
+                requested.path
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate exact connection revisions, availability and credentials for every
 /// API agent involved in a new session. Returns the pinned revision map for
 /// the execution hub and never exposes or stores secret values.
@@ -1225,6 +1279,7 @@ async fn create_session(
             .map_err(ApiError::bad_request)?;
     }
     let parallel_requested = request.parallel_ids.is_some();
+    let parallel_coding = parallel_requested && plan.is_some_and(|p| !p.check_only);
     let parallel_ids = request.parallel_ids.take().unwrap_or_default();
     let check_only = plan.is_some_and(|p| p.check_only);
     if check_only
@@ -1337,6 +1392,14 @@ async fn create_session(
         };
         (Some(assignment), workers)
     };
+    if parallel_coding {
+        let lead = assignment
+            .as_ref()
+            .map(|assignment| &assignment.lead)
+            .ok_or_else(|| ApiError::bad_request("Parallel coding requires a lead profile"))?;
+        crate::parallel::coding::validate_edit_permissions(lead, &parallel_workers)
+            .map_err(ApiError::bad_request)?;
+    }
     let api_lead = assignment
         .as_ref()
         .map(|a| &a.lead)
@@ -1362,59 +1425,50 @@ async fn create_session(
                 .as_ref()
                 .is_some_and(|reviewer| reviewer.engine == "api")
     }) || parallel_workers.iter().any(|worker| worker.engine == "api");
-    let api_edits = match api_lead {
-        Some(lead) if plan.is_some_and(|p| !p.check_only) => {
-            if !lead.allow_edits {
-                return Err(ApiError::bad_request(
-                    "The selected API agent is read-only. Enable edits to implement verified changes.",
-                ));
-            }
-            if !request.isolate {
-                return Err(ApiError::bad_request(
-                    "API agents that edit files require an isolated verified task",
-                ));
-            }
-            if api_files_requested.is_empty() {
-                return Err(ApiError::bad_request(
-                    "Select files for the API agent to edit",
-                ));
-            }
-            // A fresh isolation previews the project working tree; the prepared
-            // candidate is checked against these digests in both cases.
-            if !request.resume_candidate {
-                let paths: Vec<String> = api_files_requested
-                    .iter()
-                    .map(|file| file.path.clone())
-                    .collect();
-                let approved =
-                    crate::delivery::api_patch::approve(&project, &paths).map_err(|err| {
-                        ApiError::bad_request(format!("Cannot approve selected files: {err:#}"))
-                    })?;
-                for requested in &api_files_requested {
-                    let Some(file) = approved.iter().find(|file| file.path == requested.path)
-                    else {
-                        return Err(ApiError::bad_request(format!(
-                            "Selected file is unavailable: {}",
-                            requested.path
-                        )));
-                    };
-                    if !file.sha256.eq_ignore_ascii_case(&requested.sha256) {
-                        return Err(ApiError::conflict(format!(
-                            "Selected file changed since preview: {}",
-                            requested.path
-                        )));
-                    }
-                }
-            }
-            true
+    let api_edits = if parallel_coding {
+        // Parallel coding stages the same digest-pinned file selection for
+        // every participant, including local CLI profiles.
+        if api_files_requested.is_empty() {
+            return Err(ApiError::bad_request(
+                "Parallel coding requires approved api_files for every participant",
+            ));
         }
-        _ => {
-            if !api_files_requested.is_empty() {
-                return Err(ApiError::bad_request(
-                    "Selected files require an isolated verified task with an API agent that allows edits",
-                ));
+        approve_selected_files(&project, &api_files_requested)?;
+        true
+    } else {
+        match api_lead {
+            Some(lead) if plan.is_some_and(|p| !p.check_only) => {
+                if !lead.allow_edits {
+                    return Err(ApiError::bad_request(
+                        "The selected API agent is read-only. Enable edits to implement verified changes.",
+                    ));
+                }
+                if !request.isolate {
+                    return Err(ApiError::bad_request(
+                        "API agents that edit files require an isolated verified task",
+                    ));
+                }
+                if api_files_requested.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "Select files for the API agent to edit",
+                    ));
+                }
+                // A fresh isolation previews the project working tree; the
+                // prepared candidate is checked against these digests in both
+                // cases.
+                if !request.resume_candidate {
+                    approve_selected_files(&project, &api_files_requested)?;
+                }
+                true
             }
-            false
+            _ => {
+                if !api_files_requested.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "Selected files require an isolated verified task with an API agent that allows edits",
+                    ));
+                }
+                false
+            }
         }
     };
     let lead_agent = assignment
@@ -1550,11 +1604,12 @@ async fn create_session(
     };
     if let Some(assignment) = assignment.as_ref() {
         if parallel_requested {
-            // Do not call `assignment.configure` for parallel chat: it appends
-            // the lead's CLI model to the shared hub arguments, which would
-            // leak into same-engine workers. Parallel configuration updates
-            // roles, API profiles and lead/reviewer flags only, leaving the
-            // base CLI arguments intact for each profile's own model selection.
+            // Do not call `assignment.configure` for parallel requests: it
+            // appends the lead's CLI model to the shared hub arguments, which
+            // would leak into same-engine workers. Parallel configuration
+            // updates roles, API profiles and lead/reviewer flags only, leaving
+            // the base CLI arguments intact for each profile's own model
+            // selection.
             configure_parallel_participants(
                 &mut hub,
                 &assignment.lead,
@@ -1714,8 +1769,9 @@ async fn create_session(
                     }
                     let execution_root = prepared.execution;
                     execution_hub.workspace = execution_root.clone();
-                    // Selected API files are re-approved from the prepared
-                    // candidate worktree and must match the previewed digests.
+                    // Selected files are re-approved from the prepared candidate
+                    // worktree and must match the previewed digests. Parallel
+                    // coding stages the same selection for CLI and API profiles.
                     if let Some(selected) = api_edit_files.as_ref() {
                         let paths: Vec<String> =
                             selected.iter().map(|file| file.path.clone()).collect();
@@ -1750,15 +1806,36 @@ async fn create_session(
                             plan.suite,
                         )
                     };
-                    let result = Box::pin(crate::delivery::deliver_with_baseline(
-                        &execution_hub,
-                        &prompt,
-                        plan,
-                        sink,
-                        &sessions.baselines,
-                        expected.as_deref(),
-                    ))
-                    .await;
+                    let result = match (parallel_coding, parallel_lead.as_ref()) {
+                        (true, Some(lead)) => {
+                            // Parallel coding plans, isolates worker edits and
+                            // merges them inside delivery so the candidate still
+                            // passes the normal independent verification and the
+                            // existing apply/undo workflow.
+                            Box::pin(crate::delivery::deliver_parallel_coding(
+                                &execution_hub,
+                                &prompt,
+                                plan,
+                                sink,
+                                &sessions.baselines,
+                                expected.as_deref(),
+                                lead.clone(),
+                                parallel_workers.clone(),
+                            ))
+                            .await
+                        }
+                        _ => {
+                            Box::pin(crate::delivery::deliver_with_baseline(
+                                &execution_hub,
+                                &prompt,
+                                plan,
+                                sink,
+                                &sessions.baselines,
+                                expected.as_deref(),
+                            ))
+                            .await
+                        }
+                    };
                     if isolated {
                         let accepted = result.is_ok();
                         let events = sessions
@@ -2269,7 +2346,7 @@ mod tests {
         });
         assert!(validate_parallel_options(&request, true)
             .unwrap_err()
-            .contains("delivery"));
+            .contains("isolated"));
         let mut request = parallel_request(Some("lead"), &["a", "b"]);
         request.lead_agent = Some("claude".into());
         assert!(validate_parallel_options(&request, true).is_err());
@@ -2288,6 +2365,129 @@ mod tests {
             sha256: "abc".into(),
         }]);
         assert!(validate_parallel_options(&request, true).is_err());
+    }
+
+    fn parallel_coding_request() -> CreateSessionRequest {
+        let mut request = parallel_request(Some("lead"), &["a", "b"]);
+        request.delivery = Some(crate::delivery::Plan {
+            suite: crate::delivery::Suite::Node,
+            repairs: 0,
+            check_only: false,
+        });
+        request.isolate = true;
+        request.api_files = Some(vec![ApiFileRef {
+            path: "shipping.js".into(),
+            sha256: "abc".into(),
+        }]);
+        request
+    }
+
+    #[test]
+    fn parallel_coding_validation_requires_isolated_delivery_files_and_no_reviewer() {
+        assert!(validate_parallel_options(&parallel_coding_request(), true).is_ok());
+
+        let mut request = parallel_coding_request();
+        request.delivery = Some(crate::delivery::Plan {
+            suite: crate::delivery::Suite::Node,
+            repairs: 0,
+            check_only: true,
+        });
+        assert!(validate_parallel_options(&request, true)
+            .unwrap_err()
+            .contains("local test"));
+
+        let mut request = parallel_coding_request();
+        request.delivery = Some(crate::delivery::Plan {
+            suite: crate::delivery::Suite::Node,
+            repairs: 1,
+            check_only: false,
+        });
+        assert!(validate_parallel_options(&request, true)
+            .unwrap_err()
+            .contains("repairs"));
+
+        let mut request = parallel_coding_request();
+        request.isolate = false;
+        assert!(validate_parallel_options(&request, true)
+            .unwrap_err()
+            .contains("isolated"));
+
+        for files in [None::<Vec<ApiFileRef>>, Some(Vec::new())] {
+            let mut request = parallel_coding_request();
+            request.api_files = files;
+            assert!(validate_parallel_options(&request, true)
+                .unwrap_err()
+                .contains("api_files"));
+        }
+
+        let mutators: [fn(&mut CreateSessionRequest); 6] = [
+            |request: &mut CreateSessionRequest| request.reviewer_id = Some("a".into()),
+            |request: &mut CreateSessionRequest| request.peer_review = Some(true),
+            |request: &mut CreateSessionRequest| request.workflow_id = Some("flow".into()),
+            |request: &mut CreateSessionRequest| request.parent_id = Some("parent".into()),
+            |request: &mut CreateSessionRequest| request.resume_candidate = true,
+            |request: &mut CreateSessionRequest| request.lead_agent = Some("claude".into()),
+        ];
+        for mutate in mutators {
+            let mut request = parallel_coding_request();
+            mutate(&mut request);
+            assert!(validate_parallel_options(&request, false).is_err());
+        }
+    }
+
+    #[test]
+    fn parallel_coding_participants_reject_only_read_only_api_profiles() {
+        let mut lead = parallel_profile("lead", "claude", true);
+        let mut cli_worker = parallel_profile("worker_a", "codex", true);
+        let mut api_worker = parallel_profile("worker_b", "api", true);
+        lead.allow_edits = true;
+        cli_worker.allow_edits = true;
+        api_worker.allow_edits = true;
+        assert!(crate::parallel::coding::validate_edit_permissions(
+            &lead,
+            &[cli_worker.clone(), api_worker.clone()]
+        )
+        .is_ok());
+
+        // CLI profiles do not use allow_edits, so a false value must be allowed.
+        cli_worker.allow_edits = false;
+        assert!(crate::parallel::coding::validate_edit_permissions(
+            &lead,
+            &[cli_worker.clone(), api_worker.clone()]
+        )
+        .is_ok());
+
+        let mut read_only_cli_lead = lead.clone();
+        read_only_cli_lead.allow_edits = false;
+        assert!(crate::parallel::coding::validate_edit_permissions(
+            &read_only_cli_lead,
+            &[cli_worker.clone(), api_worker.clone()]
+        )
+        .is_ok());
+
+        api_worker.allow_edits = false;
+        let error = crate::parallel::coding::validate_edit_permissions(
+            &lead,
+            &[cli_worker.clone(), api_worker.clone()],
+        )
+        .unwrap_err();
+        assert!(error.contains("edits"), "{error}");
+
+        let error = crate::parallel::coding::validate_edit_permissions(
+            &read_only_cli_lead,
+            &[cli_worker, api_worker],
+        )
+        .unwrap_err();
+        assert!(error.contains("edits"), "{error}");
+
+        let mut read_only_api_lead = parallel_profile("lead_api", "api", true);
+        read_only_api_lead.allow_edits = false;
+        let error = crate::parallel::coding::validate_edit_permissions(
+            &read_only_api_lead,
+            &[parallel_profile("worker_c", "claude", true)],
+        )
+        .unwrap_err();
+        assert!(error.contains("edits"), "{error}");
     }
 
     #[test]

@@ -149,6 +149,7 @@ function defaultProfiles() {
       enabled: true,
       model: 'gpt-4o',
       connection_id: 'conn-one',
+      allow_edits: true,
     },
     {
       id: 'api-two',
@@ -157,6 +158,7 @@ function defaultProfiles() {
       enabled: true,
       model: 'claude-sonnet-4',
       connection_id: 'conn-two',
+      allow_edits: true,
     },
   ];
 }
@@ -192,13 +194,20 @@ function createSandbox(options = {}) {
     'teamModeSingle',
     'teamModeTeam',
     'teamModeParallel',
+    'teamModeParallelCoding',
     'lead',
     'reviewer',
     'peer',
     'flow',
     'suite',
+    'repairs',
+    'isolate',
     'composer',
     'parallelBuilder',
+    'parallelPipeline',
+    'parallelCodingPipeline',
+    'parallelAnalysisNote',
+    'parallelCodingNote',
     'parallelWorkers',
     'parallelCount',
     'parallelIssue',
@@ -210,7 +219,11 @@ function createSandbox(options = {}) {
   nodes.peer.checked = false;
   nodes.flow.value = '';
   nodes.suite.value = '';
+  nodes.repairs.value = '1';
+  nodes.isolate.checked = true;
   nodes.parallelBuilder.hidden = true;
+  nodes.parallelCodingPipeline.hidden = true;
+  nodes.parallelCodingNote.hidden = true;
   const profiles = options.profiles || defaultProfiles();
   const connections = options.connections || defaultConnections();
   const calls = { noteTeamManual: 0, preferences: 0 };
@@ -434,8 +447,12 @@ test('parallel markup exposes the third mode, chips and context-only flow', () =
   const html = read('web', 'index.html');
   for (const id of [
     'teamModeParallel',
+    'teamModeParallelCoding',
     'parallelBuilder',
     'parallelPipeline',
+    'parallelCodingPipeline',
+    'parallelAnalysisNote',
+    'parallelCodingNote',
     'parallelWorkers',
     'parallelCount',
     'parallelIssue',
@@ -444,17 +461,25 @@ test('parallel markup exposes the third mode, chips and context-only flow', () =
   ]) {
     assert.match(html, new RegExp('id="' + id + '"'), id);
   }
-  assert.equal((html.match(/class="teamModeOption"/g) || []).length, 3);
+  assert.equal((html.match(/class="teamModeOption"/g) || []).length, 4);
   for (const label of [
     'Parallel team',
+    'Parallel coding',
     'Automatic split',
     'Lead plans the subtasks',
     'Concurrent analysis',
     'Workers run in parallel',
     'Lead synthesis',
     'Lead combines the results',
+    'Isolated worktrees',
+    'Workers edit approved files',
+    'Merge and resolve',
+    'Lead merges the results',
+    'Verify before apply',
+    'Review, apply and undo',
     'Workers (2–8)',
     'Context only: agents analyze the supplied task and references. No agent can read or change project files.',
+    'Separate worktrees and merge: each worker edits approved files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs are off.',
   ]) {
     assert.ok(html.includes('data-t="' + label + '"'), label);
   }
@@ -648,6 +673,7 @@ test('draft restore and reset preserve parallel selection without stale modes', 
   assert.deepEqual(plain(lib.parallelTeamWorkers()), ['helper', 'api-one']);
   assert.deepEqual(plain(lib.parallelTeamDraftState()), {
     active: true,
+    coding: false,
     workers: ['helper', 'api-one'],
   });
   lib.syncParallelTeam();
@@ -672,7 +698,11 @@ test('draft restore and reset preserve parallel selection without stale modes', 
   lib.resetParallelTeam();
   assert.equal(lib.isParallelTeamActive(), false);
   assert.deepEqual(plain(lib.parallelTeamWorkers()), []);
-  assert.deepEqual(plain(lib.parallelTeamDraftState()), { active: false, workers: [] });
+  assert.deepEqual(plain(lib.parallelTeamDraftState()), {
+    active: false,
+    coding: false,
+    workers: [],
+  });
   sandbox.busy = false;
 });
 
@@ -1087,4 +1117,516 @@ test('parallel history never invents missing participants or auto-sends', () => 
   noLead.workbench.restoreDraft(record);
   assert.equal(noLead.sandbox.isParallelTeamActive(), false);
   assert.deepEqual(plain(noLead.sandbox.parallelTeamWorkers()), []);
+});
+
+test('parallel coding validation requires Verify and writable API participants', () => {
+  const harness = createSandbox();
+  const { lib, profiles, connections } = harness;
+  const base = {
+    leadId: 'claude',
+    workerIds: ['codex', 'helper'],
+    profiles,
+    tools: { claude: true, codex: true, api: true },
+    connections,
+    coding: true,
+  };
+  assert.deepEqual(plain(lib.parallelTeamIssueModel({ ...base, suite: '' })), {
+    code: 'codingSuite',
+  });
+  assert.equal(lib.parallelTeamIssueModel({ ...base, suite: 'node' }), null);
+  // Ordinary parallel analysis still rejects Verify.
+  assert.equal(lib.parallelTeamIssueModel({ ...base, coding: false, suite: 'node' }).code, 'suite');
+  // CLI and custom API agents can be combined when the API agent allows edits.
+  assert.equal(
+    lib.parallelTeamIssueModel({
+      ...base,
+      suite: 'node',
+      workerIds: ['codex', 'api-one'],
+    }),
+    null,
+  );
+  // A read-only API lead or worker blocks parallel coding.
+  const leadReadOnly = profiles.map((person) =>
+    person.id === 'api-one' ? { ...person, allow_edits: false } : person,
+  );
+  assert.equal(
+    lib.parallelTeamIssueModel({
+      ...base,
+      leadId: 'api-one',
+      workerIds: ['codex', 'helper'],
+      profiles: leadReadOnly,
+      suite: 'node',
+    }).code,
+    'apiReadOnly',
+  );
+  assert.equal(
+    lib.parallelTeamIssueModel({
+      ...base,
+      workerIds: ['codex', 'api-one'],
+      profiles: leadReadOnly,
+      suite: 'node',
+    }).code,
+    'apiReadOnly',
+  );
+});
+
+test('parallel coding mode is switchable, explains worktrees and keeps ordinary parallel', () => {
+  const harness = createSandbox();
+  const { nodes, lib, calls } = harness;
+  nodes.teamModeParallelCoding.dispatchEvent({ type: 'click' });
+  assert.equal(lib.isParallelTeamActive(), true);
+  assert.equal(lib.isParallelCodingActive(), true);
+  assert.equal(nodes.teamModeParallelCoding.getAttribute('aria-pressed'), 'true');
+  assert.equal(nodes.teamModeParallel.getAttribute('aria-pressed'), 'false');
+  assert.equal(nodes.parallelCodingPipeline.hidden, false);
+  assert.equal(nodes.parallelPipeline.hidden, true);
+  assert.equal(nodes.parallelCodingNote.hidden, false);
+  assert.equal(nodes.parallelAnalysisNote.hidden, true);
+  assert.equal(nodes.repairs.value, '0');
+  assert.equal(nodes.isolate.checked, true);
+  assert.ok(nodes.composer.classList.contains('parallel-active'));
+  assert.ok(nodes.composer.classList.contains('parallel-coding-active'));
+  assert.match(lib.parallelTeamSummary(), /edit approved files in separate worktrees/);
+  assert.match(lib.parallelTeamIssue(), /Select Verify to run parallel coding/);
+
+  // Selecting workers includes both CLI and custom API candidates.
+  chipFor(nodes, 'codex').dispatchEvent({ type: 'click' });
+  chipFor(nodes, 'api-one').dispatchEvent({ type: 'click' });
+  assert.deepEqual(plain(lib.parallelTeamWorkers()), ['codex', 'api-one']);
+  assert.match(textOf(nodes.parallelNotice), /Edits approved files/);
+  assert.match(textOf(nodes.parallelNotice), /API One/);
+
+  // Choosing ordinary parallel returns to context-only analysis.
+  nodes.teamModeParallel.dispatchEvent({ type: 'click' });
+  assert.equal(lib.isParallelCodingActive(), false);
+  assert.equal(nodes.teamModeParallel.getAttribute('aria-pressed'), 'true');
+  assert.equal(nodes.teamModeParallelCoding.getAttribute('aria-pressed'), 'false');
+  assert.equal(nodes.parallelPipeline.hidden, false);
+  assert.equal(nodes.parallelCodingPipeline.hidden, true);
+  assert.equal(nodes.parallelCodingNote.hidden, true);
+  assert.match(lib.parallelTeamSummary(), /run concurrently/);
+  assert.ok(calls.noteTeamManual >= 2);
+});
+
+test('parallel coding consent mentions approved files and worktrees; read-only chips explain', () => {
+  const harness = createSandbox();
+  const { lib, profiles, connections, nodes } = harness;
+  const byId = (id) => profiles.find((person) => person.id === id);
+  const model = lib.parallelTeamConsentModel({
+    leadProfile: byId('claude'),
+    workerProfiles: [byId('codex'), byId('api-one')],
+    connections,
+    coding: true,
+  });
+  assert.equal(model.required, true);
+  const text = model.entries
+    .map((entry) =>
+      entry.key.replace(/\{(\w+)\}/g, (_, name) =>
+        entry.values[name] === undefined ? '' : entry.values[name],
+      ),
+    )
+    .join('\n');
+  assert.match(text, /approved files/);
+  assert.match(text, /isolated Git worktrees/);
+  assert.match(text, /lead merges the results/);
+  assert.match(text, /Send this parallel coding request/);
+  assert.equal(model.reasons.coding, true);
+  // Ordinary parallel keeps its original header.
+  const ordinary = lib.parallelTeamConsentModel({
+    leadProfile: byId('api-one'),
+    workerProfiles: [byId('api-two')],
+    connections,
+  });
+  assert.match(ordinary.entries[0].key, /No agent can read or change project files/);
+  assert.equal(ordinary.reasons.coding, false);
+
+  // Read-only API workers are disabled with an explanation in coding mode.
+  profiles.find((person) => person.id === 'api-one').allow_edits = false;
+  nodes.teamModeParallelCoding.dispatchEvent({ type: 'click' });
+  const chip = chipFor(nodes, 'api-one');
+  assert.equal(chip.disabled, true);
+  assert.ok(chip.classList.contains('has-issue'));
+  assert.match(chip.title, /read-only/i);
+});
+
+test('parallel coding draft restore keeps coding mode and resets cleanly', () => {
+  const harness = createSandbox();
+  const { nodes, lib, sandbox } = harness;
+  nodes.peer.checked = true;
+  const restored = lib.restoreParallelTeamDraft({
+    parallel: true,
+    parallelCoding: true,
+    parallelWorkers: ['codex', 'api-one'],
+  });
+  assert.equal(restored, true);
+  assert.equal(lib.isParallelCodingActive(), true);
+  assert.equal(nodes.peer.checked, false);
+  lib.syncParallelTeam();
+  assert.equal(nodes.teamModeParallelCoding.getAttribute('aria-pressed'), 'true');
+  assert.equal(nodes.parallelCodingNote.hidden, false);
+  assert.deepEqual(plain(lib.parallelTeamDraftState()), {
+    active: true,
+    coding: true,
+    workers: ['codex', 'api-one'],
+  });
+  // A saved analysis draft must not inherit coding mode.
+  lib.restoreParallelTeamDraft({ parallel: true, parallelWorkers: ['codex', 'helper'] });
+  assert.equal(lib.isParallelCodingActive(), false);
+  lib.deactivateParallelTeam();
+  assert.equal(lib.isParallelTeamActive(), false);
+  assert.equal(lib.isParallelCodingActive(), false);
+  sandbox.busy = false;
+});
+
+test('approved files stay required for parallel coding even with a CLI lead', () => {
+  const source = read('web', 'api-files.js');
+  const nodes = {
+    suite: new FakeElement('suite'),
+    apiFiles: new FakeElement('apiFiles'),
+  };
+  nodes.suite.value = 'node';
+  const states = {
+    coding: false,
+    lead: { id: 'claude', name: 'Claude Code', engine: 'claude', enabled: true },
+  };
+  const sandbox = {
+    config: { workspace: 'C:/work' },
+    apiConnections: [],
+    el: (id) => nodes[id] || null,
+    t: (key) => key,
+    format: (key, values = {}) =>
+      key.replace(/\{(\w+)\}/g, (_, name) => (values[name] === undefined ? '' : values[name])),
+    isApiProfile: api.isApiProfile,
+    apiProfileIssue: api.apiProfileIssue,
+    apiProfileIssueMessage: api.apiProfileIssueMessage,
+    apiDestination: api.apiDestination,
+    apiFilesKey: api.apiFilesKey,
+    apiFilesPayload: api.apiFilesPayload,
+    apiFilesIssue: api.apiFilesIssue,
+    apiFilesIssueMessage: api.apiFilesIssueMessage,
+    connectionEndpoint: () => ({ endpoint: '' }),
+    isParallelCodingActive: () => states.coding,
+    profile: (id) => (id === states.lead.id ? states.lead : null),
+    document: { documentElement: { lang: 'en' } },
+    module: { exports: {} },
+  };
+  const context = vm.createContext(sandbox);
+  vm.runInContext(source, context, { filename: 'web/api-files.js' });
+  vm.runInContext(
+    'globalThis.__setApiFilesState = (next) => { apiFilesState = { ...apiFilesState, ...next }; };',
+    context,
+  );
+  // Ordinary CLI chat never shows the approved-file panel.
+  assert.equal(sandbox.apiFilesActive(), false);
+  assert.equal(sandbox.apiFilesIssueText(), '');
+  // Parallel coding requires approved files even though the lead is a CLI agent.
+  states.coding = true;
+  assert.equal(sandbox.apiFilesActive(), true);
+  assert.equal(sandbox.apiFilesIssueText(), api.apiFilesIssueMessage('api_files_none'));
+  assert.deepEqual(plain(sandbox.apiFilesPayloadCurrent()), []);
+  sandbox.__setApiFilesState({
+    workspace: 'C:/work',
+    paths: ['shipping.js'],
+    previews: [],
+    previewKey: '',
+  });
+  assert.equal(sandbox.apiFilesIssueText(), api.apiFilesIssueMessage('api_files_preview'));
+  const sha = 'b'.repeat(64);
+  const previewKey = api.apiFilesKey('C:/work', ['shipping.js']);
+  sandbox.__setApiFilesState({
+    paths: ['shipping.js'],
+    previews: [{ path: 'shipping.js', sha256: sha, content: 'module.exports = 1;' }],
+    previewKey,
+  });
+  assert.equal(sandbox.apiFilesIssueText(), '');
+  assert.deepEqual(plain(sandbox.apiFilesPayloadCurrent()), [{ path: 'shipping.js', sha256: sha }]);
+  assert.match(sandbox.apiFilesSendConfirmation(), /parallel team/);
+  assert.match(sandbox.apiFilesSendConfirmation(), /isolated worktrees/);
+});
+
+test('parallel coding submit sends verified isolated delivery with approved files for CLI and API', async () => {
+  const harness = createWorkbenchSandbox();
+  const { sandbox, getNode, workbench, requests, setFetchRecord } = harness;
+  workbench.setState({ config: WORKBENCH_CONFIG, selected: '', current: null });
+  sandbox.restoreParallelTeamDraft({
+    parallel: true,
+    parallelCoding: true,
+    parallelWorkers: ['codex', 'api-one'],
+  });
+  const files = [{ path: 'shipping.js', sha256: 'c'.repeat(64) }];
+  sandbox.apiFilesPayloadCurrent = () => files;
+  sandbox.apiFilesIssueCode = () => '';
+  sandbox.apiFilesSendConfirmation = () => 'Confirm approved files?';
+  sandbox.apiFilesIssueMessage = api.apiFilesIssueMessage;
+  sandbox.planIssue = () => '';
+  sandbox.ensurePreflight = async () => null;
+  getNode('suite').value = 'node';
+  getNode('repairs').value = '1';
+  getNode('isolate').checked = false;
+  getNode('task').value = 'Fix shipping threshold in both modules.';
+  const record = {
+    id: 'parallel-coding-queued',
+    workspace: 'C:/work',
+    task: 'Fix shipping threshold in both modules.',
+    status: 'queued',
+    parent_id: null,
+    peer_review: false,
+    delivery: { suite: 'node', repairs: 0, check_only: false },
+    isolate: true,
+    events: [],
+    assignment: {
+      lead: { id: 'claude', name: 'Claude Code', engine: 'claude' },
+      reviewer: null,
+      workflow: null,
+    },
+  };
+  setFetchRecord(record);
+  await workbench.submitRun();
+
+  assert.equal(requests.length, 1);
+  const body = JSON.parse(requests[0].init.body);
+  assert.deepEqual(body.parallel_ids, ['codex', 'api-one']);
+  assert.deepEqual(body.delivery, { suite: 'node', repairs: 0 });
+  assert.equal(body.isolate, true);
+  assert.deepEqual(body.api_files, files);
+  assert.equal(body.peer_review, false);
+  assert.equal(body.reviewer_id, null);
+  assert.equal(body.workflow_id, null);
+  assert.equal(body.profile_id, 'claude');
+  assert.deepEqual(body.connection_revisions, { 'conn-one': 3 });
+  assert.equal(sandbox.isParallelCodingActive(), true);
+  assert.equal(getNode('lead').value, 'claude');
+
+  // Missing Verify or missing approved files blocks submission before fetch.
+  const blocked = createWorkbenchSandbox();
+  blocked.workbench.setState({ config: WORKBENCH_CONFIG, selected: '', current: null });
+  blocked.sandbox.restoreParallelTeamDraft({
+    parallel: true,
+    parallelCoding: true,
+    parallelWorkers: ['codex', 'helper'],
+  });
+  blocked.sandbox.apiFilesPayloadCurrent = () => [];
+  blocked.sandbox.apiFilesIssueCode = () => 'api_files_none';
+  blocked.sandbox.apiFilesIssueMessage = api.apiFilesIssueMessage;
+  blocked.sandbox.planIssue = () => '';
+  blocked.sandbox.ensurePreflight = async () => null;
+  blocked.getNode('task').value = 'Edit files.';
+  blocked.getNode('suite').value = '';
+  await blocked.workbench.submitRun();
+  assert.equal(blocked.requests.length, 0, 'coding requires Verify');
+  blocked.getNode('suite').value = 'node';
+  await blocked.workbench.submitRun();
+  assert.equal(blocked.requests.length, 0, 'coding requires approved files even with CLI workers');
+});
+
+test('parallel coding history restores coding mode, workers and verification from events', () => {
+  const harness = createWorkbenchSandbox();
+  const { sandbox, getNode, workbench } = harness;
+  workbench.setState({
+    config: WORKBENCH_CONFIG,
+    selected: 'parallel-coding-history',
+    current: null,
+  });
+  const record = {
+    id: 'parallel-coding-history',
+    workspace: 'C:/work',
+    status: 'completed',
+    peer_review: false,
+    delivery: { suite: 'node', repairs: 0, check_only: false },
+    isolate: true,
+    events: [
+      {
+        type: 'parallel',
+        phase: 'worker',
+        state: 'completed',
+        agent: 'codex',
+        name: 'Codex',
+        task: 'Worker codex · worktree w1',
+        at_ms: 2,
+        turn: 2,
+      },
+      {
+        type: 'parallel',
+        phase: 'worker',
+        state: 'completed',
+        agent: 'api-one',
+        name: 'API One',
+        task: 'Worker api-one · worktree w2',
+        at_ms: 3,
+        turn: 3,
+      },
+      {
+        type: 'parallel',
+        phase: 'merge',
+        state: 'completed',
+        agent: 'claude',
+        name: 'Claude Code',
+        task: 'Merged shipping.js',
+        at_ms: 4,
+        turn: 4,
+      },
+    ],
+    assignment: {
+      lead: { id: 'claude', name: 'Claude Code', engine: 'claude' },
+      reviewer: null,
+      workflow: null,
+    },
+  };
+  workbench.restoreDraft(record);
+  assert.equal(sandbox.isParallelTeamActive(), true);
+  assert.equal(sandbox.isParallelCodingActive(), true);
+  assert.deepEqual(plain(sandbox.parallelTeamWorkers()), ['codex', 'api-one']);
+  assert.equal(getNode('suite').value, 'node');
+  assert.equal(getNode('repairs').value, '0');
+
+  // Ordinary parallel history remains context-only analysis.
+  const analysis = createWorkbenchSandbox();
+  analysis.workbench.setState({
+    config: WORKBENCH_CONFIG,
+    selected: 'parallel-analysis-history',
+    current: null,
+  });
+  analysis.workbench.restoreDraft({
+    ...record,
+    id: 'parallel-analysis-history',
+    delivery: null,
+    isolate: false,
+    events: record.events.slice(0, 2),
+  });
+  assert.equal(analysis.sandbox.isParallelTeamActive(), true);
+  assert.equal(analysis.sandbox.isParallelCodingActive(), false);
+  assert.equal(analysis.getNode('suite').value, '');
+});
+
+test('suite changes refresh parallel summary and hero without losing workers or suite', () => {
+  const harness = createWorkbenchSandbox({ lead: 'api-one' });
+  const { sandbox, getNode, workbench } = harness;
+  for (const id of [
+    'sub',
+    'teamBuilder',
+    'teamModeSingle',
+    'teamModeTeam',
+    'teamModeParallel',
+    'teamModeParallelCoding',
+    'leadRole',
+    'reviewerRole',
+    'teamRelation',
+    'leadIcon',
+    'reviewerIcon',
+    'leadMeta',
+    'reviewerMeta',
+    'leadIssue',
+    'reviewerIssue',
+    'teamWorkflowNote',
+    'teamSummary',
+  ]) {
+    getNode(id);
+  }
+  getNode('lead').options = [];
+  getNode('reviewer').options = [];
+  getNode('flow').options = [];
+  workbench.setState({
+    config: { ...WORKBENCH_CONFIG, lead_agent: 'api-one' },
+    selected: '',
+    current: null,
+  });
+  vm.runInContext(read('web', 'team.js'), sandbox, { filename: 'web/team.js' });
+  sandbox.restoreParallelTeamDraft({
+    parallel: true,
+    parallelCoding: true,
+    parallelWorkers: ['codex', 'helper'],
+  });
+  sandbox.syncTeamBuilder();
+  sandbox.preferences();
+
+  const suite = getNode('suite');
+  const summary = getNode('teamSummary');
+  const sub = getNode('sub');
+  const issue = getNode('parallelIssue');
+  assert.equal(suite.value, '');
+  assert.match(sub.textContent, /Select Verify to run parallel coding/);
+  assert.ok(summary.classList.contains('is-error'));
+  assert.match(summary.textContent, /Select Verify to run parallel coding/);
+  assert.equal(issue.hidden, false);
+
+  // Choosing Verify clears the error in the summary, hero paragraph and issue.
+  suite.value = 'node';
+  suite.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  assert.equal(suite.value, 'node');
+  assert.deepEqual(plain(sandbox.parallelTeamWorkers()), ['codex', 'helper']);
+  assert.doesNotMatch(sub.textContent, /Select Verify/);
+  assert.match(sub.textContent, /Parallel coding/);
+  assert.ok(!summary.classList.contains('is-error'));
+  assert.doesNotMatch(summary.textContent, /Select Verify/);
+  assert.match(summary.textContent, /edit approved files in separate worktrees/);
+  assert.equal(issue.hidden, true);
+
+  // Turning Verify back off restores the error without resetting the team.
+  suite.value = '';
+  suite.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  assert.equal(suite.value, '');
+  assert.deepEqual(plain(sandbox.parallelTeamWorkers()), ['codex', 'helper']);
+  assert.match(sub.textContent, /Select Verify to run parallel coding/);
+  assert.ok(summary.classList.contains('is-error'));
+  assert.match(summary.textContent, /Select Verify to run parallel coding/);
+  assert.equal(issue.hidden, false);
+  assert.match(issue.textContent, /Select Verify to run parallel coding/);
+});
+
+test('approved file list filters credential paths consistently with the backend', async () => {
+  const source = read('web', 'api-files.js');
+  const nodes = {
+    suite: new FakeElement('suite'),
+    apiFiles: new FakeElement('apiFiles'),
+  };
+  nodes.suite.value = 'node';
+  const rows = [
+    { path: 'src/shipping.js', size: 12 },
+    { path: '.env', size: 9 },
+    { path: 'config/.env.local', size: 9 },
+    { path: '.npmrc', size: 5 },
+    { path: 'credentials.json', size: 5 },
+    { path: '.ssh/id_rsa', size: 5 },
+    { path: 'certs/server.pem', size: 5 },
+    { path: '.envrc.example', size: 5 },
+    { path: 'README.md', size: 5 },
+  ];
+  const sandbox = {
+    config: { workspace: 'C:/work' },
+    apiConnections: [],
+    el: (id) => nodes[id] || null,
+    t: (key) => key,
+    format: (key) => key,
+    API_FILES_TEXTS: {},
+    api: async () => rows,
+    renderPlan: () => {},
+    isApiProfile: api.isApiProfile,
+    apiProfileIssue: api.apiProfileIssue,
+    apiProfileIssueMessage: api.apiProfileIssueMessage,
+    apiDestination: api.apiDestination,
+    apiFilesKey: api.apiFilesKey,
+    apiFilesPayload: api.apiFilesPayload,
+    apiFilesIssue: api.apiFilesIssue,
+    apiFilesIssueMessage: api.apiFilesIssueMessage,
+    document: { documentElement: { lang: 'en' } },
+    module: { exports: {} },
+  };
+  const context = vm.createContext(sandbox);
+  vm.runInContext(source, context, { filename: 'web/api-files.js' });
+  vm.runInContext('globalThis.__getApiFilesState = () => apiFilesState;', context);
+  sandbox.resetApiFiles('C:/work');
+  await sandbox.loadApiFilesList(true);
+  assert.deepEqual(plain(sandbox.__getApiFilesState().files.map((row) => row.path)), [
+    'src/shipping.js',
+    '.envrc.example',
+    'README.md',
+  ]);
+  // Restored drafts also drop stale credential selections.
+  sandbox.restoreApiFiles({
+    workspace: 'C:/work',
+    paths: ['src/shipping.js', '.env', '.ssh/config'],
+    previews: [],
+    previewKey: '',
+  });
+  assert.deepEqual(plain(sandbox.__getApiFilesState().paths), ['src/shipping.js']);
 });

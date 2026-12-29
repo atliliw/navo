@@ -17,11 +17,13 @@ use crate::config::HubConfig;
 use crate::orchestrator::{CollaborationEvent, EventSink};
 use crate::registry::Profile;
 
+pub(crate) mod coding;
 mod planner;
 mod prompts;
 mod runner;
 #[cfg(test)]
 mod tests;
+mod trees;
 
 const MIN_WORKERS: usize = 2;
 const MAX_WORKERS: usize = 8;

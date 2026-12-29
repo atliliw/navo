@@ -7,6 +7,9 @@
 
 // This suite only needs `TestDir` from the shared support module; the CLI mock
 // fixtures are unused here and would otherwise trigger dead-code warnings.
+// The module lives in a subdirectory next to this root file.
+#[path = "api_agents/parallel_coding.rs"]
+mod parallel_coding;
 #[allow(dead_code)]
 mod support;
 

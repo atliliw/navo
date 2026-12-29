@@ -177,6 +177,14 @@
                     >
                       <span data-t="Parallel team"></span>
                     </button>
+                    <button
+                      type="button"
+                      class="teamModeOption"
+                      id="teamModeParallelCoding"
+                      aria-pressed="false"
+                    >
+                      <span data-t="Parallel coding"></span>
+                    </button>
                   </div>
                   <span class="teamWorkflowNote" id="teamWorkflowNote" hidden></span>
                   <div class="teamSummary" id="teamSummary" role="status" aria-live="polite"></div>
@@ -261,6 +269,39 @@
                       </span>
                     </div>
                   </div>
+                  <div class="parallelPipeline" id="parallelCodingPipeline" hidden>
+                    <div class="parallelStep">
+                      <span class="parallelStepNum" aria-hidden="true">1</span>
+                      <span class="parallelStepText">
+                        <strong data-t="Automatic split"></strong>
+                        <small data-t="Lead plans the subtasks"></small>
+                      </span>
+                    </div>
+                    <span class="parallelArrow" aria-hidden="true">→</span>
+                    <div class="parallelStep">
+                      <span class="parallelStepNum" aria-hidden="true">2</span>
+                      <span class="parallelStepText">
+                        <strong data-t="Isolated worktrees"></strong>
+                        <small data-t="Workers edit approved files"></small>
+                      </span>
+                    </div>
+                    <span class="parallelArrow" aria-hidden="true">→</span>
+                    <div class="parallelStep">
+                      <span class="parallelStepNum" aria-hidden="true">3</span>
+                      <span class="parallelStepText">
+                        <strong data-t="Merge and resolve"></strong>
+                        <small data-t="Lead merges the results"></small>
+                      </span>
+                    </div>
+                    <span class="parallelArrow" aria-hidden="true">→</span>
+                    <div class="parallelStep">
+                      <span class="parallelStepNum" aria-hidden="true">4</span>
+                      <span class="parallelStepText">
+                        <strong data-t="Verify before apply"></strong>
+                        <small data-t="Review, apply and undo"></small>
+                      </span>
+                    </div>
+                  </div>
                   <div class="parallelWorkersHead">
                     <span class="parallelWorkersLabel" data-t="Workers (2–8)"></span>
                     <span
@@ -280,7 +321,13 @@
                   <div class="parallelDisclosure" id="parallelDisclosure">
                     <span class="parallelDisclosureMark" data-icon="test" aria-hidden="true"></span>
                     <span
+                      id="parallelAnalysisNote"
                       data-t="Context only: agents analyze the supplied task and references. No agent can read or change project files."
+                    ></span>
+                    <span
+                      id="parallelCodingNote"
+                      data-t="Separate worktrees and merge: each worker edits approved files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs are off."
+                      hidden
                     ></span>
                   </div>
                   <div class="parallelNotice" id="parallelNotice" hidden></div>

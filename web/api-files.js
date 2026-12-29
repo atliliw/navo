@@ -26,21 +26,65 @@ function apiByteLength(text) {
   return unescape(encodeURIComponent(value)).length;
 }
 
+// The backend rejects credential-style paths when approving files. Mirror that
+// check here so the selector never offers a file the server refuses.
+const API_FILES_CREDENTIAL_NAMES = new Set([
+  '.npmrc',
+  '.netrc',
+  '.pypirc',
+  '.git-credentials',
+  'credentials',
+  'credentials.json',
+]);
+const API_FILES_SSH_KEY_NAMES = new Set(['id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519']);
+const API_FILES_CREDENTIAL_EXTENSIONS = new Set(['pem', 'key', 'p12', 'pfx', 'jks', 'keystore']);
+const API_FILES_CREDENTIAL_DIRS = new Set(['.ssh', '.aws', '.gnupg']);
+
+function apiFilesCredentialPath(path) {
+  if (typeof path !== 'string' || !path) return false;
+  const parts = path.split('/').filter(Boolean);
+  if (!parts.length) return false;
+  const name = parts[parts.length - 1].toLowerCase();
+  if (API_FILES_CREDENTIAL_NAMES.has(name) || API_FILES_SSH_KEY_NAMES.has(name)) return true;
+  if (name === '.env' || name.startsWith('.env.')) return true;
+  const dot = name.lastIndexOf('.');
+  if (dot >= 0 && API_FILES_CREDENTIAL_EXTENSIONS.has(name.slice(dot + 1))) return true;
+  return parts.some((part) => API_FILES_CREDENTIAL_DIRS.has(part));
+}
+
 function apiFilesCurrentProfile() {
   if (typeof config === 'undefined' || !config) return null;
   if (typeof lead === 'undefined' || !lead) return null;
   return typeof profile === 'function' ? profile(lead.value) : null;
 }
 
+// Parallel coding shares approved files across CLI and API participants, so
+// the selector is active even when the lead is a local CLI agent.
+function apiFilesParallelCodingActive() {
+  return typeof isParallelCodingActive === 'function' && isParallelCodingActive();
+}
+
 function apiFilesActive() {
   if (typeof config === 'undefined' || !config) return false;
   if (typeof el !== 'function') return false;
+  if (apiFilesParallelCodingActive()) return true;
   const suite = el('suite')?.value || '';
   return !!suite && isApiProfile(apiFilesCurrentProfile());
 }
 
 function apiFilesIssueCode() {
   if (!apiFilesActive()) return '';
+  if (apiFilesParallelCodingActive()) {
+    const paths = Array.isArray(apiFilesState.paths) ? apiFilesState.paths : [];
+    if (!paths.length) return 'api_files_none';
+    const previews = Array.isArray(apiFilesState.previews) ? apiFilesState.previews : [];
+    if (
+      !previews.length ||
+      apiFilesState.previewKey !== apiFilesKey(apiFilesState.workspace, paths)
+    )
+      return 'api_files_preview';
+    return '';
+  }
   return apiFilesIssue(apiFilesCurrentProfile(), apiFilesState);
 }
 
@@ -84,7 +128,9 @@ function restoreApiFiles(draft) {
   const workspace = typeof config !== 'undefined' && config ? config.workspace : '';
   const paths =
     draft && draft.workspace === workspace && Array.isArray(draft.paths)
-      ? draft.paths.filter((path) => typeof path === 'string' && path)
+      ? draft.paths.filter(
+          (path) => typeof path === 'string' && path && !apiFilesCredentialPath(path),
+        )
       : [];
   const previews =
     paths.length && Array.isArray(draft?.previews)
@@ -123,16 +169,32 @@ function invalidateApiPreview(noticeKey = '') {
 }
 
 function apiFilesPayloadCurrent() {
+  if (apiFilesParallelCodingActive()) {
+    const paths = Array.isArray(apiFilesState.paths) ? apiFilesState.paths : [];
+    const previews = Array.isArray(apiFilesState.previews) ? apiFilesState.previews : [];
+    if (!paths.length || !previews.length) return [];
+    if (apiFilesState.previewKey !== apiFilesKey(apiFilesState.workspace, paths)) return [];
+    return apiFilesPayload(previews);
+  }
   const current = apiFilesCurrentProfile();
   if (apiFilesIssue(current, apiFilesState)) return [];
   return apiFilesPayload(apiFilesState.previews);
 }
 
 function apiFilesSendConfirmation() {
-  const current = apiFilesCurrentProfile();
-  const dest = apiDestination(current, typeof apiConnections !== 'undefined' ? apiConnections : []);
   const previews = apiFilesState.previews;
   const bytes = previews.reduce((sum, file) => sum + apiByteLength(file.content), 0);
+  if (apiFilesParallelCodingActive()) {
+    return format(
+      'Send this task and {n} approved file(s) ({bytes} bytes) to the parallel team? Workers edit approved files in separate isolated worktrees and the lead merges the results. Project files stay unchanged until verification passes and you apply the patch.',
+      {
+        n: previews.length,
+        bytes: bytes.toLocaleString(document.documentElement.lang),
+      },
+    );
+  }
+  const current = apiFilesCurrentProfile();
+  const dest = apiDestination(current, typeof apiConnections !== 'undefined' ? apiConnections : []);
   return format(
     'Send this task and {n} approved file(s) ({bytes} bytes) to {endpoint} using {model}? The agent can only propose candidate edits; project files stay unchanged until you apply them.',
     {
@@ -160,7 +222,7 @@ async function loadApiFilesList(force = false) {
     const rows = await api('sessions/current/files?project=' + encodeURIComponent(workspace));
     if (ticket !== apiFilesState.filesTicket || workspace !== apiFilesState.workspace) return;
     apiFilesState.files = (Array.isArray(rows) ? rows : []).filter(
-      (row) => row && typeof row.path === 'string',
+      (row) => row && typeof row.path === 'string' && !apiFilesCredentialPath(row.path),
     );
     apiFilesState.filesLoaded = true;
     apiFilesState.loadingFiles = false;
@@ -256,22 +318,26 @@ function renderApiFilesPanel() {
   }
   box.hidden = false;
   const bodyProfile = apiFilesCurrentProfile();
-  if (!bodyProfile || !config) return;
+  if (!config || (!bodyProfile && !apiFilesParallelCodingActive())) return;
+  const coding = apiFilesParallelCodingActive();
   const listScroll = box.querySelector('.apiFileList')?.scrollTop;
   if (typeof listScroll === 'number') apiFilesState.scrollTop = listScroll;
   box.replaceChildren();
   const head = node('div', '', 'apiFilesHead', box);
   const title = node('div', '', '', head);
-  node('strong', t('Files the API agent may edit'), '', title);
-  node(
-    'div',
-    t(
-      'Only checked files are sent with the task. Keep secrets and protected test files unchecked. The API agent proposes candidate patches; project files stay unchanged until you apply them.',
-    ),
-    'meta apiFilesNote',
-    title,
+  let titleLabel = t('Files the API agent may edit');
+  let noteLabel = t(
+    'Only checked files are sent with the task. Keep secrets and protected test files unchecked. The API agent proposes candidate patches; project files stay unchanged until you apply them.',
   );
-  if (bodyProfile.allow_edits !== true) {
+  if (coding) {
+    titleLabel = t('Files the parallel team may edit');
+    noteLabel = t(
+      'Checked files are shared with every participant. Only these files may be changed in each isolated worktree; the lead merges changes before verification. Project files stay unchanged until you apply the patch.',
+    );
+  }
+  node('strong', titleLabel, '', title);
+  node('div', noteLabel, 'meta apiFilesNote', title);
+  if (!coding && bodyProfile.allow_edits !== true) {
     const warning = node('div', '', 'apiFilesBlocked', box);
     warning.setAttribute('role', 'alert');
     node('strong', t('Read-only API agent'), '', warning);
@@ -305,8 +371,9 @@ function renderApiFilesPanel() {
   const selected = new Set(apiFilesState.paths);
   const list = node('div', '', 'apiFileList', box);
   list.setAttribute('role', 'group');
-  list.setAttribute('aria-label', t('Files the API agent may edit'));
+  list.setAttribute('aria-label', titleLabel);
   for (const file of apiFilesState.files) {
+    if (apiFilesCredentialPath(file.path)) continue;
     const row = node('label', '', 'apiFileRow' + (selected.has(file.path) ? ' chosen' : ''), list);
     const check = node('input', '', '', row);
     check.type = 'checkbox';
@@ -400,5 +467,6 @@ function renderApiFilesPanel() {
 if (typeof module !== 'undefined')
   module.exports = {
     apiByteLength,
+    apiFilesCredentialPath,
     apiFilesDraft,
   };

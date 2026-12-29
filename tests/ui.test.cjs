@@ -362,6 +362,13 @@ test('delivery outcomes expose localized titles, details and next steps', () => 
   assert.doesNotMatch(unchanged.detail, /protected original tests passed/);
 });
 
+test('verified delivery summary labels parallel coding runs', () => {
+  const source = read('web', 'delivery.js');
+  // Parallel coding runs must not fall through to the Solo label.
+  assert.match(source, /e\.type === 'parallel'\)\s*\?\s*t\('Parallel coding'\)/);
+  assert.match(source, /r\.peer_review\s*\?\s*t\('Peer review'\)\s*:\s*t\('Solo'\)/);
+});
+
 test('locale additions keep values ASCII-escaped and keys unique', () => {
   const marker = '"Enter a positive whole number or leave this field empty."';
   const start = localeSource.indexOf(marker);

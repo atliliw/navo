@@ -290,7 +290,12 @@ function evidence(r, parent, readOnly = false) {
         r.delivery.suite.toUpperCase(),
         t('Repairs ') + Math.max(0, (last?.attempt || 1) - 1) + ' / ' + r.delivery.repairs,
         t('Checks passed ') + n + ' / ' + reports.length,
-        r.peer_review ? t('Peer review') : t('Solo'),
+        // Parallel coding runs emit "parallel" events; label the run accordingly.
+        r.events?.some((e) => e.type === 'parallel')
+          ? t('Parallel coding')
+          : r.peer_review
+            ? t('Peer review')
+            : t('Solo'),
       ].join('   ·   '),
       'meta',
       box,

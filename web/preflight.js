@@ -487,6 +487,21 @@ function renderPlan() {
   const suite = el('suite')?.value || '';
   const workspace = config?.workspace || '';
   const locked = planInputsLocked();
+  const coding = typeof isParallelCodingActive === 'function' && isParallelCodingActive();
+  // Parallel coding always runs isolated with no repair attempts.
+  const isolate = el('isolate');
+  if (coding && isolate) isolate.checked = true;
+  const repairs = el('repairs');
+  if (repairs) {
+    if (coding) {
+      repairs.value = '0';
+      repairs.disabled = true;
+      repairs.dataset.parallelCodingLocked = '1';
+    } else if (repairs.dataset.parallelCodingLocked === '1') {
+      repairs.disabled = locked;
+      repairs.dataset.parallelCodingLocked = '0';
+    }
+  }
   validatePlanLimits();
   if (!suite || !workspace) {
     box.hidden = true;
@@ -517,14 +532,23 @@ function renderPlan() {
   const handoff = el('planHandoff');
   const baselineWrap = el('baselineResetWrap');
   const baselineInput = el('baselineReset');
-  const isolate = el('isolate');
   facts.replaceChildren();
   note.replaceChildren();
   recommendation.replaceChildren();
   renderPlanFacts(facts, model, state === 'ready' || state === 'error' ? state : 'loading');
+  if (coding && facts) {
+    node(
+      'div',
+      t(
+        'Each worker edits approved files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply.',
+      ),
+      'planNote',
+      facts,
+    );
+  }
   const readyAvailable = state === 'ready' && model.available;
   if (controls) controls.hidden = !readyAvailable;
-  if (isolate) isolate.disabled = locked || !readyAvailable;
+  if (isolate) isolate.disabled = locked || !readyAvailable || coding;
   for (const id of ['limitSeconds', 'limitCalls', 'limitTokens']) {
     const input = el(id);
     if (input) {

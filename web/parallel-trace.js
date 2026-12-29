@@ -1,9 +1,12 @@
-// Parallel (fork/join) chat runs: derive a plan -> workers -> synthesis model
-// from persisted Parallel and Turn events, then render the same chart inline in
-// chat and in the Activity execution trace. All timings come from event at_ms
-// values and the current clock for still-running work; nothing is invented.
+// Parallel (fork/join) runs: derive a plan -> workers -> ordered merges ->
+// conflict resolution -> synthesis model from persisted Parallel and Turn
+// events, then render the same chart inline in chat and in the Activity
+// execution trace. Read-only records that only emit plan/worker/synthesis
+// remain supported. All timings come from event at_ms values and the current
+// clock for still-running work; nothing is invented.
 (function () {
-  const PHASES = ['plan', 'worker', 'synthesis'];
+  // Phase order drives the visual sequence after the initial fan-out.
+  const PHASES = ['plan', 'worker', 'merge', 'conflict', 'synthesis'];
   const SIDES = ['queued', 'running', 'completed', 'failed'];
   const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
   const STATUS_KEYS = {
@@ -94,6 +97,9 @@
   function phaseLabelFor(phase) {
     if (phase === 'plan') return typeof t === 'function' ? t('Plan') || 'Plan' : 'Plan';
     if (phase === 'worker') return typeof t === 'function' ? t('Worker') || 'Worker' : 'Worker';
+    if (phase === 'merge') return typeof t === 'function' ? t('Merge') || 'Merge' : 'Merge';
+    if (phase === 'conflict')
+      return typeof t === 'function' ? t('Conflict') || 'Conflict' : 'Conflict';
     if (phase === 'synthesis')
       return typeof t === 'function' ? t('Synthesis') || 'Synthesis' : 'Synthesis';
     return detailOf(phase);
@@ -129,6 +135,25 @@
     const leadName = detailOf(record && record.lead_name);
     if (leadId && leadName && !names.has(leadId)) names.set(leadId, leadName);
     return names;
+  }
+
+  // Programmatic merge/conflict task texts from the coding prompt helpers.
+  const MERGE_TASK_RE = /^merge (.+?) from worker ([^\s()]+) \(([^()]+)\)$/;
+  const CONFLICT_TASK_RE = /^resolve conflict in (.+?) from worker ([^\s()]+) \(([^()]+)\)$/;
+
+  // Concise display text for known programmatic merge/conflict tasks. Returns
+  // an empty string for unknown tasks so callers keep the raw task unchanged.
+  function taskSummaryFor(phase, task, names) {
+    if (phase !== 'merge' && phase !== 'conflict') return '';
+    const pattern = phase === 'merge' ? MERGE_TASK_RE : CONFLICT_TASK_RE;
+    const match = pattern.exec(detailOf(task));
+    if (!match) return '';
+    const file = detailOf(match[1]);
+    const workerId = detailOf(match[2]);
+    const label = detailOf(match[3]);
+    if (!file || !workerId || !label) return '';
+    const workerName = names.get(workerId) || workerId;
+    return file + ' · ' + workerName + ' · ' + label;
   }
 
   function turnFinishes(events) {
@@ -246,7 +271,11 @@
         if (phase === 'worker') continue;
         agent = leadFallback;
       }
-      const key = phase + '|' + agent;
+      const turn = numberOf(raw.turn);
+      // Merge and conflict steps repeat the lead agent, so the phase step's
+      // unique turn is part of the grouping key. Older read-only records keep
+      // one entry per phase and agent because their turns stay constant.
+      const key = phase + '|' + agent + '|' + (turn === null ? '' : String(turn));
       let entry = byKey.get(key);
       if (!entry) {
         entry = {
@@ -256,6 +285,9 @@
           phase,
           state: 'queued',
           task: '',
+          taskSummary: '',
+          worktree: '',
+          file: '',
           turn: null,
           error: '',
           queuedAtMs: null,
@@ -277,7 +309,13 @@
       if (name) entry.name = name;
       const task = detailOf(raw.task);
       if (task) entry.task = task;
-      const turn = numberOf(raw.turn);
+      const worktree = detailOf(raw.worktree);
+      if (worktree) entry.worktree = worktree;
+      const rawFiles = Array.isArray(raw.files)
+        ? raw.files.map(detailOf).filter(Boolean).join(', ')
+        : '';
+      const file = detailOf(raw.file) || rawFiles;
+      if (file) entry.file = file;
       if (turn !== null && entry.turn === null) entry.turn = turn;
       if (detailOf(raw.error)) entry.error = detailOf(raw.error);
       if (state === 'queued') {
@@ -307,11 +345,19 @@
     const recordEndMs = numberOf(record.updated_at_ms);
     const recordTask = detailOf(record.task);
 
+    // Worker event names can supply display names when the assignment omitted them.
+    for (const entry of entries) {
+      if (entry.phase === 'worker' && entry.name && !names.has(entry.id)) {
+        names.set(entry.id, entry.name);
+      }
+    }
+
     for (const entry of entries) {
       if (!entry.name) {
         entry.name = names.get(entry.id) || (entry.phase === 'worker' ? entry.id : leadFallback);
       }
       if (!entry.task && entry.phase === 'plan') entry.task = recordTask;
+      entry.taskSummary = taskSummaryFor(entry.phase, entry.task, names);
       // Reflect a terminal session status when the persisted event stream was
       // cut short by a failure or cancellation before an entry emitted its end.
       if (status === 'cancelled') {
@@ -402,17 +448,19 @@
       }
     }
 
-    const plan = entries.find((entry) => entry.phase === 'plan') || null;
-    const synthesis = entries.find((entry) => entry.phase === 'synthesis') || null;
-    const workers = entries
-      .filter((entry) => entry.phase === 'worker')
-      .sort(
-        (left, right) =>
-          (left.turn === null ? Number.MAX_SAFE_INTEGER : left.turn) -
-            (right.turn === null ? Number.MAX_SAFE_INTEGER : right.turn) ||
-          left.order - right.order,
-      );
-    const ordered = [plan, ...workers, synthesis].filter(Boolean);
+    const byTurnThenOrder = (left, right) =>
+      (left.turn === null ? Number.MAX_SAFE_INTEGER : left.turn) -
+        (right.turn === null ? Number.MAX_SAFE_INTEGER : right.turn) || left.order - right.order;
+    const plans = entries.filter((entry) => entry.phase === 'plan').sort(byTurnThenOrder);
+    const workers = entries.filter((entry) => entry.phase === 'worker').sort(byTurnThenOrder);
+    const merges = entries.filter((entry) => entry.phase === 'merge').sort(byTurnThenOrder);
+    const conflicts = entries.filter((entry) => entry.phase === 'conflict').sort(byTurnThenOrder);
+    const syntheses = entries.filter((entry) => entry.phase === 'synthesis').sort(byTurnThenOrder);
+    const plan = plans[0] || null;
+    const synthesis = syntheses[0] || null;
+    // Ordered automatic merges follow the worker fan-out, lead conflict
+    // resolution runs after the merges, and synthesis closes the run.
+    const ordered = [...plans, ...workers, ...merges, ...conflicts, ...syntheses];
     const overlap = computeOverlap(workers, now);
     const counts = {
       total: ordered.length,
@@ -446,6 +494,8 @@
       elapsed: formatDuration(spanMs),
       plan,
       workers,
+      merges,
+      conflicts,
       synthesis,
       entries: ordered,
       timeline: { startMs: timelineStart, endMs: timelineEnd, spanMs },
@@ -557,7 +607,10 @@
       elapsed: typeof t === 'function' ? t('Elapsed time') || 'Elapsed time' : 'Elapsed time',
       plan: typeof t === 'function' ? t('Plan') || 'Plan' : 'Plan',
       workers: typeof t === 'function' ? t('Workers') || 'Workers' : 'Workers',
+      merges: typeof t === 'function' ? t('Merges') || 'Merges' : 'Merges',
+      conflicts: typeof t === 'function' ? t('Conflicts') || 'Conflicts' : 'Conflicts',
       synthesis: typeof t === 'function' ? t('Synthesis') || 'Synthesis' : 'Synthesis',
+      worktree: typeof t === 'function' ? t('Worktree') || 'Worktree' : 'Worktree',
       time: typeof t === 'function' ? t('Time') || 'Time' : 'Time',
       details: typeof t === 'function' ? t('Details') || 'Details' : 'Details',
       noOutput:
@@ -604,12 +657,38 @@
         );
       }
     }
+    const mergeCount = model.merges.length;
+    if (mergeCount) {
+      const key = mergeCount === 1 ? '{n} merge' : '{n} merges';
+      stats.push(formatLabel(key, { n: mergeCount }, key));
+    }
+    const conflictCount = model.conflicts.length;
+    if (conflictCount) {
+      const key = conflictCount === 1 ? '{n} conflict' : '{n} conflicts';
+      stats.push(formatLabel(key, { n: conflictCount }, key));
+    }
     return stats;
+  }
+
+  // Compact label for the status strip. Merge and conflict steps share the
+  // lead agent, so prefer the event's file or task to keep steps distinct.
+  function stripLabelFor(entry) {
+    if (!entry) return '';
+    if (entry.phase === 'merge' || entry.phase === 'conflict') {
+      // Known programmatic tasks keep all three concise parts; CSS ellipsis clips.
+      if (entry.taskSummary) return entry.taskSummary;
+      const base = entry.file || entry.task || entry.name || entry.id;
+      return base.length > 28 ? base.slice(0, 27) + '…' : base;
+    }
+    return entry.name || entry.id;
   }
 
   function laneTitle(entry, model) {
     if (!entry) return '';
     const parts = [entry.name || entry.id, entry.phaseLabel, entry.stateLabel];
+    if (entry.phase === 'merge' || entry.phase === 'conflict') {
+      if (entry.taskSummary || entry.task) parts.push(entry.taskSummary || entry.task);
+    }
     if (entry.elapsed) parts.push(entry.elapsed);
     const overlapLabel = overlapBadgeText(entry);
     if (overlapLabel) parts.push(overlapLabel);
@@ -642,6 +721,14 @@
     const name = el('strong', 'parallelLaneName', entry.name || entry.id, top);
     name.title = entry.name || entry.id;
     el('span', 'parallelPhaseChip', entry.phaseLabel, top).dataset.phase = entry.phase;
+    if (entry.worktree) {
+      const worktree = el('span', 'parallelWorktree', entry.worktree, top);
+      worktree.title = translate('Worktree', 'Worktree') + ': ' + entry.worktree;
+    }
+    if (entry.file) {
+      const file = el('span', 'parallelFile', entry.file, top);
+      file.title = entry.file;
+    }
     const state = el('span', 'parallelState', '', top);
     state.dataset.state = entry.state;
     el('i', 'parallelStateDot', '', state);
@@ -656,9 +743,10 @@
       const overlap = el('span', 'parallelOverlap', overlapBadgeText(entry), info);
       overlap.title = overlapBadgeText(entry);
     }
-    if (entry.task) {
-      const task = el('div', 'parallelTask', entry.task, meta);
-      task.title = entry.task;
+    const taskText = entry.taskSummary || entry.task;
+    if (taskText) {
+      const task = el('div', 'parallelTask', taskText, meta);
+      task.title = taskText;
     }
     const track = el('div', 'parallelTrack', '', summary);
     const bar = el('div', 'parallelBar', '', track);
@@ -740,6 +828,16 @@
       const workers = el('div', 'parallelWorkersGroup', '', body);
       for (const worker of model.workers) workers.append(buildLaneRow(worker, workers));
     }
+    if (model.merges.length) {
+      const merges = el('div', 'parallelMergeGroup', '', body);
+      merges.dataset.phase = 'merge';
+      for (const merge of model.merges) merges.append(buildLaneRow(merge, merges));
+    }
+    if (model.conflicts.length) {
+      const conflicts = el('div', 'parallelConflictGroup', '', body);
+      conflicts.dataset.phase = 'conflict';
+      for (const conflict of model.conflicts) conflicts.append(buildLaneRow(conflict, conflicts));
+    }
     if (model.synthesis) buildLaneRow(model.synthesis, body);
     return fragment;
   }
@@ -805,6 +903,9 @@
         entry.state,
         entry.stateLabel,
         entry.task,
+        entry.taskSummary,
+        entry.worktree,
+        entry.file,
         entry.turn,
         entry.detail,
         entry.error,
@@ -974,42 +1075,53 @@
     mark.append(forkIcon(14));
     const flow = el('div', 'parallelStripFlow', '', inner);
     flow.setAttribute('role', 'list');
-    const appendChip = (entry) => {
-      const chip = el('span', 'parallelStripChip', '', flow);
+    const chipFor = (entry, parent) => {
+      const chip = el('span', 'parallelStripChip', '', parent);
       chip.dataset.state = entry.state;
-      chip.setAttribute('role', 'listitem');
+      chip.dataset.phase = entry.phase;
       chip.title = laneTitle(entry, model);
       el('i', 'parallelStripDot', '', chip).setAttribute('aria-hidden', 'true');
-      el('span', 'parallelStripName', entry.name || entry.id, chip);
+      el('span', 'parallelStripName', stripLabelFor(entry), chip);
       el('span', 'parallelStripState', entry.stateLabel, chip);
+      return chip;
     };
+    const appendChip = (entry) => {
+      const chip = chipFor(entry, flow);
+      chip.setAttribute('role', 'listitem');
+    };
+    const appendGroup = (items, phase, label, cls) => {
+      const group = el('span', 'parallelStripGroup ' + cls, '', flow);
+      group.dataset.phase = phase;
+      group.setAttribute('role', 'listitem');
+      group.setAttribute('aria-label', label + ' · ' + items.length);
+      for (const item of items) {
+        const holder = el('span', 'parallelStripGroupItem', '', group);
+        chipFor(item, holder);
+      }
+    };
+    const appendSep = (value) => {
+      const sep = el('span', 'parallelStripSep', '', flow);
+      sep.setAttribute('aria-hidden', 'true');
+      if (value) sep.textContent = value;
+      else sep.append(forkIcon(12));
+    };
+    const tail = model.merges.length > 0 || model.conflicts.length > 0;
     if (model.plan) {
       appendChip(model.plan);
-      if (model.workers.length) {
-        const split = el('span', 'parallelStripSep', '', flow);
-        split.setAttribute('aria-hidden', 'true');
-        split.append(forkIcon(12));
-      }
+      if (model.workers.length) appendSep('');
     }
     if (model.workers.length) {
-      const group = el('span', 'parallelStripGroup', '', flow);
-      group.setAttribute('role', 'listitem');
-      group.setAttribute('aria-label', labels.workers + ' · ' + model.workers.length);
-      for (const worker of model.workers) {
-        const holder = el('span', 'parallelStripGroupItem', '', group);
-        const chip = el('span', 'parallelStripChip', '', holder);
-        chip.dataset.state = worker.state;
-        chip.title = laneTitle(worker, model);
-        el('i', 'parallelStripDot', '', chip).setAttribute('aria-hidden', 'true');
-        el('span', 'parallelStripName', worker.name || worker.id, chip);
-        el('span', 'parallelStripState', worker.stateLabel, chip);
-      }
+      appendGroup(model.workers, 'workers', labels.workers, 'parallelStripWorkers');
     }
-    if (model.workers.length && model.synthesis) {
-      const join = el('span', 'parallelStripSep', '', flow);
-      join.setAttribute('aria-hidden', 'true');
-      join.textContent = '⋈';
+    if (model.workers.length && tail) appendSep('⋈');
+    if (model.merges.length) {
+      appendGroup(model.merges, 'merge', labels.merges, 'parallelStripMerges');
     }
+    if (model.merges.length && model.conflicts.length) appendSep('→');
+    if (model.conflicts.length) {
+      appendGroup(model.conflicts, 'conflict', labels.conflicts, 'parallelStripConflicts');
+    }
+    if ((tail || model.workers.length) && model.synthesis) appendSep('⋈');
     if (model.synthesis) appendChip(model.synthesis);
     if (model.elapsed) {
       const elapsed = el('span', 'parallelStripElapsed', model.elapsed, inner);

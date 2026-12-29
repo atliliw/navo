@@ -1,5 +1,6 @@
-// Parallel team composer mode: the lead splits the task, 2-8 workers analyze
-// supplied context concurrently without file access, and the lead synthesizes.
+// Parallel team composer modes: ordinary parallel analysis is context-only,
+// while parallel coding lets 2-8 workers edit approved files in isolated
+// worktrees and lets the lead merge and resolve conflicts for verification.
 // Pure helpers are exported for Node tests; DOM wiring runs after the bundle
 // has defined the shared workbench helpers.
 (function () {
@@ -22,12 +23,15 @@
   const CONSENT_FALLBACK = {
     header:
       'Parallel team sends your task, references and selected context to the API destinations below. No agent can read or change project files.',
+    codingHeader:
+      'Parallel coding sends your task, references, selected context and approved files to the API destinations below. Workers edit approved files in separate isolated Git worktrees; the lead merges the results, and project files stay unchanged until you apply the verified patch.',
     lead: 'Lead API destination: {name} · {host} · {model}',
     worker: 'Worker API destination: {name} · {host} · {model}',
     footer: 'Send this request to every API destination above?',
+    codingFooter: 'Send this parallel coding request to every API destination above?',
   };
-
   let parallelActive = false;
+  let parallelCoding = false;
   let selectedWorkers = [];
   let uiSyncing = false;
 
@@ -127,6 +131,12 @@
     return { code: worker ? 'workerUnavailable' : 'disabledLead' };
   }
 
+  // Parallel coding requires every API participant to allow candidate edits;
+  // local CLI profiles do not carry an allow_edits permission flag.
+  function codingReadOnly(person) {
+    return !!person && person.engine === 'api' && person.allow_edits !== true;
+  }
+
   function parallelTeamIssueModel({
     leadId = '',
     workerIds = [],
@@ -136,9 +146,10 @@
     suite = '',
     workflowId = '',
     peerReview = false,
+    coding = false,
     profileIssue,
   } = {}) {
-    if (suite) return { code: 'suite' };
+    if (!coding && suite) return { code: 'suite' };
     if (workflowId) return { code: 'workflow' };
     if (peerReview) return { code: 'peer' };
     const list = Array.isArray(profiles) ? profiles : [];
@@ -146,6 +157,15 @@
     if (!lead || lead.enabled === false) return { code: 'disabledLead' };
     const leadIssue = profileIssueCode(lead, tools, connections, profileIssue);
     if (leadIssue) return issueFromProfile(leadIssue, lead, false);
+    if (coding) {
+      if (!suite) return { code: 'codingSuite' };
+      if (codingReadOnly(lead)) {
+        return {
+          code: 'apiReadOnly',
+          values: { name: lead.name || lead.id || '' },
+        };
+      }
+    }
     const ids = Array.isArray(workerIds) ? workerIds : [];
     if (ids.length < MIN_WORKERS) return { code: 'workersMin', values: { min: MIN_WORKERS } };
     if (ids.length > MAX_WORKERS) return { code: 'workersMax', values: { max: MAX_WORKERS } };
@@ -158,20 +178,38 @@
       if (!isEnabledProfile(person)) return { code: 'workerUnavailable' };
       const issue = profileIssueCode(person, tools, connections, profileIssue);
       if (issue) return issueFromProfile(issue, person, true);
+      if (coding && codingReadOnly(person)) {
+        return {
+          code: 'apiReadOnly',
+          values: { name: person.name || person.id || '' },
+        };
+      }
     }
     return null;
   }
 
-  function consentTemplate(which) {
-    if (typeof t !== 'function') return CONSENT_FALLBACK[which] || '';
-    if (which === 'header')
+  function consentTemplate(which, coding = false) {
+    const key =
+      which === 'header' && coding
+        ? 'codingHeader'
+        : which === 'footer' && coding
+          ? 'codingFooter'
+          : which;
+    if (typeof t !== 'function') return CONSENT_FALLBACK[key] || '';
+    if (key === 'header')
       return t(
         'Parallel team sends your task, references and selected context to the API destinations below. No agent can read or change project files.',
       );
-    if (which === 'lead') return t('Lead API destination: {name} · {host} · {model}');
-    if (which === 'worker') return t('Worker API destination: {name} · {host} · {model}');
-    if (which === 'footer') return t('Send this request to every API destination above?');
-    return CONSENT_FALLBACK[which] || '';
+    if (key === 'codingHeader')
+      return t(
+        'Parallel coding sends your task, references, selected context and approved files to the API destinations below. Workers edit approved files in separate isolated Git worktrees; the lead merges the results, and project files stay unchanged until you apply the verified patch.',
+      );
+    if (key === 'lead') return t('Lead API destination: {name} · {host} · {model}');
+    if (key === 'worker') return t('Worker API destination: {name} · {host} · {model}');
+    if (key === 'footer') return t('Send this request to every API destination above?');
+    if (key === 'codingFooter')
+      return t('Send this parallel coding request to every API destination above?');
+    return CONSENT_FALLBACK[key] || '';
   }
 
   function fallbackDestination(person, connections) {
@@ -242,6 +280,7 @@
     leadProfile = null,
     workerProfiles = [],
     connections = [],
+    coding = false,
   } = {}) {
     const participants = [];
     if (leadProfile && leadProfile.engine === 'api')
@@ -250,16 +289,17 @@
       if (person && person.engine === 'api')
         participants.push(consentParticipant('worker', person, connections));
     }
+    const reasons = { contextOnly: !coding, coding: !!coding };
     if (!participants.length) {
       return {
         required: false,
         participants: [],
         entries: [],
-        reasons: { contextOnly: true },
+        reasons,
       };
     }
     const entries = [
-      { key: consentTemplate('header'), values: {} },
+      { key: consentTemplate('header', coding), values: {} },
       ...participants.map((participant) => ({
         key: consentTemplate(participant.role === 'lead' ? 'lead' : 'worker'),
         values: {
@@ -268,9 +308,9 @@
           model: participant.model || '—',
         },
       })),
-      { key: consentTemplate('footer'), values: {} },
+      { key: consentTemplate('footer', coding), values: {} },
     ];
-    return { required: true, participants, entries, reasons: { contextOnly: true } };
+    return { required: true, participants, entries, reasons };
   }
 
   // Pin the connection revision of every API profile involved in the request.
@@ -332,6 +372,12 @@
     switch (model.code) {
       case 'suite':
         return t('Parallel team is analysis-only. Turn off Verify to use it.');
+      case 'codingSuite':
+        return t('Select Verify to run parallel coding.');
+      case 'apiReadOnly':
+        return t(
+          'This API agent is read-only. Enable candidate edits in Agents to use it for verified tasks.',
+        );
       case 'workflow':
         return t('Parallel team cannot run with a workflow. Choose Custom team or another mode.');
       case 'peer':
@@ -372,11 +418,20 @@
       suite: el('suite')?.value || '',
       workflowId: el('flow')?.value || '',
       peerReview: !!el('peer')?.checked,
+      coding: parallelCoding,
     });
   }
 
   function profileState(person) {
-    const issue = profileIssueCode(person, currentTools(), currentConnections());
+    let issue = profileIssueCode(person, currentTools(), currentConnections());
+    if (!issue && parallelCoding && codingReadOnly(person)) issue = 'api_read_only_verified';
+    if (issue === 'api_read_only_verified')
+      return {
+        ok: false,
+        reason: t(
+          'This API agent is read-only. Enable candidate edits in Agents to use it for verified tasks.',
+        ),
+      };
     if (!issue) return { ok: true, reason: '' };
     if (issue === 'cli_missing') {
       return {
@@ -481,12 +536,14 @@
       leadProfile: leadPerson(),
       workerProfiles: workers,
       connections: currentConnections(),
+      coding: parallelCoding,
     });
     box.hidden = !model.participants.length;
     if (!model.participants.length) return;
     const head = node('div', '', 'parallelNoticeHead', box);
     node('strong', t('API destinations for this parallel team'), '', head);
-    node('span', t('Read-only analysis'), 'badge apiAccess read', head);
+    const accessLabel = parallelCoding ? t('Edits approved files') : t('Read-only analysis');
+    node('span', accessLabel, 'badge apiAccess ' + (parallelCoding ? 'edit' : 'read'), head);
     for (const participant of model.participants) {
       const row = node('div', '', 'parallelDest ' + participant.role, box);
       row.title = participant.endpoint || '';
@@ -509,20 +566,37 @@
     uiSyncing = true;
     try {
       const modeButton = el('teamModeParallel');
+      const codingButton = el('teamModeParallelCoding');
       const panel = el('parallelBuilder');
       const peerInput = el('peer');
       const flowInput = el('flow');
-      if (!modeButton && !panel) return;
+      if (!modeButton && !codingButton && !panel) return;
       if (parallelActive) {
-        // Workflow and sequential peer review supersede the parallel mode.
-        if ((flowInput && flowInput.value) || (peerInput && peerInput.checked))
+        // Workflow and sequential peer review supersede both parallel modes.
+        if ((flowInput && flowInput.value) || (peerInput && peerInput.checked)) {
           parallelActive = false;
+          parallelCoding = false;
+        }
       }
-      if (modeButton) modeButton.setAttribute('aria-pressed', String(parallelActive));
+      if (modeButton)
+        modeButton.setAttribute('aria-pressed', String(parallelActive && !parallelCoding));
+      if (codingButton)
+        codingButton.setAttribute('aria-pressed', String(parallelActive && parallelCoding));
       pruneWorkers();
       const composer = el('composer');
-      if (composer) composer.classList.toggle('parallel-active', parallelActive);
+      if (composer) {
+        composer.classList.toggle('parallel-active', parallelActive);
+        composer.classList.toggle('parallel-coding-active', parallelActive && parallelCoding);
+      }
       if (panel) panel.hidden = !parallelActive;
+      const analysisPipeline = el('parallelPipeline');
+      if (analysisPipeline) analysisPipeline.hidden = parallelCoding;
+      const codingPipeline = el('parallelCodingPipeline');
+      if (codingPipeline) codingPipeline.hidden = !parallelCoding;
+      const analysisNote = el('parallelAnalysisNote');
+      if (analysisNote) analysisNote.hidden = parallelCoding;
+      const codingNote = el('parallelCodingNote');
+      if (codingNote) codingNote.hidden = !parallelCoding;
       if (!parallelActive) {
         const issueBox = el('parallelIssue');
         if (issueBox) {
@@ -532,6 +606,13 @@
         const noticeBox = el('parallelNotice');
         if (noticeBox) noticeBox.replaceChildren();
         return;
+      }
+      if (parallelCoding) {
+        // Parallel coding always uses an isolated worktree and no repairs.
+        const repairs = el('repairs');
+        if (repairs) repairs.value = '0';
+        const isolate = el('isolate');
+        if (isolate) isolate.checked = true;
       }
       renderParallelWorkers();
       renderParallelCount();
@@ -562,7 +643,7 @@
     refreshParallelComposer();
   }
 
-  function enterParallelTeam() {
+  function enterParallelTeam(coding = false) {
     const flowInput = el('flow');
     const peerInput = el('peer');
     const leadInput = el('lead');
@@ -575,6 +656,7 @@
       else peerInput.dispatchEvent({ type: 'change', bubbles: true });
     }
     parallelActive = true;
+    parallelCoding = coding === true;
     if (typeof noteTeamManual === 'function') noteTeamManual();
     return true;
   }
@@ -583,18 +665,29 @@
     const button = el('teamModeParallel');
     if (button && button.disabled) return;
     if (composerLocked()) return;
-    if (parallelActive) return;
-    if (!enterParallelTeam()) return;
+    if (parallelActive && !parallelCoding) return;
+    if (!enterParallelTeam(false)) return;
+    refreshParallelComposer();
+  }
+
+  function chooseParallelCodingMode() {
+    const button = el('teamModeParallelCoding');
+    if (button && button.disabled) return;
+    if (composerLocked()) return;
+    if (parallelActive && parallelCoding) return;
+    if (!enterParallelTeam(true)) return;
     refreshParallelComposer();
   }
 
   // External mode changes call this before their own refresh.
   function deactivateParallelTeam() {
     parallelActive = false;
+    parallelCoding = false;
   }
 
   function resetParallelTeam() {
     parallelActive = false;
+    parallelCoding = false;
     selectedWorkers = [];
   }
 
@@ -602,6 +695,7 @@
     const leadId = el('lead')?.value || '';
     selectedWorkers = parallelNormalizeWorkerIds(draft?.parallelWorkers, leadId, currentProfiles());
     parallelActive = draft?.parallel === true && !el('flow')?.value;
+    parallelCoding = parallelActive && draft?.parallelCoding === true;
     if (parallelActive) {
       const peerInput = el('peer');
       if (peerInput && peerInput.checked) peerInput.checked = false;
@@ -611,6 +705,10 @@
 
   function isParallelTeamActive() {
     return parallelActive;
+  }
+
+  function isParallelCodingActive() {
+    return parallelActive && parallelCoding;
   }
 
   function parallelTeamWorkers() {
@@ -625,6 +723,12 @@
   function parallelTeamSummary() {
     if (!parallelActive) return '';
     const lead = leadPerson();
+    if (parallelCoding) {
+      return format(
+        'Parallel coding: {lead} splits the task, {count} workers edit approved files in separate worktrees, then {lead} merges and resolves conflicts.',
+        { lead: lead?.name || t('Lead'), count: selectedWorkers.length },
+      );
+    }
     return format(
       'Parallel team: {lead} splits the task, {count} workers run concurrently, then {lead} synthesizes.',
       { lead: lead?.name || t('Lead'), count: selectedWorkers.length },
@@ -636,7 +740,11 @@
   }
 
   function parallelTeamDraftState() {
-    return { active: parallelActive, workers: selectedWorkers.slice() };
+    return {
+      active: parallelActive,
+      coding: parallelActive && parallelCoding,
+      workers: selectedWorkers.slice(),
+    };
   }
 
   function initParallelTeam() {
@@ -645,11 +753,21 @@
       modeButton.dataset.parallelBound = 'true';
       modeButton.addEventListener('click', chooseParallelTeamMode);
     }
+    const codingButton = el('teamModeParallelCoding');
+    if (codingButton && !codingButton.dataset.parallelBound) {
+      codingButton.dataset.parallelBound = 'true';
+      codingButton.addEventListener('click', chooseParallelCodingMode);
+    }
     const suiteInput = el('suite');
     if (suiteInput && !suiteInput.dataset.parallelBound) {
       suiteInput.dataset.parallelBound = 'true';
       suiteInput.addEventListener('change', () => {
-        if (parallelActive) syncParallelTeam();
+        if (!parallelActive) return;
+        // Refresh the issue, team summary and hero paragraph in both
+        // directions without resetting workers, suite or approved files.
+        syncParallelTeam();
+        if (typeof syncTeamBuilder === 'function') syncTeamBuilder();
+        if (typeof preferences === 'function') preferences();
       });
     }
     syncParallelTeam();
@@ -665,6 +783,7 @@
     parallelTeamConnectionRevisions,
     fallbackApiProfileIssue,
     isParallelTeamActive,
+    isParallelCodingActive,
     parallelTeamWorkers,
     parallelTeamIssue,
     parallelTeamSummary,
@@ -672,6 +791,7 @@
     parallelTeamDraftState,
     syncParallelTeam,
     chooseParallelTeamMode,
+    chooseParallelCodingMode,
     deactivateParallelTeam,
     resetParallelTeam,
     restoreParallelTeamDraft,

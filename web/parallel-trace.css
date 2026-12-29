@@ -225,11 +225,28 @@
   gap: 0;
   min-width: 0;
 }
-.parallelWorkersGroup {
+.parallelWorkersGroup,
+.parallelMergeGroup,
+.parallelConflictGroup {
   display: flex;
   flex-direction: column;
   gap: 0;
   min-width: 0;
+}
+.parallelMergeGroup,
+.parallelConflictGroup {
+  position: relative;
+  margin-top: 2px;
+  padding-top: 2px;
+}
+.parallelMergeGroup::before,
+.parallelConflictGroup::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, #ffffff14 18%, #ffffff14 82%, transparent);
+  pointer-events: none;
 }
 .parallelLaneDetails {
   margin: 0;
@@ -292,6 +309,14 @@
 }
 .parallelRail[data-phase='synthesis']::before {
   bottom: 50%;
+}
+.parallelLaneDetails[data-phase='merge'] .parallelRail::before,
+.parallelLaneDetails[data-phase='merge'] .parallelRail::after {
+  background: #3f7fa8;
+}
+.parallelLaneDetails[data-phase='conflict'] .parallelRail::before,
+.parallelLaneDetails[data-phase='conflict'] .parallelRail::after {
+  background: #b9872e;
 }
 .parallelLaneDetails[data-state='running'] .parallelRail::before,
 .parallelLaneDetails[data-state='running'] .parallelRail::after {
@@ -370,6 +395,39 @@
   color: #ffd08f;
   border-color: #f0b36b3d;
   background: #f0b36b17;
+}
+.parallelPhaseChip[data-phase='merge'] {
+  color: #9fd6f5;
+  border-color: #6fb8e840;
+  background: #4b9ed817;
+}
+.parallelPhaseChip[data-phase='conflict'] {
+  color: #f4cf8e;
+  border-color: #e5b5674d;
+  background: #b9872e1f;
+}
+.parallelWorktree,
+.parallelFile {
+  overflow: hidden;
+  max-width: 132px;
+  padding: 1px 6px;
+  border: 1px solid #ffffff14;
+  border-radius: 999px;
+  background: #ffffff08;
+  color: #a9b8d4;
+  font-size: 9px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.parallelWorktree {
+  border-color: #6fd3c740;
+  background: #6fd3c717;
+  color: #9ce2da;
+}
+.parallelFile {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 550;
 }
 .parallelState {
   display: inline-flex;
@@ -586,6 +644,18 @@
   border-left: 1px dashed #ffffff1c;
   border-right: 1px dashed #ffffff1c;
 }
+.parallelStripMerges,
+.parallelStripConflicts {
+  gap: 3px;
+}
+.parallelStripMerges {
+  border-left-color: #6fb8e840;
+  border-right-color: #6fb8e840;
+}
+.parallelStripConflicts {
+  border-left-color: #e5b56745;
+  border-right-color: #e5b56745;
+}
 .parallelStripGroupItem {
   display: inline-flex;
   min-width: 0;
@@ -632,6 +702,19 @@
 }
 .parallelStripChip[data-state='cancelled'] {
   --ps-state: #e5b567;
+}
+.parallelStripChip[data-phase='merge'] {
+  border-radius: 7px;
+}
+.parallelStripChip[data-phase='conflict'] {
+  border-radius: 7px;
+  border-color: #e5b56745;
+}
+.parallelStripChip[data-phase='merge'] .parallelStripName,
+.parallelStripChip[data-phase='conflict'] .parallelStripName {
+  max-width: 170px;
+  font-size: 10px;
+  font-weight: 550;
 }
 .parallelStripDot {
   flex: none;

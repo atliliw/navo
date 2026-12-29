@@ -420,6 +420,480 @@ test('localized status, phase and state labels follow t()', () => {
   }
 });
 
+function codingEvents() {
+  return [
+    parallelEvent('plan', 'queued', 'lead', 'Lead Profile', 'Split the coding task', 1000, 1),
+    parallelEvent('plan', 'running', 'lead', 'Lead Profile', 'Split the coding task', 1100, 1),
+    turnStarted(1, 'lead'),
+    parallelEvent('plan', 'completed', 'lead', 'Lead Profile', 'Split the coding task', 1500, 1),
+    turnFinished(1, 'lead', 'plan raw output'),
+    parallelEvent(
+      'worker',
+      'queued',
+      'w1',
+      'Worker One',
+      'Worktree: wt-parser · Edit parser.js',
+      1600,
+      2,
+      { worktree: 'wt-parser' },
+    ),
+    parallelEvent(
+      'worker',
+      'queued',
+      'w2',
+      'Worker Two',
+      'Worktree: wt-cache · Edit cache.js',
+      1600,
+      3,
+      { worktree: 'wt-cache' },
+    ),
+    parallelEvent(
+      'worker',
+      'running',
+      'w1',
+      'Worker One',
+      'Worktree: wt-parser · Edit parser.js',
+      1700,
+      2,
+      { worktree: 'wt-parser' },
+    ),
+    parallelEvent(
+      'worker',
+      'running',
+      'w2',
+      'Worker Two',
+      'Worktree: wt-cache · Edit cache.js',
+      1800,
+      3,
+      { worktree: 'wt-cache' },
+    ),
+    turnStarted(2, 'w1'),
+    turnStarted(3, 'w2'),
+    parallelEvent(
+      'worker',
+      'completed',
+      'w1',
+      'Worker One',
+      'Worktree: wt-parser · Edit parser.js',
+      2500,
+      2,
+      { worktree: 'wt-parser' },
+    ),
+    turnFinished(2, 'w1', 'parser patch summary'),
+    parallelEvent(
+      'worker',
+      'completed',
+      'w2',
+      'Worker Two',
+      'Worktree: wt-cache · Edit cache.js',
+      2700,
+      3,
+      { worktree: 'wt-cache' },
+    ),
+    turnFinished(3, 'w2', 'cache patch summary'),
+    // Emit merge step 5 before step 4 to prove ordering follows the phase turn.
+    parallelEvent(
+      'merge',
+      'queued',
+      'lead',
+      'Lead Profile',
+      'Merge w2 into main (cache.js)',
+      3300,
+      5,
+      {
+        file: 'cache.js',
+      },
+    ),
+    parallelEvent(
+      'merge',
+      'running',
+      'lead',
+      'Lead Profile',
+      'Merge w2 into main (cache.js)',
+      3350,
+      5,
+      {
+        file: 'cache.js',
+      },
+    ),
+    parallelEvent(
+      'merge',
+      'completed',
+      'lead',
+      'Lead Profile',
+      'Merge w2 into main (cache.js)',
+      3500,
+      5,
+      {
+        file: 'cache.js',
+      },
+    ),
+    parallelEvent(
+      'merge',
+      'queued',
+      'lead',
+      'Lead Profile',
+      'Merge w1 into main (parser.js)',
+      2800,
+      4,
+      {
+        file: 'parser.js',
+      },
+    ),
+    parallelEvent(
+      'merge',
+      'running',
+      'lead',
+      'Lead Profile',
+      'Merge w1 into main (parser.js)',
+      2900,
+      4,
+      {
+        file: 'parser.js',
+      },
+    ),
+    parallelEvent(
+      'merge',
+      'completed',
+      'lead',
+      'Lead Profile',
+      'Merge w1 into main (parser.js)',
+      3200,
+      4,
+      {
+        file: 'parser.js',
+      },
+    ),
+    parallelEvent(
+      'conflict',
+      'queued',
+      'lead',
+      'Lead Profile',
+      'Resolve cache.js conflict from w2',
+      3550,
+      6,
+      {
+        file: 'cache.js',
+      },
+    ),
+    parallelEvent(
+      'conflict',
+      'running',
+      'lead',
+      'Lead Profile',
+      'Resolve cache.js conflict from w2',
+      3600,
+      6,
+      {
+        file: 'cache.js',
+      },
+    ),
+    turnStarted(6, 'lead'),
+    parallelEvent(
+      'conflict',
+      'completed',
+      'lead',
+      'Lead Profile',
+      'Resolve cache.js conflict from w2',
+      3900,
+      6,
+      {
+        file: 'cache.js',
+      },
+    ),
+    turnFinished(6, 'lead', 'resolved cache conflict'),
+    parallelEvent('synthesis', 'queued', 'lead', 'Lead Profile', 'Summarize the changes', 4000, 7),
+    parallelEvent('synthesis', 'running', 'lead', 'Lead Profile', 'Summarize the changes', 4050, 7),
+    turnStarted(7, 'lead'),
+    parallelEvent(
+      'synthesis',
+      'completed',
+      'lead',
+      'Lead Profile',
+      'Summarize the changes',
+      4300,
+      7,
+    ),
+    turnFinished(7, 'lead', 'coding synthesis output'),
+  ];
+}
+
+test('derives independent worktree workers, ordered merges, conflicts and synthesis', () => {
+  const rec = record(codingEvents(), { updated_at_ms: 4400 });
+  const model = buildParallelTrace({ record: rec, now: 99999 });
+  assert.equal(model.status, 'completed');
+  assert.equal(model.active, false);
+  assert.equal(model.elapsedMs, 3300);
+  assert.equal(model.elapsed, '3.3 s');
+  assert.deepEqual(
+    model.entries.map((entry) => entry.phase),
+    ['plan', 'worker', 'worker', 'merge', 'merge', 'conflict', 'synthesis'],
+  );
+  assert.deepEqual(
+    model.workers.map((worker) => worker.worktree),
+    ['wt-parser', 'wt-cache'],
+  );
+  assert.match(model.workers[0].task, /wt-parser/);
+  assert.match(model.workers[1].task, /wt-cache/);
+  // Merge entries repeat the lead agent and stay distinct by phase-step turn.
+  assert.deepEqual(
+    model.merges.map((merge) => merge.turn),
+    [4, 5],
+  );
+  assert.deepEqual(
+    model.merges.map((merge) => merge.task),
+    ['Merge w1 into main (parser.js)', 'Merge w2 into main (cache.js)'],
+  );
+  assert.deepEqual(
+    model.merges.map((merge) => merge.file),
+    ['parser.js', 'cache.js'],
+  );
+  assert.equal(model.merges[0].id, 'lead');
+  assert.equal(model.merges[0].state, 'completed');
+  assert.equal(model.merges[0].elapsedMs, 300);
+  assert.equal(model.merges[1].elapsedMs, 150);
+  assert.equal(model.merges[0].phaseLabel, 'Merge');
+  assert.equal(model.merges[0].detail, '');
+  assert.equal(model.conflicts.length, 1);
+  assert.equal(model.conflicts[0].id, 'lead');
+  assert.equal(model.conflicts[0].turn, 6);
+  assert.equal(model.conflicts[0].state, 'completed');
+  assert.equal(model.conflicts[0].elapsedMs, 300);
+  assert.equal(model.conflicts[0].task, 'Resolve cache.js conflict from w2');
+  assert.equal(model.conflicts[0].file, 'cache.js');
+  assert.equal(model.conflicts[0].phaseLabel, 'Conflict');
+  assert.equal(model.conflicts[0].detail, 'resolved cache conflict');
+  assert.equal(model.synthesis.turn, 7);
+  assert.equal(model.synthesis.detail, 'coding synthesis output');
+  assert.deepEqual(model.counts, {
+    total: 7,
+    queued: 0,
+    running: 0,
+    completed: 7,
+    failed: 0,
+    cancelled: 0,
+  });
+  assert.equal(model.errors.length, 0);
+});
+
+test('merge timeline bars follow real merge timestamps and ticking', () => {
+  const rec = record(
+    [
+      parallelEvent('plan', 'running', 'lead', 'Lead Profile', 'Plan', 1000, 1),
+      parallelEvent('plan', 'completed', 'lead', 'Lead Profile', 'Plan', 1200, 1),
+      parallelEvent('worker', 'running', 'w1', 'Worker One', 'Worktree: wt-a', 1300, 2),
+      parallelEvent('worker', 'completed', 'w1', 'Worker One', 'Worktree: wt-a', 2000, 2),
+      parallelEvent('worker', 'running', 'w2', 'Worker Two', 'Worktree: wt-b', 1300, 3),
+      parallelEvent('worker', 'completed', 'w2', 'Worker Two', 'Worktree: wt-b', 2200, 3),
+      parallelEvent('merge', 'running', 'lead', 'Lead Profile', 'Merge w1 (a.js)', 2300, 4),
+      parallelEvent('merge', 'completed', 'lead', 'Lead Profile', 'Merge w1 (a.js)', 2800, 4),
+      parallelEvent('merge', 'queued', 'lead', 'Lead Profile', 'Merge w2 (b.js)', 2300, 5),
+      parallelEvent('merge', 'running', 'lead', 'Lead Profile', 'Merge w2 (b.js)', 2850, 5),
+    ],
+    { status: 'running', updated_at_ms: 2850 },
+  );
+  const model = buildParallelTrace({ record: rec, now: 4300 });
+  assert.equal(model.active, true);
+  assert.equal(model.ticking, true);
+  assert.equal(model.timeline.endMs, 4300);
+  assert.equal(model.timeline.spanMs, 3300);
+  assert.equal(model.elapsedMs, 3300);
+  const first = model.merges.find((merge) => merge.turn === 4);
+  const second = model.merges.find((merge) => merge.turn === 5);
+  assert.equal(first.state, 'completed');
+  assert.equal(first.elapsedMs, 500);
+  assert.equal(second.state, 'running');
+  assert.equal(second.elapsedMs, 1450);
+  assert.ok(second.leftPct > first.leftPct);
+  assert.ok(second.widthPct > 0);
+  assert.equal(model.overlap.maxConcurrent, 2);
+  assert.equal(
+    model.workers.every((worker) => worker.overlapCount === 1),
+    true,
+  );
+  assert.equal(
+    model.merges.every((merge) => merge.overlapCount === 0),
+    true,
+  );
+});
+
+test('merge failure blocks remaining merges, conflicts and synthesis and exposes errors', () => {
+  const rec = record(
+    [
+      parallelEvent('plan', 'running', 'lead', 'Lead Profile', 'Plan', 1000, 1),
+      parallelEvent('plan', 'completed', 'lead', 'Lead Profile', 'Plan', 1200, 1),
+      parallelEvent('worker', 'running', 'w1', 'Worker One', 'Worktree: wt-a', 1300, 2),
+      parallelEvent('worker', 'completed', 'w1', 'Worker One', 'Worktree: wt-a', 2000, 2),
+      parallelEvent('worker', 'running', 'w2', 'Worker Two', 'Worktree: wt-b', 1300, 3),
+      parallelEvent('worker', 'completed', 'w2', 'Worker Two', 'Worktree: wt-b', 2100, 3),
+      parallelEvent('merge', 'running', 'lead', 'Lead Profile', 'Merge w1 (a.js)', 2200, 4),
+      parallelEvent('merge', 'completed', 'lead', 'Lead Profile', 'Merge w1 (a.js)', 2500, 4),
+      parallelEvent('merge', 'running', 'lead', 'Lead Profile', 'Merge w2 (b.js)', 2600, 5),
+      parallelEvent('merge', 'failed', 'lead', 'Lead Profile', 'Merge w2 (b.js)', 2700, 5, {
+        error: 'merge conflict in b.js',
+      }),
+      parallelEvent('conflict', 'queued', 'lead', 'Lead Profile', 'Resolve b.js conflict', 2550, 6),
+      parallelEvent('synthesis', 'queued', 'lead', 'Lead Profile', 'Synthesize', 2560, 7),
+    ],
+    { status: 'failed', error: 'parallel delivery failed', updated_at_ms: 2800 },
+  );
+  const model = buildParallelTrace({ record: rec, now: 99999 });
+  assert.equal(model.status, 'failed');
+  assert.equal(model.statusLabel, 'Failed');
+  assert.equal(model.active, false);
+  assert.equal(model.ticking, false);
+  assert.equal(model.merges.length, 2);
+  assert.equal(model.merges[0].state, 'completed');
+  assert.equal(model.merges[1].state, 'failed');
+  assert.equal(model.merges[1].stateLabel, 'Failed');
+  assert.equal(model.merges[1].error, 'merge conflict in b.js');
+  assert.equal(model.merges[1].elapsedMs, 100);
+  assert.equal(model.conflicts.length, 1);
+  assert.equal(model.conflicts[0].state, 'cancelled');
+  assert.equal(model.conflicts[0].stateLabel, 'Stopped');
+  assert.equal(model.synthesis.state, 'cancelled');
+  assert.equal(model.synthesis.elapsedMs, null);
+  assert.equal(model.timeline.endMs, 2700);
+  assert.equal(
+    model.errors.some((item) => item.text === 'merge conflict in b.js' && item.agent === 'lead'),
+    true,
+  );
+  assert.equal(
+    model.errors.some((item) => item.text === 'parallel delivery failed'),
+    true,
+  );
+  assert.deepEqual(model.counts, {
+    total: 7,
+    queued: 0,
+    running: 0,
+    completed: 4,
+    failed: 1,
+    cancelled: 2,
+  });
+});
+
+test('known programmatic merge and conflict tasks show concise summaries and keep raw tasks', () => {
+  const rec = record(
+    [
+      parallelEvent(
+        'merge',
+        'completed',
+        'lead',
+        'Lead Profile',
+        'merge math.js from worker live_code_kimi (worktree-1-live_code_kimi)',
+        1000,
+        2,
+      ),
+      parallelEvent(
+        'conflict',
+        'completed',
+        'lead',
+        'Lead Profile',
+        'resolve conflict in math.js from worker live_code_worker2 (worktree-2-live_code_worker2)',
+        1100,
+        3,
+      ),
+      parallelEvent(
+        'merge',
+        'completed',
+        'lead',
+        'Lead Profile',
+        'Merge custom task text from user',
+        1200,
+        4,
+      ),
+    ],
+    {
+      updated_at_ms: 1300,
+      assignment: {
+        lead: { id: 'lead', name: 'Lead Profile', engine: 'api' },
+        workers: [
+          { id: 'live_code_kimi', name: 'Kimi Coder', engine: 'api' },
+          { id: 'live_code_worker2', name: 'Worker Two', engine: 'api' },
+        ],
+      },
+    },
+  );
+  const model = buildParallelTrace({ record: rec, now: 99999 });
+  assert.equal(model.merges.length, 2);
+  assert.equal(model.conflicts.length, 1);
+  const mergeKimi = model.merges.find((entry) => entry.turn === 2);
+  assert.equal(
+    mergeKimi.task,
+    'merge math.js from worker live_code_kimi (worktree-1-live_code_kimi)',
+  );
+  assert.equal(mergeKimi.taskSummary, 'math.js · Kimi Coder · worktree-1-live_code_kimi');
+  const conflict = model.conflicts[0];
+  assert.equal(
+    conflict.task,
+    'resolve conflict in math.js from worker live_code_worker2 (worktree-2-live_code_worker2)',
+  );
+  assert.equal(conflict.taskSummary, 'math.js · Worker Two · worktree-2-live_code_worker2');
+  const unknown = model.merges.find((entry) => entry.turn === 4);
+  assert.equal(unknown.task, 'Merge custom task text from user');
+  assert.equal(unknown.taskSummary, '');
+  const source = fs.readFileSync(path.join(ROOT, 'web', 'parallel-trace.js'), 'utf8');
+  assert.match(source, /entry\.taskSummary \|\| entry\.task/);
+  assert.match(source, /if \(entry\.taskSummary\) return entry\.taskSummary/);
+});
+
+test('known merge/conflict summary falls back to worker id when no display name exists', () => {
+  const rec = record(
+    [
+      parallelEvent(
+        'merge',
+        'completed',
+        'lead',
+        'Lead Profile',
+        'merge math.js from worker unknown_worker (worktree-1-unknown_worker)',
+        1000,
+        2,
+      ),
+    ],
+    { updated_at_ms: 1100, assignment: null },
+  );
+  const model = buildParallelTrace({ record: rec, now: 99999 });
+  assert.equal(model.merges[0].taskSummary, 'math.js · unknown_worker · worktree-1-unknown_worker');
+  assert.equal(
+    model.merges[0].task,
+    'merge math.js from worker unknown_worker (worktree-1-unknown_worker)',
+  );
+});
+
+test('read-only parallel records keep merge and conflict lists empty', () => {
+  const model = buildParallelTrace({ record: record(fullParallelEvents()), now: 99999 });
+  assert.deepEqual(model.merges, []);
+  assert.deepEqual(model.conflicts, []);
+  assert.deepEqual(
+    model.entries.map((entry) => entry.phase),
+    ['plan', 'worker', 'worker', 'worker', 'synthesis'],
+  );
+});
+
+test('merge and conflict phase labels follow t()', () => {
+  const previous = globalThis.t;
+  globalThis.t = (key) =>
+    ({
+      Merge: 'LOC Merge',
+      Conflict: 'LOC Conflict',
+      Plan: 'LOC Plan',
+      Worker: 'LOC Worker',
+      Synthesis: 'LOC Synthesis',
+      Completed: 'LOC Completed',
+    })[key] || key;
+  try {
+    const model = buildParallelTrace({ record: record(codingEvents()), now: 99999 });
+    assert.equal(model.merges[0].phaseLabel, 'LOC Merge');
+    assert.equal(model.conflicts[0].phaseLabel, 'LOC Conflict');
+    assert.equal(model.plan.phaseLabel, 'LOC Plan');
+    assert.equal(model.workers[0].phaseLabel, 'LOC Worker');
+    assert.equal(model.synthesis.phaseLabel, 'LOC Synthesis');
+  } finally {
+    if (previous === undefined) delete globalThis.t;
+    else globalThis.t = previous;
+  }
+});
+
 test('duration formatting handles millisecond and minute ranges', () => {
   assert.equal(parallelTraceFormatDuration(0), '0 ms');
   assert.equal(parallelTraceFormatDuration(999), '999 ms');
@@ -444,6 +918,16 @@ test('parallel module stays browser-compatible and uses poll sync without reques
   assert.match(source, /entry\.detail/);
   assert.match(source, /turn_finished/);
   assert.match(source, /raw_output/);
+  // Fork/join coding phases and isolated worktree labels stay event-driven.
+  assert.match(source, /'conflict'/);
+  assert.match(source, /t\('Merge'\)/);
+  assert.match(source, /t\('Conflict'\)/);
+  assert.match(source, /parallelMergeGroup/);
+  assert.match(source, /parallelConflictGroup/);
+  assert.match(source, /parallelWorktree/);
+  assert.match(source, /parallelStripMerges/);
+  assert.match(source, /parallelStripConflicts/);
+  assert.match(source, /entry\.worktree/);
 });
 
 test('chat skips sequential trace and strip for parallel runs', () => {
@@ -490,4 +974,13 @@ test('parallel chart styles define fork rails, states, strip and responsive layo
   assert.match(css, /\.parallelStrip/);
   assert.match(css, /\.parallelOverlap/);
   assert.match(css, /prefers-reduced-motion/);
+  // Merge/conflict stages, worktree badges and strip groups have styles.
+  assert.match(css, /\.parallelPhaseChip\[data-phase='merge'\]/);
+  assert.match(css, /\.parallelPhaseChip\[data-phase='conflict'\]/);
+  assert.match(css, /\.parallelMergeGroup/);
+  assert.match(css, /\.parallelConflictGroup/);
+  assert.match(css, /\.parallelWorktree/);
+  assert.match(css, /\.parallelFile/);
+  assert.match(css, /\.parallelStripMerges/);
+  assert.match(css, /\.parallelStripConflicts/);
 });

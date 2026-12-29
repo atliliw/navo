@@ -14,6 +14,21 @@
   box-shadow: 0 2px 12px color-mix(in srgb, var(--parallel-accent) 42%, transparent);
 }
 
+#teamBuilder #teamModeParallelCoding[aria-pressed='true'] {
+  color: #06131a;
+  background: linear-gradient(135deg, #8ef0d0, #6bc7ff 55%, #c0a6ff);
+  box-shadow: 0 2px 12px color-mix(in srgb, var(--parallel-accent-2) 42%, transparent);
+}
+
+#teamBuilder.is-parallel-coding {
+  border-top-color: color-mix(in srgb, var(--parallel-accent-2) 44%, var(--line, #ffffff14));
+}
+
+#teamBuilder.is-parallel .teamModeSwitch {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
 #teamBuilder.is-parallel {
   gap: 8px;
   margin-top: 2px;
@@ -428,6 +443,13 @@
   color: var(--muted, #959fb6);
   font-size: 10px;
   line-height: 1.35;
+}
+
+/* Parallel coding uses the teal accent for its worktree and merge note. */
+#teamBuilder.is-parallel-coding .parallelDisclosure {
+  border-color: color-mix(in srgb, var(--parallel-accent-2) 40%, var(--team-border, #ffffff22));
+  background: color-mix(in srgb, var(--parallel-accent-2) 11%, transparent);
+  color: color-mix(in srgb, var(--fg, #eef2ff) 78%, var(--muted, #959fb6));
 }
 
 .parallelDisclosureMark {
