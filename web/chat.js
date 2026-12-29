@@ -152,6 +152,10 @@ function renderRunDetails(r, assigned) {
       (duration / 1000).toFixed(1) + ' s',
     );
   node('summary', title.join(' · '), '', details);
+  const trace = node('button', t('Run trace'), 'reportLink traceRunButton', article);
+  trace.type = 'button';
+  trace.onclick = () => openRunTrace(r.id);
+  article.insertBefore(trace, details);
   if (r.assignment) renderAssignment(details, r);
   let runningAgent = null;
   for (const e of r.events) {

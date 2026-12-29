@@ -403,6 +403,32 @@ fn parses_non_streaming_responses_for_all_protocols() {
     .is_err());
 }
 
+#[test]
+fn complete_output_reports_output_limit_for_empty_text() {
+    for stop_reason in ["max_tokens", "length"] {
+        let error = complete_output(String::new(), None, Some(stop_reason.into()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("output limit") && error.contains("shorten the task"),
+            "{stop_reason}: {error}"
+        );
+        assert!(!error.contains("Provider returned an empty response"));
+    }
+
+    // Empty replies without an output-limit stop reason keep the normal error.
+    for stop_reason in [None, Some("stop".to_string())] {
+        let error = complete_output("  \n".into(), None, stop_reason)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "Provider returned an empty response");
+    }
+
+    // Non-empty replies are returned unchanged regardless of the stop reason.
+    let completion = complete_output("text".into(), None, Some("max_tokens".into())).unwrap();
+    assert_eq!(completion.text, "text");
+}
+
 fn event(data: &str) -> SseEvent {
     SseEvent {
         event: None,

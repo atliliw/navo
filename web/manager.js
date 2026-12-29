@@ -131,8 +131,7 @@ function navigation() {
     );
     btn.id = 'tab-' + key;
     btn.insertAdjacentHTML('afterbegin', icon(key, 18));
-    if (['profiles', 'workflows', 'monitor'].includes(key) && page !== key)
-      btn.classList.add('extraNav');
+    if (['profiles', 'workflows'].includes(key) && page !== key) btn.classList.add('extraNav');
   }
   const more = action(
     bar,
@@ -475,7 +474,10 @@ function paint(force = false) {
       r.isolate,
     ]),
   ]);
-  if (!force && fingerprint === key) return;
+  if (!force && fingerprint === key) {
+    if (page === 'monitor') syncRunTrace();
+    return;
+  }
   fingerprint = key;
   manager.replaceChildren();
   const top = node('div', '', 'pagehead', manager);
@@ -503,7 +505,7 @@ function paint(force = false) {
     connections: 'Model API endpoints, protocols and keys for custom API agents.',
     workflows: 'Save reusable teams and instructions.',
     board: 'Open a task to inspect progress or follow up.',
-    monitor: 'Inspect turns and reported usage.',
+    monitor: 'Inspect the run trace and reported usage.',
   };
   node(
     'p',
@@ -537,6 +539,7 @@ function paint(force = false) {
     };
     board();
   } else if (page === 'monitor') {
+    renderRunTrace(manager);
     stats(manager, true);
     if (typeof renderUsagePanel === 'function') usageBoard();
     const box = node('div', '', 'box', manager);

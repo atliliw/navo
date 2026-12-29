@@ -159,6 +159,12 @@ pub struct SessionSummary {
     /// Previous turn in the same conversation.
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// Handoff purpose for a child session (`diagnose` or `repair`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    /// Candidate workspace identity shared by a candidate and its handoffs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub candidate_id: String,
     /// Session id.
     pub id: String,
     /// Original task.
@@ -412,6 +418,10 @@ impl SessionStore {
                     }),
                     reference_count: record.references.len(),
                     parent_id: record.parent_id.clone(),
+                    // Copy handoff lineage fields verbatim so the client can trace
+                    // repair and diagnose children back to their candidate.
+                    purpose: record.purpose.clone(),
+                    candidate_id: record.candidate_id.clone(),
                     lead_engine: record.lead_agent.clone(),
                     error: record.error.clone(),
                     lead_id: a.map_or_else(|| record.lead_agent.clone(), |a| a.lead.id.clone()),

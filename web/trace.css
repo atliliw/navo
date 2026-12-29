@@ -1,0 +1,1299 @@
+/* Swimlane execution trace and step inspector for the Activity page. */
+#runTrace.traceBox {
+  --trace-tile: 116px;
+  --trace-gap: 24px;
+  --trace-lane: 132px;
+  --trace-row: 94px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 18px 20px 20px;
+  overflow: hidden;
+  border: 1px solid #ffffff16;
+  border-radius: 16px;
+  background:
+    radial-gradient(ellipse 58% 170px at 88% -25%, #3d5f9e30, transparent 72%),
+    linear-gradient(150deg, #141b2c 0%, #101521 56%, #0d121e 100%);
+  box-shadow: inset 0 1px 0 #ffffff0a;
+}
+
+.traceHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+}
+
+.traceHeading {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.traceMark {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border: 1px solid #ffffff18;
+  border-radius: 11px;
+  background: linear-gradient(135deg, #273c66, #182540);
+  color: #a3c6ff;
+  box-shadow: inset 0 1px 0 #ffffff12;
+}
+
+.traceHeading h3 {
+  margin: 0;
+  color: #eef3ff;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+}
+
+.traceSub {
+  margin: 2px 0 0;
+  color: #8e9dbb;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.traceStatus {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 26px;
+  min-width: 0;
+}
+
+.traceStatusChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid #ffffff14;
+  border-radius: 999px;
+  background: #ffffff0a;
+  color: #c8d5ec;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.traceStatusChip.st-running {
+  border-color: #6ea9ff45;
+  background: #6ea9ff12;
+  color: #c3deff;
+}
+
+.traceStatusChip.st-queued {
+  border-color: #f0bd6f3d;
+  background: #f0bd6f10;
+  color: #f3d6a3;
+}
+
+.traceStatusChip.st-completed {
+  border-color: #5edcb43d;
+  background: #5edcb410;
+  color: #b9eedd;
+}
+
+.traceStatusChip.st-failed,
+.traceStatusChip.st-unavailable {
+  border-color: #ff8a9840;
+  background: #ff8a9812;
+  color: #ffc1c8;
+}
+
+.traceStatusChip.st-cancelled {
+  border-color: #94a1b938;
+  color: #c2cce0;
+}
+
+.traceStatusDot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: #71809c;
+}
+
+.traceStatusDot.st-running {
+  background: #79baff;
+  box-shadow: 0 0 0 3px #79baff24;
+  animation: tracePulse 1.4s ease-in-out infinite;
+}
+
+.traceStatusDot.st-queued {
+  background: #f0bd6f;
+  box-shadow: 0 0 0 3px #f0bd6f1f;
+}
+
+.traceStatusDot.st-completed {
+  background: #5edcb4;
+  box-shadow: 0 0 0 3px #5edcb421;
+}
+
+.traceStatusDot.st-failed {
+  background: #ff8a98;
+  box-shadow: 0 0 0 3px #ff8a9821;
+}
+
+.traceStatusDot.st-cancelled {
+  background: #94a1b9;
+}
+
+.traceStatusDot.st-loading {
+  background: #8fb3ec;
+  animation: tracePulse 1.2s ease-in-out infinite;
+}
+
+.traceStatusDot.st-unavailable {
+  background: #ff8a98;
+}
+
+.traceStatusMeta {
+  color: #8d9cb9;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.traceBar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.traceTask {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.traceBarLabel {
+  flex: none;
+  color: #8393b1;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.traceSelect {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 540px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid #ffffff17;
+  border-radius: 9px;
+  background: #0c1220;
+  color: #e2ebfb;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition:
+    border-color 0.16s,
+    background 0.16s;
+}
+
+.traceSelect:hover:not(:disabled) {
+  border-color: #ffffff2b;
+  background: #0f1728;
+}
+
+.traceSelect:focus-visible {
+  outline: 2px solid var(--sky);
+  outline-offset: 1px;
+}
+
+.traceSelect:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.traceSeg {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid #ffffff10;
+  border-radius: 10px;
+  background: #0a101c;
+}
+
+.traceSegBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #93a3c0;
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.traceSegBtn:hover:not(:disabled) {
+  background: #ffffff0d;
+  color: #dce8ff;
+}
+
+.traceSegBtn.is-chosen {
+  background: #22314f;
+  color: #ddeaff;
+  box-shadow: inset 0 0 0 1px #ffffff12;
+}
+
+.traceSegBtn:focus-visible,
+.traceNavBtn:focus-visible,
+.traceFollowStep:focus-visible,
+.traceRetry:focus-visible,
+.traceSessionChip:focus-visible {
+  outline: 2px solid var(--sky);
+  outline-offset: 1px;
+}
+
+.traceSessions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: 2px 0;
+}
+
+.traceSessions[hidden] {
+  display: none;
+}
+
+.traceSessionArrow {
+  flex: none;
+  color: #627391;
+  font-size: 11px;
+  line-height: 1;
+  user-select: none;
+}
+
+.traceSessionChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 260px;
+  padding: 5px 10px;
+  border: 1px solid #ffffff14;
+  border-radius: 999px;
+  background: #101828;
+  color: #b9c9e4;
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: pointer;
+  transition:
+    border-color 0.16s,
+    background 0.16s,
+    color 0.16s;
+}
+
+.traceSessionChip:hover {
+  border-color: #ffffff30;
+  background: #17233a;
+  color: #eef5ff;
+}
+
+.traceSessionChip.is-active {
+  border-color: #88bbff;
+  background: #1d3050;
+  color: #f2f8ff;
+  box-shadow: 0 0 0 1px #88bbff40;
+}
+
+.traceSessionChip.is-leaf {
+  border-style: solid;
+}
+
+.traceSessionChip.is-leaf .traceSessionIndex {
+  color: #e1f4ff;
+}
+
+.traceSessionIndex {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  flex: none;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #ffffff12;
+  color: #a9c2ef;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.traceSessionChip.is-active .traceSessionIndex {
+  background: #88bbff2e;
+  color: #e3f0ff;
+}
+
+.traceSessionLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.traceSessionDot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: #71809c;
+}
+
+.traceSessionDot.st-running {
+  background: #79baff;
+  box-shadow: 0 0 0 2px #79baff24;
+}
+
+.traceSessionDot.st-queued {
+  background: #f0bd6f;
+}
+
+.traceSessionDot.st-completed {
+  background: #5edcb4;
+}
+
+.traceSessionDot.st-failed {
+  background: #ff8a98;
+}
+
+.traceSessionDot.st-cancelled {
+  background: #94a1b9;
+}
+
+.traceSessionLeaf {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border: 1.5px solid #5edcb4;
+  border-radius: 50%;
+  background: #5edcb422;
+  opacity: 0.9;
+}
+
+.traceNotice {
+  padding: 8px 11px;
+  border: 1px solid #ffffff0d;
+  border-left: 3px solid #6d8ec4;
+  border-radius: 9px;
+  background: #0c1322a8;
+  color: #abb9d3;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.traceNotice.st-completed {
+  border-left-color: #5edcb4;
+  color: #b6e8d8;
+}
+
+.traceNotice.st-failed {
+  border-left-color: #ff8a98;
+  color: #ffc1c8;
+}
+
+.traceNotice.st-cancelled {
+  border-left-color: #8e9cb8;
+  color: #b5c0d6;
+}
+
+.tracePanel {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+  min-height: 86px;
+  padding: 15px 16px;
+  border: 1px dashed #ffffff17;
+  border-radius: 12px;
+  background: #0b111ea8;
+}
+
+.tracePanelCopy {
+  display: flex;
+  flex: 1 1 240px;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tracePanelCopy b {
+  color: #e8efff;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.tracePanelCopy span {
+  color: #95a4c1;
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.traceLoader {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border: 2px solid #ffffff22;
+  border-top-color: #8fb9ff;
+  border-radius: 50%;
+  animation: traceSpin 0.9s linear infinite;
+}
+
+.traceLiveDot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: #7fb8ff;
+  box-shadow: 0 0 0 3px #7fb8ff24;
+  animation: tracePulse 1.4s ease-in-out infinite;
+}
+
+.traceRetry {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 14px;
+  border: 1px solid #3d5a8c;
+  border-radius: 8px;
+  background: #243558;
+  color: #cfe2ff;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.traceRetry:hover {
+  border-color: #5478b4;
+  background: #2c426c;
+  color: #f2f7ff;
+}
+
+.traceChartWrap {
+  min-width: 0;
+}
+
+.traceScroll {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border: 1px solid #ffffff10;
+  border-radius: 12px;
+  background: #080d17;
+  outline: none;
+  scrollbar-color: #3a4c70 transparent;
+  scrollbar-width: thin;
+}
+
+.traceScroll:focus-visible {
+  outline: 2px solid var(--sky);
+  outline-offset: 1px;
+}
+
+.traceScroll::-webkit-scrollbar {
+  height: 8px;
+}
+
+.traceScroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: #334463;
+}
+
+.traceCanvas {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  min-width: 100%;
+  padding: 0 14px 12px 0;
+}
+
+.traceLinks {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.traceLink {
+  fill: none;
+  stroke: #40506e;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  opacity: 0.92;
+}
+
+.traceLink.is-handoff {
+  stroke: #c99a5c;
+  stroke-width: 1.7;
+  stroke-dasharray: 4 4;
+}
+
+.traceLink.is-failed {
+  stroke: #d66f7f;
+}
+
+.traceSessionBoundary {
+  stroke: #617aa8;
+  stroke-width: 1;
+  stroke-dasharray: 3 5;
+  opacity: 0.55;
+}
+
+.traceHeadRow {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: stretch;
+  height: 28px;
+  min-height: 28px;
+  border-bottom: 1px solid #ffffff0a;
+}
+
+.traceCorner {
+  position: sticky;
+  left: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  width: var(--trace-lane);
+  flex: none;
+  padding: 0 12px 0 14px;
+  border-right: 1px solid #ffffff0c;
+  background: #0d1320;
+  color: #7585a4;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.traceHeadTrack {
+  display: grid;
+  column-gap: var(--trace-gap);
+  align-items: center;
+  flex: none;
+}
+
+.traceCol {
+  text-align: center;
+  color: #7c8ba8;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+}
+
+.traceCol.is-session-start {
+  color: #cfe2ff;
+  font-weight: 700;
+  text-shadow: 0 0 10px #7db4ff55;
+}
+
+.traceRow {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: stretch;
+  height: var(--trace-row);
+  border-bottom: 1px solid #ffffff08;
+}
+
+.traceRow:last-child {
+  border-bottom: 0;
+}
+
+.traceLaneLabel {
+  position: sticky;
+  left: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: var(--trace-lane);
+  flex: none;
+  padding: 0 12px 0 14px;
+  border-right: 1px solid #ffffff0c;
+  background: #0f1626;
+  box-shadow: 8px 0 14px -10px #000000cc;
+}
+
+.traceLaneAccent {
+  width: 3px;
+  height: 30px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--lane-accent, #8fa3c6);
+  box-shadow: 0 0 12px var(--lane-glow, #8fa3c633);
+}
+
+.traceLaneCopy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.traceLaneName {
+  display: -webkit-box;
+  overflow: hidden;
+  color: #dbe6fa;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+
+.traceLaneCount {
+  color: #7f8fab;
+  font-size: 10.5px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.traceTrack {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  align-items: center;
+  height: var(--trace-row);
+  column-gap: var(--trace-gap);
+  flex: none;
+}
+
+.traceTile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 3px;
+  width: var(--trace-tile);
+  height: 78px;
+  padding: 7px 9px 7px 11px;
+  overflow: hidden;
+  border: 1px solid #ffffff14;
+  border-radius: 10px;
+  background: linear-gradient(165deg, #1a2439, #141b2c);
+  color: #dce7fa;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 2px 8px #00000022;
+  transition:
+    border-color 0.16s,
+    background 0.16s,
+    box-shadow 0.16s,
+    transform 0.16s;
+}
+
+.traceTile::before {
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: 0;
+  width: 2px;
+  border-radius: 999px;
+  background: var(--kind-color, #7d8fae);
+  opacity: 0.55;
+  content: '';
+}
+
+.traceTile.kind-start {
+  --kind-color: #7db4ff;
+}
+
+.traceTile.kind-turn {
+  --kind-color: #9a8cff;
+}
+
+.traceTile.kind-message {
+  --kind-color: #5fd3c4;
+}
+
+.traceTile.kind-check {
+  --kind-color: #f0b36b;
+}
+
+.traceTile.kind-end {
+  --kind-color: #5ed6a8;
+}
+
+.traceTile.kind-error {
+  --kind-color: #ff8796;
+}
+
+.traceTile.kind-queue {
+  --kind-color: #e8c06a;
+}
+
+.traceTile.kind-handoff,
+.traceTile.is-handoff-node {
+  --kind-color: #f0b36b;
+  border-color: #d3a15f66;
+  background: linear-gradient(165deg, #2b2418, #1c1712);
+}
+
+.traceTile.is-handoff-node::before {
+  background: #f0b36b;
+  opacity: 1;
+}
+
+.traceTile.is-session-start {
+  border-color: #7db4ff66;
+  background: linear-gradient(165deg, #1d2c49, #142039);
+  box-shadow:
+    0 0 0 1px #7db4ff2e,
+    0 2px 10px #0f234526;
+}
+
+.traceTile.is-session-start::before {
+  width: 3px;
+  background: #7db4ff;
+  opacity: 1;
+}
+
+.traceTile:hover {
+  border-color: #ffffff30;
+  background: linear-gradient(165deg, #202d48, #182137);
+  color: #ffffff;
+  transform: translateY(-1px);
+}
+
+.traceTile.kind-handoff:hover,
+.traceTile.is-handoff-node:hover {
+  border-color: #edc27f88;
+  background: linear-gradient(165deg, #352b1b, #221b13);
+}
+
+.traceTile.is-session-start:hover {
+  border-color: #9bc6ff99;
+  background: linear-gradient(165deg, #243658, #192744);
+}
+
+.traceTile.is-selected {
+  border-color: #88bbff;
+  background: linear-gradient(165deg, #223556, #182740);
+  box-shadow:
+    0 0 0 1px #88bbff66,
+    0 6px 18px #1d3a662e;
+}
+
+.traceTile.is-selected::before {
+  opacity: 1;
+}
+
+.traceTile.is-session-start.is-selected,
+.traceTile.is-handoff-node.is-selected {
+  border-color: #88bbff;
+  background: linear-gradient(165deg, #223556, #182740);
+}
+
+.traceTile.is-live {
+  border-color: #6ea9ff77;
+  box-shadow:
+    0 0 0 1px #6ea9ff33,
+    0 0 16px #3d7bdb26;
+}
+
+.traceTile.is-failed {
+  border-color: #ff8a9855;
+  background: linear-gradient(165deg, #2b1f2b, #1d1824);
+}
+
+.traceTile.is-failed.is-selected {
+  border-color: #ff9aa6;
+  box-shadow:
+    0 0 0 1px #ff9aa666,
+    0 6px 18px #5e26302e;
+}
+
+.traceTile:focus-visible {
+  outline: 2px solid #9cc5ff;
+  outline-offset: 2px;
+}
+
+.traceTileTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  min-width: 0;
+  min-height: 14px;
+}
+
+.traceTileTurn {
+  flex: none;
+  padding: 1px 5px;
+  border: 1px solid #ffffff10;
+  border-radius: 5px;
+  background: #ffffff0d;
+  color: #a9c2ef;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  line-height: 1.35;
+}
+
+.traceTileSession {
+  flex: none;
+  padding: 1px 5px;
+  border: 1px solid #7db4ff66;
+  border-radius: 5px;
+  background: #7db4ff1f;
+  color: #c7e1ff;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  line-height: 1.35;
+}
+
+.traceTileHandoff {
+  flex: none;
+  color: #f5d29c;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.traceKindDot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--kind-color, #7d8fae);
+  opacity: 0.85;
+}
+
+.traceTileMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  color: #93a6c7;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.traceTileMeta.is-failed {
+  color: #ff9daa;
+  font-weight: 600;
+}
+
+.traceTileMeta.is-live {
+  color: #8ec3ff;
+  font-weight: 600;
+}
+
+.traceTileMeta .traceLiveDot {
+  width: 6px;
+  height: 6px;
+  box-shadow: 0 0 0 2px #7fb8ff22;
+}
+
+.traceTileAction {
+  display: -webkit-box;
+  overflow: hidden;
+  color: #dce7fa;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.traceTile:hover .traceTileAction,
+.traceTile.is-selected .traceTileAction {
+  color: #f4f8ff;
+}
+
+.traceTilePreview {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  color: #9bacc9;
+  font-size: 10.5px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.traceTilePreview:empty {
+  display: none;
+}
+
+.traceTile:hover .traceTilePreview,
+.traceTile.is-selected .traceTilePreview {
+  color: #c4d4f0;
+}
+
+.traceInspector {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  padding: 11px 12px 12px;
+  border: 1px solid #ffffff12;
+  border-radius: 12px;
+  background: #0b111ea8;
+}
+
+.traceInspectBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+}
+
+.traceInspectNav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.traceNavBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid #ffffff14;
+  border-radius: 8px;
+  background: #131c2f;
+  color: #b9c9e4;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.traceNavBtn:hover:not(:disabled) {
+  border-color: #ffffff26;
+  background: #1b2842;
+  color: #ffffff;
+}
+
+.traceNavBtn:disabled {
+  opacity: 0.35;
+}
+
+.traceStepCount {
+  min-width: 92px;
+  color: #a5b4cf;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.traceFollowStep {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 10px;
+  border: 1px solid #ffffff12;
+  border-radius: 8px;
+  background: #101828;
+  color: #9ab5df;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.traceFollowStep:hover {
+  border-color: #ffffff24;
+  color: #d6e7ff;
+}
+
+.traceFollowStep.is-chosen {
+  border-color: #3d5d92;
+  background: #213255;
+  color: #dbeaff;
+}
+
+.traceInspectMeta {
+  display: flex;
+  align-items: center;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.traceMetaChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 3px 9px;
+  border: 1px solid #ffffff0d;
+  border-radius: 7px;
+  background: #ffffff08;
+  color: #dbe6fa;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.traceMetaLabel {
+  flex: none;
+  color: #7e8fac;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.traceMetaValue {
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.traceAgentDot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: #8fa3c6;
+}
+
+.traceSessionMeta {
+  border-color: #7db4ff33;
+  background: #7db4ff0f;
+}
+
+.traceSessionMeta .traceMetaValue {
+  color: #d6e8ff;
+}
+
+.traceStateChip.kind-start {
+  border-color: #7db4ff3d;
+  color: #cfe4ff;
+}
+
+.traceStateChip.kind-turn {
+  border-color: #9a8cff3d;
+  color: #ddd9ff;
+}
+
+.traceStateChip.kind-message {
+  border-color: #5fd3c43d;
+  color: #c8f1eb;
+}
+
+.traceStateChip.kind-check {
+  border-color: #f0b36b3d;
+  color: #f5ddbd;
+}
+
+.traceStateChip.kind-end {
+  border-color: #5ed6a83d;
+  color: #c4f0df;
+}
+
+.traceStateChip.kind-error,
+.traceStateChip.is-failed {
+  border-color: #ff87964a;
+  background: #ff879612;
+  color: #ffc1c8;
+}
+
+.traceStateChip.kind-queue {
+  border-color: #e8c06a3d;
+  color: #f3e2b7;
+}
+
+.traceStateChip.is-live {
+  border-color: #6ea9ff66;
+  background: #6ea9ff12;
+  color: #cbe4ff;
+}
+
+.traceTargetLine {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px;
+  border: 1px solid #c89b5e2e;
+  border-radius: 8px;
+  background: #2b221433;
+  color: #e8c48f;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.traceDetail {
+  max-height: 200px;
+  margin: 0;
+  padding: 10px 11px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid #ffffff0c;
+  border-radius: 9px;
+  background: #080d17;
+  color: #c7d4ea;
+  font:
+    12px/1.6 'Cascadia Mono',
+    Consolas,
+    'Courier New',
+    monospace;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  scrollbar-color: #334463 transparent;
+  scrollbar-width: thin;
+}
+
+.traceDetail:focus-visible {
+  outline: 2px solid var(--sky);
+  outline-offset: 1px;
+}
+
+.traceDetail.is-empty {
+  color: #7f8ea9;
+  font-family: 'Segoe UI', sans-serif;
+  font-style: italic;
+}
+
+@keyframes tracePulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes traceSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Compact columns keep a typical seven-step, two-agent run visible at once. */
+@media (min-width: 901px) and (max-width: 1480px) {
+  #runTrace.traceBox {
+    --trace-tile: 92px;
+    --trace-gap: 17px;
+    --trace-lane: 112px;
+  }
+
+  .traceTile {
+    padding-inline: 7px;
+  }
+}
+
+@media (max-width: 900px) {
+  #runTrace.traceBox {
+    --trace-tile: 108px;
+    --trace-gap: 20px;
+    --trace-lane: 116px;
+    padding: 15px 14px 16px;
+  }
+
+  .traceLaneName {
+    font-size: 11.5px;
+  }
+
+  .traceSelect {
+    max-width: none;
+  }
+}
+
+@media (max-width: 640px) {
+  #runTrace.traceBox {
+    --trace-tile: 104px;
+    --trace-gap: 18px;
+    --trace-lane: 96px;
+    --trace-row: 90px;
+  }
+
+  .traceHead {
+    align-items: flex-start;
+  }
+
+  .traceStatus {
+    justify-content: flex-start;
+  }
+
+  .traceTask {
+    flex-basis: 100%;
+  }
+
+  .traceSeg {
+    width: 100%;
+  }
+
+  .traceSegBtn {
+    flex: 1;
+  }
+
+  .traceInspectNav {
+    flex: 1;
+  }
+
+  .traceStepCount {
+    flex: 1;
+  }
+
+  .traceSessionChip {
+    max-width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .traceStatusDot,
+  .traceLiveDot,
+  .traceLoader {
+    animation: none !important;
+  }
+
+  .traceTile,
+  .traceSelect,
+  .traceSegBtn,
+  .traceSessionChip {
+    transition: none !important;
+  }
+
+  .traceTile:hover {
+    transform: none;
+  }
+}

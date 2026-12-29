@@ -369,6 +369,13 @@ pub(super) fn complete_output(
     stop_reason: Option<String>,
 ) -> Result<Completion> {
     if text.trim().is_empty() {
+        // Distinguish a model that exhausted its output allowance before
+        // producing visible text from an unexplained empty reply.
+        if matches!(stop_reason.as_deref(), Some("max_tokens" | "length")) {
+            bail!(
+                "The model reached its output limit before returning any text; select another model or shorten the task."
+            );
+        }
         bail!("Provider returned an empty response");
     }
     Ok(Completion {
