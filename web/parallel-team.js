@@ -707,6 +707,8 @@
       if (codingNote) codingNote.hidden = !parallelCoding;
       const scopeNotice = el('parallelScopeNotice');
       if (scopeNotice) scopeNotice.hidden = !parallelCoding;
+      const budgetBox = el('parallelBudget');
+      if (budgetBox) budgetBox.hidden = !(parallelActive && parallelCoding);
       if (!parallelActive) {
         const issueBox = el('parallelIssue');
         if (issueBox) {
@@ -728,7 +730,13 @@
       renderParallelCount();
       renderParallelIssue();
       renderParallelNotice();
-      if (parallelCoding) autoSelectParallelSuite();
+      if (parallelCoding) {
+        // Keep the shared budget editor aligned with the canonical preflight
+        // fields and locked only while the composer cannot be edited.
+        if (typeof syncParallelBudget === 'function')
+          syncParallelBudget({ locked: composerLocked() });
+        autoSelectParallelSuite();
+      }
     } finally {
       uiSyncing = false;
     }

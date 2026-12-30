@@ -422,6 +422,69 @@ fn digest_tracks_prompt_content() {
 }
 
 #[test]
+fn rust_cancellation_token_source_is_not_flagged_as_credentials() {
+    let source = concat!(
+        "pub struct CancellationToken;\n",
+        "pub struct RunnableConfig {\n",
+        "    pub cancellation_token: Option<CancellationToken>,\n",
+        "    token: String,\n",
+        "}\n",
+        "pub fn with_cancellation_token(mut self, token: CancellationToken) -> Self {\n",
+        "    let token = CancellationToken::new();\n",
+        "    self.cancellation_token = Some(token);\n",
+        "    self.cancellation_token = other.cancellation_token;\n",
+        "    let mut saw_token = false;\n",
+        "    saw_token = true;\n",
+        "    token: &str\n",
+        "    token: token.to_string(),\n",
+        "}\n",
+    );
+    // The conservative detector still flags the raw text, so the Rust-only
+    // benign-syntax mask is what allows this source file through.
+    assert!(contains_credentials(source));
+    assert!(!contains_credentials_in_file(
+        "crates/lc-core/src/runnables/config.rs",
+        source
+    ));
+    // Non-Rust paths keep the existing conservative behavior.
+    assert!(contains_credentials_in_file("crates/config.rs.txt", source));
+}
+
+#[test]
+fn rust_cancellation_token_masking_keeps_real_credentials_rejected() {
+    let samples = [
+        "let token = \"literal-secret\";\n",
+        "let token = Some(\"secret-in-some\");\n",
+        "let token = r#\"raw-secret\"#;\n",
+        "let token = Some(hunter2);\n",
+        "let token = hunter2;\n",
+        "token: String, api_key = \"realkey123\";\n",
+        "let token = CancellationToken::new();\nlet password = \"hunter2\";\n",
+        "let token = CancellationToken::new();\nauthorization: Bearer abcdefghijklmnop\n",
+        "let token = CancellationToken::new();\nlet token = env::var(\"API_KEY\");\n",
+        "let token = CancellationToken::new();\nlet refresh_token = \"refresh-value\";\n",
+        "let token = CancellationToken::new();\nlet api_key = \"value\";\n",
+        "let token = CancellationToken::new();\nlet token = key;\n",
+        "token: key\n",
+        "let token = CancellationToken::new();\nlet token = Password::new();\n",
+        "let token = CancellationToken::new();\nlet token = foo.bar(\"secret\");\n",
+        // Credential names other than the exact allow-listed identifiers stay
+        // blocked even with the same benign right-hand shapes and no quotes.
+        "let auth_token = CancellationToken::new();\n",
+        "password: String,\n",
+        "auth_token: &str\n",
+        "let password = false;\n",
+        "let my_saw_token = false;\n",
+    ];
+    for sample in samples {
+        assert!(
+            contains_credentials_in_file("crates/lc-core/src/runnables/config.rs", sample),
+            "credentials were masked in: {sample}"
+        );
+    }
+}
+
+#[test]
 fn api_repair_prompt_describes_structured_patch_without_worktree_access() {
     let events = events();
     let files = vec![file(

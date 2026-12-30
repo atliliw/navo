@@ -11,12 +11,17 @@ pub(super) const VERSION: &str = "2023-06-01";
 /// Required `max_tokens` value; responses are bounded by the request timeout
 /// and response size limits as well.
 const DEFAULT_MAX_TOKENS: u64 = 4096;
+/// Larger output ceiling used only for project-scope coding generation
+/// (worker edit patches, lead planning, integration review and conflict
+/// resolution), which can be too large to fit in the default output allowance.
+pub(super) const EXTENDED_MAX_TOKENS: u64 = 16384;
 
 /// Build the JSON request body for `/messages`.
 pub(super) fn build_body(spec: &RequestSpec<'_>) -> Value {
+    let max_tokens = spec.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
     let mut body = json!({
         "model": spec.model,
-        "max_tokens": DEFAULT_MAX_TOKENS,
+        "max_tokens": max_tokens,
         "messages": [{"role": "user", "content": spec.prompt}],
         "stream": spec.stream,
     });

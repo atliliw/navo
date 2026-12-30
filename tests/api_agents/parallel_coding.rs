@@ -1081,9 +1081,62 @@ const PROJECT_W1_TASK: &str = "Update the shipping fee boundary";
 const PROJECT_W2_TASK: &str = "Update the cart total helper and add a label module";
 const PROJECT_NEW_PATH: &str = "extra.js";
 const PROJECT_NEW_CONTENT: &str = "exports.label = 'created';\n";
-/// Number of generated source files the lead must open to prove that project
-/// exploration is not capped at the manual selection limit of 16 files.
-const PROJECT_FIXTURE_COUNT: usize = 20;
+/// Number of generated source files in the project fixture. The lead opens
+/// every fixture so project exploration exceeds the manual selection limits.
+const PROJECT_FIXTURE_COUNT: usize = 64;
+/// Number of single-window open actions the lead issues after its search.
+/// These open shipping.js, cart.js and fixtures 1 through 23.
+const PROJECT_SINGLE_OPEN_COUNT: usize = 25;
+/// Number of generated fixtures opened by those single-window actions.
+const PROJECT_SINGLE_FIXTURE_COUNT: usize = PROJECT_SINGLE_OPEN_COUNT - 2;
+/// First generated fixture opened by the lead's first batched open action.
+const PROJECT_FIRST_BATCH_START: usize = PROJECT_SINGLE_FIXTURE_COUNT + 1;
+/// Last generated fixture opened by the lead's first batched open action.
+const PROJECT_FIRST_BATCH_END: usize = 44;
+/// First generated fixture opened by the lead's second batched open action.
+const PROJECT_SECOND_BATCH_START: usize = PROJECT_FIRST_BATCH_END + 1;
+
+/// Extract the cumulative opened paths listed in a captured lead chat prompt.
+///
+/// The lead uses the OpenAI chat protocol, so the full exploration prompt is
+/// carried in the string message contents. The opened-window summary is a
+/// compact bullet list of `- <path>: ...` entries.
+fn lead_prompt_opened_paths(request: &Captured) -> Vec<String> {
+    let prompt = request.body["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(|message| message["content"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let (_, after_header) = prompt
+        .split_once("Opened file windows so far")
+        .expect("lead selection prompt must include the opened-window summary");
+    let (summary, _) = after_header
+        .split_once("\nRespond with the next single JSON action object only.")
+        .expect("lead selection prompt must include the next-action instruction");
+    summary
+        .lines()
+        .filter_map(|line| {
+            let entry = line.strip_prefix("- ")?;
+            if entry.contains(" other opened path(s) omitted") {
+                return None;
+            }
+            let (path, _) = entry.split_once(':')?;
+            Some(path.to_owned())
+        })
+        .collect()
+}
+
+/// Every path opened by the lead in request order.
+fn project_lead_opened_paths() -> Vec<String> {
+    let mut paths = vec!["shipping.js".to_owned(), "cart.js".to_owned()];
+    paths.extend((1..=PROJECT_FIXTURE_COUNT).map(project_fixture_path));
+    paths
+}
 
 fn project_fixture_path(index: usize) -> String {
     format!("fixtures/generated_{index:02}.js")
@@ -1148,24 +1201,43 @@ impl ProjectCodingProviderState {
 
 /// Iterative explore actions returned by the lead mock.
 ///
-/// The lead searches, opens the two approved files plus ten generated fixture
-/// files per open action (20 distinct generated files total), then finishes
-/// with the two legacy read paths.
+/// The lead searches, opens 25 distinct files one at a time (more than the
+/// former 24-round cap), opens the remaining generated fixtures in two
+/// distinct batch actions (more than 32 distinct batched files), then finishes
+/// with every opened path (more than 32 selected files). Every action differs
+/// from all earlier actions so the deterministic run is never considered
+/// stalled.
 fn project_lead_explore_response(turn: usize) -> String {
-    match turn {
-        1 => json!({"search": "exports"}).to_string(),
-        2 => {
-            let mut ranges = vec![open_range("shipping.js", 1, 5)];
-            ranges.extend((1..=10).map(|index| open_range(&project_fixture_path(index), 1, 1)));
-            json!({"open": ranges}).to_string()
-        }
-        3 => {
-            let mut ranges = vec![open_range("cart.js", 1, 5)];
-            ranges.extend((11..=20).map(|index| open_range(&project_fixture_path(index), 1, 1)));
-            json!({"open": ranges}).to_string()
-        }
-        _ => json!({"finish": ["shipping.js", "cart.js"]}).to_string(),
+    let single_start = 2;
+    let batch_start_turn = single_start + PROJECT_SINGLE_OPEN_COUNT;
+    let second_batch_turn = batch_start_turn + 1;
+    let finish_turn = second_batch_turn + 1;
+    if turn == 1 {
+        return json!({"search": "exports"}).to_string();
     }
+    if turn >= single_start && turn < batch_start_turn {
+        let index = turn - single_start;
+        let path = match index {
+            0 => "shipping.js".to_owned(),
+            1 => "cart.js".to_owned(),
+            other => project_fixture_path(other - 1),
+        };
+        return json!({"open": [open_range(&path, 1, 1)]}).to_string();
+    }
+    if turn == batch_start_turn {
+        let ranges: Vec<Value> = (PROJECT_FIRST_BATCH_START..=PROJECT_FIRST_BATCH_END)
+            .map(|index| open_range(&project_fixture_path(index), 1, 1))
+            .collect();
+        return json!({"open": ranges}).to_string();
+    }
+    if turn == second_batch_turn {
+        let ranges: Vec<Value> = (PROJECT_SECOND_BATCH_START..=PROJECT_FIXTURE_COUNT)
+            .map(|index| open_range(&project_fixture_path(index), 1, 1))
+            .collect();
+        return json!({"open": ranges}).to_string();
+    }
+    debug_assert!(turn == finish_turn);
+    json!({"finish": project_lead_opened_paths()}).to_string()
 }
 
 /// Iterative explore actions returned by a worker mock.
@@ -1322,7 +1394,9 @@ impl ProjectCodingFixture {
     }
 
     /// Project-scope parallel coding request without digest-pinned api_files.
-    fn session_request(&self, task: &str) -> Value {
+    /// The call limit covers the lead's iterative exploration, planning and
+    /// review calls plus both workers' selection and patch calls.
+    fn session_request(&self, task: &str, max_agent_calls: u32) -> Value {
         json!({
             "task": task,
             "profile_id": "lead",
@@ -1334,7 +1408,7 @@ impl ProjectCodingFixture {
             "isolate": true,
             "project_scope": true,
             "connection_revisions": self.revisions(),
-            "limits": {"max_agent_calls": 20}
+            "limits": {"max_agent_calls": max_agent_calls}
         })
     }
 }
@@ -1450,10 +1524,16 @@ async fn setup_project_coding_fixture(client: &Client, label: &str) -> ProjectCo
 async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies_undoes() {
     let client = Client::new();
     let fixture = setup_project_coding_fixture(&client, "project-scope").await;
+    // Lead rounds: one search, 25 single opens, two batched opens, one finish.
+    let expected_lead_select_calls = 1 + PROJECT_SINGLE_OPEN_COUNT + 2 + 1;
+    // The lead also plans and runs the integration review.
+    let expected_lead_calls = expected_lead_select_calls + 2;
+    // Each worker issues search, open, finish and one patch call.
+    let expected_total_calls = expected_lead_calls + 4 * 2;
     let (status, created) = post_json(
         &client,
         format!("{}/api/sessions", fixture.base),
-        fixture.session_request(PROJECT_TASK),
+        fixture.session_request(PROJECT_TASK, 60),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -1579,8 +1659,8 @@ async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies
         .collect();
     assert_eq!(
         lead_selects.len(),
-        4,
-        "lead must search, open in two actions, then finish: {lead_requests:?}"
+        expected_lead_select_calls,
+        "lead must search, open every window singly and in batches, then finish: {lead_requests:?}"
     );
     let lead_select = lead_selects[0];
     assert!(
@@ -1606,19 +1686,21 @@ async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies
         "manifest must not expose secret contents: {}",
         lead_select.raw
     );
-    // Every open result is fed back to the next selection prompt. The second
-    // open includes the 20th generated fixture, proving reads beyond 16 files.
+    // Exploration observations accumulate across every single and batched
+    // open, so the final selection prompt before finish sees the first and the
+    // last generated fixture contents even beyond the former 24-round cap.
+    let last_lead_select = lead_selects[lead_selects.len() - 1];
     assert!(
-        lead_selects[2].raw.contains(&project_fixture_marker(1)),
-        "follow-up prompt must include the first opened fixture contents: {}",
-        lead_selects[2].raw
+        last_lead_select.raw.contains(&project_fixture_marker(1)),
+        "final selection prompt must include the first opened fixture contents: {}",
+        last_lead_select.raw
     );
     assert!(
-        lead_selects[3]
+        last_lead_select
             .raw
             .contains(&project_fixture_marker(PROJECT_FIXTURE_COUNT)),
-        "follow-up prompt must include the 20th opened fixture contents: {}",
-        lead_selects[3].raw
+        "final selection prompt must include the last opened fixture contents: {}",
+        last_lead_select.raw
     );
     assert!(
         lead_requests.iter().any(|request| {
@@ -1777,11 +1859,23 @@ async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies
             })
             .count()
     };
-    assert_eq!(selection_calls(LEAD_MODEL), 4);
+    assert_eq!(
+        selection_calls(LEAD_MODEL),
+        expected_lead_select_calls,
+        "every lead exploration round must be a real provider request"
+    );
     assert_eq!(selection_calls(W1_MODEL), 3);
     assert_eq!(selection_calls(W2_MODEL), 3);
-    assert_eq!(lead_requests.len(), 6, "lead explore, plan and review");
-    assert_eq!(requests.len(), 14, "fourteen metered provider calls");
+    assert_eq!(
+        lead_requests.len(),
+        expected_lead_calls,
+        "lead exploration, plan and review"
+    );
+    assert_eq!(
+        requests.len(),
+        expected_total_calls,
+        "every metered provider call is counted"
+    );
 
     // Explore progress is recorded as repeated completed Parallel records on
     // the participant's selection turn; other phases keep unique turns.
@@ -1818,7 +1912,30 @@ async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies
     // to the actual single-line files) and each worker's search, open, finish.
     let count_phase =
         |phase: &str| -> usize { steps.iter().filter(|step| step.phase == phase).count() };
-    assert_eq!(count_phase("explore"), 30, "{steps:?}");
+    let expected_lead_opens = project_lead_opened_paths();
+    let expected_lead_explore_steps = 1 + expected_lead_opens.len() + 1;
+    assert!(
+        expected_lead_opens.len() > 32,
+        "lead must open more than 32 distinct files"
+    );
+    let distinct_lead_opens: HashSet<&String> = expected_lead_opens.iter().collect();
+    assert_eq!(
+        distinct_lead_opens.len(),
+        expected_lead_opens.len(),
+        "every expected lead open must be distinct"
+    );
+    let batch_opened: HashSet<String> = (PROJECT_FIRST_BATCH_START..=PROJECT_FIXTURE_COUNT)
+        .map(project_fixture_path)
+        .collect();
+    assert!(
+        batch_opened.len() > 32,
+        "batched open actions must cover more than 32 distinct files"
+    );
+    assert_eq!(
+        count_phase("explore"),
+        expected_lead_explore_steps + 2 * 3,
+        "{steps:?}"
+    );
     assert_eq!(count_phase("plan"), 1, "{steps:?}");
     assert_eq!(count_phase("worker"), 2, "{steps:?}");
     assert_eq!(count_phase("merge"), 3, "{steps:?}");
@@ -1830,15 +1947,61 @@ async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies
         .filter(|step| step.phase == "explore" && step.agent == "lead")
         .collect();
     lead_explore.sort_by_key(|step| step.turn);
-    // Lead opens shipping.js with fixtures 1-10, then cart.js with fixtures
-    // 11-20; each window is one explore step in request order.
-    let mut expected_lead_opens: Vec<String> = vec!["shipping.js".to_string()];
-    expected_lead_opens.extend((1..=10).map(project_fixture_path));
-    expected_lead_opens.push("cart.js".to_string());
-    expected_lead_opens.extend((11..=20).map(project_fixture_path));
+    // Explore progress steps on the single selection turn share one turn id,
+    // so measure iterative rounds from the actual lead provider request
+    // sequence instead. Every prompt must show the cumulative distinct paths
+    // opened by the preceding actions.
+    let lead_opened_snapshots: Vec<Vec<String>> = lead_selects
+        .iter()
+        .map(|request| lead_prompt_opened_paths(request))
+        .collect();
+    assert!(
+        lead_opened_snapshots.len() == expected_lead_select_calls
+            && lead_opened_snapshots[0].is_empty()
+            && lead_opened_snapshots[1].is_empty(),
+        "initial search prompts must not list opened paths: {lead_opened_snapshots:?}"
+    );
+    let mut single_open_rounds = 0usize;
+    let mut previous_opened: &[String] = &[];
+    for (index, snapshot) in lead_opened_snapshots
+        .iter()
+        .enumerate()
+        .skip(2)
+        .take(PROJECT_SINGLE_OPEN_COUNT)
+    {
+        let opened = index - 1;
+        assert_eq!(
+            snapshot.as_slice(),
+            &expected_lead_opens[..opened],
+            "lead prompt after single open {opened} must show cumulative opened paths"
+        );
+        if snapshot.len() == previous_opened.len().saturating_add(1)
+            && snapshot.starts_with(previous_opened)
+        {
+            single_open_rounds += 1;
+        }
+        previous_opened = snapshot.as_slice();
+    }
+    assert!(
+        single_open_rounds > 24,
+        "lead must exceed 24 distinct single-window exploration rounds in provider prompts: {lead_opened_snapshots:?}"
+    );
+    assert_eq!(
+        lead_opened_snapshots[PROJECT_SINGLE_OPEN_COUNT + 2].as_slice(),
+        &expected_lead_opens[..2 + PROJECT_FIRST_BATCH_END],
+        "first batched open prompt must list cumulative single and batched paths"
+    );
+    assert_eq!(
+        lead_opened_snapshots[PROJECT_SINGLE_OPEN_COUNT + 3].as_slice(),
+        expected_lead_opens.as_slice(),
+        "second batched open prompt must list every opened path"
+    );
+    // Lead opens shipping.js, cart.js and fixtures 1-23 one at a time, then
+    // fixtures 24-44 and 45-64 in two batch actions; each window is one explore
+    // step in request order.
     assert_eq!(
         lead_explore.len(),
-        expected_lead_opens.len() + 2,
+        expected_lead_explore_steps,
         "lead must search, open every window, then finish: {steps:?}"
     );
     for step in &lead_explore {
@@ -1869,8 +2032,8 @@ async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies
     }
     let lead_finish = lead_explore[expected_lead_opens.len() + 1];
     assert!(
-        finish_explore_task(&lead_finish.task, 2),
-        "{:?}",
+        finish_explore_task(&lead_finish.task, expected_lead_opens.len()),
+        "lead must finish with more than 32 selected files: {:?}",
         lead_finish
     );
 
@@ -1946,10 +2109,18 @@ async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies
             .entry(call["profile_id"].as_str().unwrap_or_default())
             .or_default() += 1;
     }
-    assert_eq!(by_profile.get("lead"), Some(&6), "{usage}");
+    assert_eq!(
+        by_profile.get("lead"),
+        Some(&expected_lead_calls),
+        "{usage}"
+    );
     assert_eq!(by_profile.get("w1"), Some(&4), "{usage}");
     assert_eq!(by_profile.get("w2"), Some(&4), "{usage}");
-    assert_eq!(done["budget"]["calls"].as_u64(), Some(14), "{done}");
+    assert_eq!(
+        done["budget"]["calls"].as_u64(),
+        Some(expected_total_calls as u64),
+        "{done}"
+    );
     for request in requests.iter() {
         assert!(
             !request.raw.contains(".env"),
@@ -1962,4 +2133,128 @@ async fn parallel_coding_project_scope_discovers_reads_edits_creates_and_applies
             request.raw
         );
     }
+}
+
+#[tokio::test]
+async fn parallel_coding_project_scope_stops_at_call_limit_before_writes() {
+    let client = Client::new();
+    let fixture = setup_project_coding_fixture(&client, "project-budget").await;
+    let call_limit: u32 = 3;
+    let (status, created) = post_json(
+        &client,
+        format!("{}/api/sessions", fixture.base),
+        fixture.session_request(PROJECT_TASK, call_limit),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session_id = created["id"].as_str().expect("session id").to_owned();
+    let done = wait_session(&client, &fixture.base, &session_id).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(
+        done["output"].is_null(),
+        "budget stop must not fabricate output: {done}"
+    );
+    let error = done["error"].as_str().unwrap_or_default().to_lowercase();
+    assert!(
+        error.contains("call limit") || error.contains("limit reached"),
+        "error should explain the call limit stop: {done}"
+    );
+    assert_eq!(
+        done["budget"]["limits"]["max_agent_calls"].as_u64(),
+        Some(call_limit as u64),
+        "{done}"
+    );
+    assert_eq!(
+        done["budget"]["calls"].as_u64(),
+        Some(call_limit as u64),
+        "{done}"
+    );
+    assert_eq!(
+        done["budget"]["stop_reason"].as_str(),
+        Some("max_agent_calls"),
+        "{done}"
+    );
+
+    // The provider stopped during lead exploration: no plan and no worker
+    // selection or patch call was made after the budget was exhausted.
+    let requests = fixture.provider.snapshot();
+    assert_eq!(requests.len(), call_limit as usize, "{requests:?}");
+    assert!(
+        requests.iter().all(|request| {
+            request.body["model"].as_str() == Some(LEAD_MODEL)
+                && request.raw.contains("selecting project files")
+        }),
+        "only lead exploration calls may run before the limit: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.raw.contains("Workers to assign")),
+        "planning must not start after the exploration budget is exhausted: {requests:?}"
+    );
+
+    // The project root and secret file stay byte-for-byte unchanged and no
+    // worker edit or created file reaches the candidate or the root.
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("shipping.js")).unwrap(),
+        SHIPPING_SOURCE
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("cart.js")).unwrap(),
+        CODING_CART_SOURCE
+    );
+    assert!(
+        !fixture.workspace.join(PROJECT_NEW_PATH).exists(),
+        "budget stop must not create files"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join(".env")).unwrap(),
+        CODING_FILE_SECRET
+    );
+    let (status, changes) = get_json(
+        &client,
+        format!("{}/api/sessions/{}/changes", fixture.base, session_id),
+    )
+    .await;
+    if status == StatusCode::OK {
+        assert_ne!(changes["status"], "review_ready", "{changes}");
+        assert_ne!(changes["status"], "applied", "{changes}");
+    }
+
+    // Explore progress records the completed actions before the stop on the
+    // lead's single selection turn; no later parallel phase ran.
+    let events = done["events"].as_array().expect("session events");
+    let created_at_ms = done["created_at_ms"].as_u64().expect("created_at_ms");
+    let updated_at_ms = done["updated_at_ms"].as_u64().expect("updated_at_ms");
+    let steps = coding_steps(events, created_at_ms, updated_at_ms);
+    assert_eq!(
+        steps.len(),
+        call_limit as usize,
+        "each completed explore round is one progress step: {steps:?}"
+    );
+    assert!(
+        steps.iter().all(|step| {
+            step.phase == "explore" && step.agent == "lead" && step.name == "Project Lead"
+        }),
+        "budget stop must stay in lead exploration: {steps:?}"
+    );
+    assert!(is_search_explore_task(&steps[0].task), "{:?}", steps[0]);
+    assert!(
+        open_explore_task(&steps[1].task, "shipping.js", 1, 1),
+        "{:?}",
+        steps[1]
+    );
+    assert!(
+        open_explore_task(&steps[2].task, "cart.js", 1, 1),
+        "{:?}",
+        steps[2]
+    );
+    assert!(
+        events.iter().all(|event| event["type"] != "finished"),
+        "budget-stopped run must not emit Finished: {done}"
+    );
+    assert!(
+        events.iter().any(|event| event["type"] == "failed"),
+        "{done}"
+    );
 }

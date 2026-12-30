@@ -9,24 +9,29 @@
 //! collisions or prefix collisions, no existing file in the worker tree or
 //! candidate workspace, and no Git-ignored path on the candidate. The whole
 //! batch is validated before any write and partial writes are cleaned up.
+//! Project working sets have no aggregate file-count or byte cap; response
+//! size and per-file size, UTF-8, credential and path protections remain.
 //!
 //! Final merged results are applied once to the candidate. New files are
-//! designated by an empty SHA-256 digest and empty base content.
+//! designated by an empty SHA-256 digest and empty base content; changed
+//! existing files are replaced atomically directly so large merged working
+//! sets do not pass through the model response size limit.
 
 mod policy;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::delivery::api_patch::{self, ApprovedFile};
-use crate::delivery::context::contains_credentials;
+use crate::delivery::context::contains_credentials_in_file;
 use crate::workspace::{is_link_metadata, sha256_hex};
 
 pub(super) use policy::is_safe_source_path;
@@ -42,10 +47,6 @@ const MAX_SUMMARY_BYTES: usize = 16 * 1024;
 const MAX_BEFORE_BYTES: usize = 256 * 1024;
 /// Maximum size of one existing or newly created text file.
 const MAX_FILE_BYTES: usize = 1024 * 1024;
-/// Maximum number of new files accepted in one batch.
-const MAX_NEW_FILES: usize = 32;
-/// Maximum combined size of all new files in one batch.
-const MAX_TOTAL_NEW_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct WorkerAnswer {
@@ -247,9 +248,10 @@ pub(super) fn apply_final(
     validate_new_path_set(candidate, None, &existing_paths, &new_creates)?;
 
     // Verify every existing approved file still matches the candidate before
-    // touching the workspace.
+    // touching the workspace. Project working sets may exceed manual approval
+    // aggregate limits, so per-file approval is used here.
     if !existing_bases.is_empty() {
-        let current = api_patch::approve(candidate, &existing_paths).map_err(|err| {
+        let current = api_patch::approve_project(candidate, &existing_paths).map_err(|err| {
             anyhow!("Cannot validate approved files in candidate workspace: {err:#}")
         })?;
         if current.len() != existing_bases.len() {
@@ -268,37 +270,25 @@ pub(super) fn apply_final(
         }
     }
 
-    let mut changed_edits: Vec<serde_json::Value> = Vec::new();
-    let mut changed_empty_indices: Vec<usize> = Vec::new();
-    for (index, (base, final_content)) in existing_bases
+    let changed_indices: Vec<usize> = existing_bases
         .iter()
         .zip(existing_finals.iter())
         .enumerate()
-    {
-        if final_content == &base.content {
-            continue;
-        }
-        if base.content.is_empty() {
-            changed_empty_indices.push(index);
-        } else {
-            changed_edits.push(serde_json::json!({
-                "path": base.path.as_str(),
-                "before": base.content.as_str(),
-                "after": final_content.as_str(),
-            }));
-        }
-    }
+        .filter(|(_, (base, final_content))| final_content.as_str() != base.content.as_str())
+        .map(|(index, _)| index)
+        .collect();
 
     // Write new files first and track them for rollback.
     let created = apply_creates(candidate, &new_creates)?;
 
-    // Existing empty files cannot use api_patch's non-empty `before` context;
-    // replace them atomically and keep original bytes for rollback.
+    // Replace every changed existing file atomically with its final content,
+    // keeping the original bytes for rollback. This avoids routing large merged
+    // contents through the model patch response size limit.
     let mut replaced: Vec<ReplacedFile> = Vec::new();
-    for index in &changed_empty_indices {
-        let base = &existing_bases[*index];
-        let final_content = &existing_finals[*index];
-        match replace_empty_base_file(candidate, &candidate_canonical, base, final_content) {
+    for index in changed_indices {
+        let base = &existing_bases[index];
+        let final_content = &existing_finals[index];
+        match replace_base_file(candidate, &candidate_canonical, base, final_content) {
             Ok(entry) => replaced.push(entry),
             Err(err) => {
                 let cleanup = cleanup_all(&created, &replaced);
@@ -307,28 +297,6 @@ pub(super) fn apply_final(
                 }
                 bail!("{err:#}; cleanup failed for {}", cleanup.join(", "));
             }
-        }
-    }
-
-    if !changed_edits.is_empty() {
-        let api_bases: Vec<ApprovedFile> = existing_bases
-            .iter()
-            .filter(|base| !base.content.is_empty())
-            .cloned()
-            .collect();
-        let answer = serde_json::json!({
-            "summary": format!("Parallel team updated {} file(s)", changed_edits.len()),
-            "edits": changed_edits,
-        })
-        .to_string();
-        if let Err(err) = api_patch::apply(candidate, &api_bases, &answer) {
-            let cleanup = cleanup_all(&created, &replaced);
-            if cleanup.is_empty() {
-                return Err(
-                    err.context("Cannot apply merged parallel changes to the candidate workspace")
-                );
-            }
-            bail!("{err:#}; cleanup failed for {}", cleanup.join(", "));
         }
     }
     Ok(())
@@ -368,8 +336,12 @@ enum LineEndingStyle {
 /// Normalize worker edit contexts and replacements to the line-ending style of
 /// the selected file they target.
 fn normalize_worker_edits(selected: &[ApprovedFile], edits: &mut [Edit]) {
+    let by_path: HashMap<&str, &ApprovedFile> = selected
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect();
     for edit in edits {
-        let Some(file) = selected.iter().find(|file| file.path == edit.path) else {
+        let Some(file) = by_path.get(edit.path.as_str()) else {
             continue;
         };
         let Some(style) = line_ending_style(&file.content) else {
@@ -455,7 +427,7 @@ fn prepare_worker_edits(
                 clip(path)
             );
         }
-        if contains_credentials(&content) {
+        if contains_credentials_in_file(path, &content) {
             bail!(
                 "Selected file {} contains likely credentials and cannot be edited",
                 clip(path)
@@ -464,8 +436,9 @@ fn prepare_worker_edits(
         working.insert(path.clone(), content);
     }
 
+    let selected_set: HashSet<&str> = selected_paths.iter().map(String::as_str).collect();
     for edit in edits {
-        if !selected_paths.iter().any(|path| path == &edit.path) {
+        if !selected_set.contains(edit.path.as_str()) {
             bail!("Edit targets an unapproved file: {}", clip(&edit.path));
         }
         if edit.before.is_empty() {
@@ -514,7 +487,7 @@ fn prepare_worker_edits(
         if next.as_bytes().contains(&0) {
             bail!("Edit for {} produced binary content", clip(&edit.path));
         }
-        if contains_credentials(&next) {
+        if contains_credentials_in_file(&edit.path, &next) {
             bail!("Edit for {} contains likely credentials", clip(&edit.path));
         }
         working.insert(edit.path.clone(), next);
@@ -588,7 +561,7 @@ fn validate_content(path: &str, content: &str) -> Result<()> {
     if content.as_bytes().contains(&0) {
         bail!("Content for {} is not UTF-8 text", clip(path));
     }
-    if contains_credentials(content) {
+    if contains_credentials_in_file(path, content) {
         bail!(
             "Content for {} contains likely credentials and cannot be applied",
             clip(path)
@@ -608,72 +581,85 @@ fn validate_sha256(path: &str, sha256: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate all new files as one batch before any write: limits, duplicates,
-/// prefix collisions, absence on both trees, and Git ignore rules on candidate.
+/// Find a duplicate or parent/child prefix conflict for `key` in `existing`.
+///
+/// Returns the conflicting original path and whether it is an exact duplicate.
+/// Ancestor lookups walk path components and descendant lookups use ordered
+/// range lookup, so large batches avoid quadratic pairwise comparisons.
+fn find_path_conflict(key: &str, existing: &BTreeMap<String, String>) -> Option<(String, bool)> {
+    if let Some(other) = existing.get(key) {
+        return Some((other.clone(), true));
+    }
+    for (position, byte) in key.bytes().enumerate() {
+        if byte == b'/' {
+            if let Some(other) = existing.get(&key[..position]) {
+                return Some((other.clone(), false));
+            }
+        }
+    }
+    let prefix = format!("{key}/");
+    if let Some((other_key, other_path)) = existing
+        .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+        .next()
+    {
+        if paths_conflict(key, other_key) {
+            return Some((other_path.clone(), false));
+        }
+    }
+    None
+}
+
+/// Validate all new files as one batch before any write: duplicates, prefix
+/// collisions, absence on both trees, and Git ignore rules on candidate.
+/// Per-file content size and path safety are enforced while preparing each
+/// file; project batches have no aggregate count or byte cap.
 fn validate_new_path_set(
     candidate: &Path,
     extra_root: Option<&Path>,
     base_paths: &[String],
     creates: &[PreparedCreate],
 ) -> Result<()> {
-    if creates.len() > MAX_NEW_FILES {
-        bail!("Response creates more than {MAX_NEW_FILES} new files");
-    }
-    let mut total_bytes = 0usize;
-    for create in creates {
-        total_bytes = total_bytes
-            .checked_add(create.content.len())
-            .ok_or_else(|| anyhow!("New file content size overflow"))?;
-        if total_bytes > MAX_TOTAL_NEW_BYTES {
-            bail!("New files exceed the combined size limit of {MAX_TOTAL_NEW_BYTES} bytes");
-        }
-    }
-
-    let base_keys: Vec<(String, &str)> = base_paths
+    let base_keys: BTreeMap<String, String> = base_paths
         .iter()
-        .map(|path| (path_key(path), path.as_str()))
+        .map(|path| (path_key(path), path.clone()))
         .collect();
-    let mut accepted: Vec<(String, String)> = Vec::with_capacity(creates.len());
+    let mut accepted: BTreeMap<String, String> = BTreeMap::new();
     for create in creates {
         let key = path_key(&create.path);
-        for (base_key, base_path) in &base_keys {
-            if paths_conflict(&key, base_key) {
-                if &key == base_key {
-                    bail!(
-                        "Duplicate new file path: {} conflicts with {}",
-                        clip(&create.path),
-                        clip(base_path)
-                    );
-                }
+        if let Some((other, duplicate)) = find_path_conflict(&key, &base_keys) {
+            if duplicate {
                 bail!(
-                    "New file path conflicts with existing path {}: {}",
-                    clip(base_path),
-                    clip(&create.path)
+                    "Duplicate new file path: {} conflicts with {}",
+                    clip(&create.path),
+                    clip(&other)
                 );
             }
+            bail!(
+                "New file path conflicts with existing path {}: {}",
+                clip(&other),
+                clip(&create.path)
+            );
         }
-        for (other_key, other_path) in &accepted {
-            if paths_conflict(&key, other_key) {
-                if &key == other_key {
-                    bail!(
-                        "Duplicate new file path: {} conflicts with {}",
-                        clip(&create.path),
-                        clip(other_path)
-                    );
-                }
+        if let Some((other, duplicate)) = find_path_conflict(&key, &accepted) {
+            if duplicate {
                 bail!(
-                    "New file path conflicts with another new file {}: {}",
-                    clip(other_path),
-                    clip(&create.path)
+                    "Duplicate new file path: {} conflicts with {}",
+                    clip(&create.path),
+                    clip(&other)
                 );
             }
+            bail!(
+                "New file path conflicts with another new file {}: {}",
+                clip(&other),
+                clip(&create.path)
+            );
         }
         validate_absent_within(candidate, &create.path, "candidate workspace")?;
         if let Some(root) = extra_root {
             validate_absent_within(root, &create.path, "worker worktree")?;
         }
         reject_ignored_on_candidate(candidate, &create.path)?;
-        accepted.push((key, create.path.clone()));
+        accepted.insert(key, create.path.clone());
     }
     Ok(())
 }
@@ -953,8 +939,8 @@ fn write_new_file(
     bail!("Invalid new file path: {}", clip(path));
 }
 
-/// Replace an empty existing approved file atomically, tracking its original.
-fn replace_empty_base_file(
+/// Replace an existing approved file atomically, tracking its original bytes.
+fn replace_base_file(
     candidate: &Path,
     candidate_canonical: &Path,
     base: &ApprovedFile,
@@ -980,7 +966,7 @@ fn replace_empty_base_file(
     if original.len() > MAX_FILE_BYTES {
         bail!("Selected file exceeds the size limit: {}", clip(&base.path));
     }
-    if !original.is_empty() || !sha256_hex(&original).eq_ignore_ascii_case(&base.sha256) {
+    if !sha256_hex(&original).eq_ignore_ascii_case(&base.sha256) {
         bail!(
             "File {} changed since it was approved. Refresh the file selection.",
             clip(&base.path)
@@ -995,10 +981,7 @@ fn replace_empty_base_file(
         file.take(MAX_FILE_BYTES as u64 + 1)
             .read_to_end(&mut current)
     });
-    if recheck.is_err()
-        || !current.is_empty()
-        || !sha256_hex(&current).eq_ignore_ascii_case(&base.sha256)
-    {
+    if recheck.is_err() || !sha256_hex(&current).eq_ignore_ascii_case(&base.sha256) {
         let _ = fs::remove_file(&temp);
         bail!(
             "File {} changed since it was approved. Refresh the file selection.",

@@ -579,6 +579,125 @@ fn final_validates_whole_batch_before_creating_any_new_file() {
 }
 
 #[test]
+fn worker_supports_more_than_32_created_files_within_response_size() {
+    let (candidate, root, selected) = worker_fixture();
+    init_repo(candidate.path());
+    let creates: Vec<serde_json::Value> = (0..40)
+        .map(|index| {
+            serde_json::json!({
+                "path": format!("tests/large/new_{index}.test.js"),
+                "content": format!("test('ok {index}', () => {{}});\n"),
+            })
+        })
+        .collect();
+    let answer = serde_json::json!({"summary": "many creates", "creates": creates}).to_string();
+    assert!(answer.len() <= MAX_ANSWER_BYTES);
+    let changes = apply_worker(root.path(), candidate.path(), &selected, &answer).unwrap();
+    assert_eq!(changes.len(), 40);
+    for index in 0..40 {
+        let path = root
+            .path()
+            .join("tests")
+            .join("large")
+            .join(format!("new_{index}.test.js"));
+        assert!(
+            path.is_file(),
+            "created file must exist: {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn worker_keeps_response_size_and_per_file_limits() {
+    let (candidate, root, selected) = worker_fixture();
+    let oversized_answer = format!(
+        "{{\"summary\":\"{}\",\"creates\":[]}}",
+        "x".repeat(MAX_ANSWER_BYTES + 1)
+    );
+    let err = apply_worker(root.path(), candidate.path(), &selected, &oversized_answer)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("size limit"), "{err}");
+
+    let err = prepare_new_file("src/big.test.js", &"x".repeat(MAX_FILE_BYTES + 1))
+        .err()
+        .expect("oversized file must be rejected")
+        .to_string();
+    assert!(err.contains("size limit"), "{err}");
+}
+
+#[test]
+fn final_supports_more_than_32_large_new_files_without_aggregate_limits() {
+    let candidate = tempfile::tempdir().unwrap();
+    init_repo(candidate.path());
+    let mut bases = Vec::new();
+    let mut contents = Vec::new();
+    let mut total_bytes = 0usize;
+    for index in 0..40 {
+        let content = format!("// new file {index}\n{}\n", "x".repeat(64 * 1024));
+        total_bytes += content.len();
+        bases.push(new_placeholder(&format!("src/new_{index}.test.js")));
+        contents.push(content);
+    }
+    assert!(bases.len() > 32);
+    assert!(total_bytes > 2 * 1024 * 1024);
+    apply_final(candidate.path(), &bases, &contents).unwrap();
+    for (index, content) in contents.iter().enumerate() {
+        let path = candidate
+            .path()
+            .join("src")
+            .join(format!("new_{index}.test.js"));
+        assert_eq!(fs::read_to_string(path).unwrap(), *content);
+    }
+}
+
+#[test]
+fn final_supports_working_sets_beyond_old_file_and_byte_limits() {
+    let candidate = tempfile::tempdir().unwrap();
+    fs::create_dir_all(candidate.path().join("src")).unwrap();
+    let mut paths = Vec::new();
+    let mut total_bytes = 0usize;
+    for index in 0..40 {
+        let content = format!(
+            "export const value = {index};\n// {}\n",
+            "y".repeat(64 * 1024)
+        );
+        total_bytes += content.len();
+        fs::write(
+            candidate
+                .path()
+                .join("src")
+                .join(format!("large_{index}.js")),
+            &content,
+        )
+        .unwrap();
+        paths.push(format!("src/large_{index}.js"));
+    }
+    assert!(paths.len() > 32);
+    assert!(total_bytes > 2 * 1024 * 1024);
+    let bases = api_patch::approve_project(candidate.path(), &paths).unwrap();
+    let contents: Vec<String> = bases
+        .iter()
+        .enumerate()
+        .map(|(index, base)| {
+            let marker = base.content.find("//").unwrap_or(base.content.len());
+            format!(
+                "export const value = {};\n{}",
+                index + 1,
+                &base.content[marker..]
+            )
+        })
+        .collect();
+    apply_final(candidate.path(), &bases, &contents).unwrap();
+    for (index, path) in paths.iter().enumerate() {
+        let written = fs::read_to_string(candidate.path().join(path)).unwrap();
+        assert_eq!(written, contents[index]);
+        assert!(written.starts_with(&format!("export const value = {};", index + 1)));
+    }
+}
+
+#[test]
 fn safe_source_path_rejects_hidden_dependency_and_automation_paths() {
     let rejected = [
         ".git/config.js",

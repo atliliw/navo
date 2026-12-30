@@ -845,6 +845,13 @@ function createWorkbenchSandbox(options = {}) {
     },
     fetch: async (url, init) => {
       requests.push({ url, init });
+      if (options.preflightResponse && String(url).includes('/api/preflight'))
+        return {
+          status: 200,
+          ok: true,
+          statusText: 'OK',
+          json: async () => options.preflightResponse,
+        };
       return { status: 200, ok: true, statusText: 'OK', json: async () => responseRecord };
     },
   };
@@ -877,6 +884,12 @@ function createWorkbenchSandbox(options = {}) {
   const context = vm.createContext(sandbox);
   vm.runInContext(parallelSource, context, { filename: 'web/parallel-team.js' });
   vm.runInContext(read('web', 'app.js'), context, { filename: 'web/app.js' });
+  if (options.preflight) {
+    // Load the real budget/preflight modules in bundle order after app.js so
+    // submit, drafts and follow-ups exercise the same limit synchronization.
+    vm.runInContext(read('web', 'review.js'), context, { filename: 'web/review.js' });
+    vm.runInContext(read('web', 'preflight.js'), context, { filename: 'web/preflight.js' });
+  }
   for (const ready of documentListeners.get('DOMContentLoaded') || []) ready();
   vm.runInContext(
     `globalThis.draftKey = () =>
@@ -891,6 +904,19 @@ function createWorkbenchSandbox(options = {}) {
        rememberParallelSubmission,
        submitRun,
        preferences,
+       planLimitValues: () =>
+         typeof planLimitValues === 'function' ? planLimitValues() : null,
+       applyPlanLimits: (values) =>
+         typeof applyPlanLimits === 'function' ? applyPlanLimits(values) : null,
+       validatePlanLimits: () =>
+         typeof validatePlanLimits === 'function' ? validatePlanLimits() : null,
+       readPlanLimits: () =>
+         typeof readPlanLimits === 'function' ? readPlanLimits() : null,
+       beginPlanHandoff: (handoff) =>
+         typeof beginPlanHandoff === 'function' ? beginPlanHandoff(handoff) : null,
+       syncParallelBudget: (options) =>
+         typeof syncParallelBudget === 'function' ? syncParallelBudget(options) : null,
+       planIssue: () => (typeof planIssue === 'function' ? planIssue() : ''),
        setState(next) {
          if (Object.hasOwn(next, 'config')) config = next.config;
          if (Object.hasOwn(next, 'selected')) selected = next.selected;
@@ -1787,6 +1813,386 @@ test('suite changes refresh parallel summary and hero without losing workers or 
   assert.match(summary.textContent, /Select Verify to run parallel coding/);
   assert.equal(issue.hidden, false);
   assert.match(issue.textContent, /Select Verify to run parallel coding/);
+});
+
+test('parallel coding exposes the shared execution budget with guidance and locales', () => {
+  const html = read('web', 'index.html');
+  const builder = html.indexOf('id="parallelBuilder"');
+  const budget = html.indexOf('id="parallelBudget"');
+  assert.ok(builder > 0 && budget > builder, 'budget lives inside the parallel builder');
+  for (const id of [
+    'parallelBudget',
+    'parallelBudgetTitle',
+    'parallelBudgetSummary',
+    'parallelBudgetSeconds',
+    'parallelBudgetCalls',
+    'parallelBudgetTokens',
+    'parallelBudgetSecondsError',
+    'parallelBudgetCallsError',
+    'parallelBudgetTokensError',
+    'parallelBudgetControlsNote',
+    'parallelBudgetSafeguardNote',
+  ]) {
+    assert.match(html, new RegExp('id="' + id + '"'), id);
+  }
+  for (const label of [
+    'Shared execution budget',
+    'No limits set',
+    'Seconds',
+    'Calls',
+    'Reported tokens',
+    'Shared time budget in seconds',
+    'Shared agent call budget',
+    'Shared reported token budget',
+    'Your shared budget limits the whole team across project exploration, planning, editing and integration. Leave a field empty to keep it unset; exploration has no fixed round count, file count or total working-set cap.',
+    'Provider context limits, per-file checks, message limits and stalled-loop detection still apply. Reported tokens depend on provider usage reporting, and a call already in progress can exceed the remaining allowance.',
+  ]) {
+    assert.ok(
+      html.includes('data-t="' + label + '"') || html.includes('data-label="' + label + '"'),
+      label,
+    );
+  }
+  const css = read('web', 'parallel-team.css');
+  for (const marker of [
+    '.parallelBudget',
+    '.parallelBudgetFields',
+    '.parallelBudgetSummary',
+    ".parallelBudgetField input[aria-invalid='true']",
+    '#teamBuilder.is-parallel.is-locked .parallelBudgetFields',
+  ]) {
+    assert.ok(css.includes(marker), marker);
+  }
+  const localeSource = read('web', 'locales', 'zh-CN.json');
+  const zhCN = JSON.parse(localeSource);
+  const lines = localeSource.split('\n');
+  for (const key of [
+    'Shared execution budget',
+    'Seconds',
+    'Shared time budget in seconds',
+    'Shared agent call budget',
+    'Shared reported token budget',
+    'No limits set',
+    'Unset',
+    'Invalid value',
+    'Seconds: {value}',
+    'Calls: {value}',
+    'Reported tokens: {value}',
+    'Your shared budget limits the whole team across project exploration, planning, editing and integration. Leave a field empty to keep it unset; exploration has no fixed round count, file count or total working-set cap.',
+    'Provider context limits, per-file checks, message limits and stalled-loop detection still apply. Reported tokens depend on provider usage reporting, and a call already in progress can exceed the remaining allowance.',
+  ]) {
+    assert.equal(typeof zhCN[key], 'string', key);
+    assert.notEqual(zhCN[key], key, key);
+    const line = lines.find((entry) => entry.trimStart().startsWith(JSON.stringify(key) + ':'));
+    assert.ok(line, key);
+    assert.ok(!/[^\x00-\x7f]/.test(line), key + ' must use ASCII unicode escapes');
+  }
+});
+
+const PREFLIGHT_OK = {
+  available: true,
+  base_commit: 'a'.repeat(40),
+  dirty_paths: [],
+  reason: null,
+  execution: 'C:/work/.navo/worktrees/run-1',
+  recommendation: null,
+};
+
+test('shared budget edits stay synced between parallel coding and preflight fields', () => {
+  const harness = createWorkbenchSandbox({ preflight: true, preflightResponse: PREFLIGHT_OK });
+  const { sandbox, getNode, workbench } = harness;
+  workbench.setState({ config: WORKBENCH_CONFIG, selected: '', current: null });
+  sandbox.restoreParallelTeamDraft({
+    parallel: true,
+    parallelCoding: true,
+    parallelWorkers: ['codex', 'helper'],
+  });
+  getNode('suite').value = 'node';
+  sandbox.preferences();
+
+  // The coding composer shows its own budget and hides the plan mirror.
+  assert.equal(getNode('parallelBudget').hidden, false);
+  assert.equal(getNode('planLimits').hidden, true);
+  assert.equal(getNode('parallelBudgetSummary').textContent, 'No limits set');
+  assert.equal(workbench.readPlanLimits(), null);
+
+  // Editing the parallel editor updates the canonical plan fields and summary.
+  getNode('parallelBudgetSeconds').value = '120';
+  getNode('parallelBudgetSeconds').dispatchEvent({ type: 'input' });
+  getNode('parallelBudgetCalls').value = '8';
+  getNode('parallelBudgetCalls').dispatchEvent({ type: 'input' });
+  getNode('parallelBudgetTokens').value = '25000';
+  getNode('parallelBudgetTokens').dispatchEvent({ type: 'input' });
+  assert.equal(getNode('limitSeconds').value, '120');
+  assert.equal(getNode('limitCalls').value, '8');
+  assert.equal(getNode('limitTokens').value, '25000');
+  assert.deepEqual(plain(workbench.readPlanLimits()), {
+    max_seconds: 120,
+    max_agent_calls: 8,
+    max_reported_tokens: 25000,
+  });
+  assert.equal(
+    getNode('parallelBudgetSummary').textContent,
+    'Seconds: 120 · Calls: 8 · Reported tokens: 25000',
+  );
+
+  // Editing the preflight field updates the coding editor too.
+  getNode('limitCalls').value = '9';
+  getNode('limitCalls').dispatchEvent({ type: 'input' });
+  assert.equal(getNode('parallelBudgetCalls').value, '9');
+  assert.match(getNode('parallelBudgetSummary').textContent, /Calls: 9/);
+
+  // Invalid input is reported on both editors and blocks submission.
+  getNode('parallelBudgetTokens').value = '0';
+  getNode('parallelBudgetTokens').dispatchEvent({ type: 'input' });
+  assert.equal(getNode('parallelBudgetTokens').getAttribute('aria-invalid'), 'true');
+  assert.equal(getNode('limitTokens').getAttribute('aria-invalid'), 'true');
+  assert.match(getNode('parallelBudgetTokensError').textContent, /positive whole number/);
+  assert.match(getNode('limitTokensError').textContent, /positive whole number/);
+  assert.match(getNode('parallelBudgetSummary').textContent, /Invalid value/);
+  assert.match(workbench.planIssue(), /positive whole number/);
+  assert.equal(getNode('send').disabled, true);
+  assert.throws(() => workbench.readPlanLimits(), /positive whole number/);
+
+  // Clearing every field returns to unset with no limits object.
+  for (const [id, planId] of [
+    ['parallelBudgetSeconds', 'limitSeconds'],
+    ['parallelBudgetCalls', 'limitCalls'],
+    ['parallelBudgetTokens', 'limitTokens'],
+  ]) {
+    getNode(planId).value = '';
+    getNode(id).value = '';
+    getNode(planId).dispatchEvent({ type: 'input' });
+  }
+  assert.equal(getNode('parallelBudgetSecondsError').textContent, '');
+  assert.equal(getNode('parallelBudgetTokens').getAttribute('aria-invalid'), 'false');
+  assert.equal(getNode('parallelBudgetSummary').textContent, 'No limits set');
+  assert.equal(workbench.readPlanLimits(), null);
+
+  // Switching between coding and ordinary analysis keeps the values.
+  getNode('parallelBudgetSeconds').value = '300';
+  getNode('parallelBudgetSeconds').dispatchEvent({ type: 'input' });
+  getNode('teamModeParallel').dispatchEvent({ type: 'click' });
+  assert.equal(getNode('parallelBudget').hidden, true);
+  assert.equal(getNode('parallelBudgetSeconds').value, '300');
+  getNode('teamModeParallelCoding').dispatchEvent({ type: 'click' });
+  assert.equal(getNode('parallelBudget').hidden, false);
+  assert.equal(getNode('parallelBudgetSeconds').value, '300');
+  assert.match(getNode('parallelBudgetSummary').textContent, /Seconds: 300/);
+
+  // Locked composers cannot edit the budget.
+  workbench.setState({ busy: true });
+  sandbox.syncParallelTeam();
+  assert.equal(getNode('parallelBudgetSeconds').disabled, true);
+  workbench.setState({ busy: false });
+  sandbox.syncParallelTeam();
+  assert.equal(getNode('parallelBudgetSeconds').disabled, false);
+});
+
+test('shared budget syncs from handoffs, drafts and parallel coding history', () => {
+  const harness = createWorkbenchSandbox({ preflight: true, preflightResponse: PREFLIGHT_OK });
+  const { sandbox, getNode, workbench } = harness;
+  workbench.setState({ config: WORKBENCH_CONFIG, selected: '', current: null });
+
+  // Applying limits directly (handoff and restore paths) updates both editors.
+  workbench.applyPlanLimits({ max_seconds: '45', max_agent_calls: '4', max_reported_tokens: '' });
+  workbench.validatePlanLimits();
+  assert.equal(getNode('limitSeconds').value, '45');
+  assert.equal(getNode('parallelBudgetSeconds').value, '45');
+  assert.equal(getNode('parallelBudgetCalls').value, '4');
+  assert.equal(getNode('parallelBudgetTokens').value, '');
+  assert.equal(
+    getNode('parallelBudgetSummary').textContent,
+    'Seconds: 45 · Calls: 4 · Reported tokens: Unset',
+  );
+
+  workbench.beginPlanHandoff({
+    parentId: 'parent',
+    limits: { max_seconds: 30, max_agent_calls: 2, max_reported_tokens: 1000 },
+    task: 'Fix the failed tests.',
+  });
+  assert.equal(getNode('parallelBudgetSeconds').value, '30');
+  assert.equal(getNode('parallelBudgetCalls').value, '2');
+  assert.equal(getNode('parallelBudgetTokens').value, '1000');
+  assert.match(getNode('parallelBudgetSummary').textContent, /Reported tokens: 1000/);
+
+  // A saved draft restores its budget into both editors.
+  workbench.setState({ selected: 'draft-budget', current: null });
+  workbench.drafts.set('draft-budget', {
+    text: 'Continue the task',
+    references: [],
+    lead: 'claude',
+    review: false,
+    reviewer: 'codex',
+    workflow: '',
+    suite: 'node',
+    repairs: '0',
+    isolate: true,
+    limits: { max_seconds: '90', max_agent_calls: '5', max_reported_tokens: '9000' },
+    baselineReset: false,
+    handoff: null,
+    apiFiles: null,
+    parallel: true,
+    parallelCoding: true,
+    parallelWorkers: ['codex', 'helper'],
+  });
+  workbench.restoreDraft({
+    id: 'draft-budget',
+    workspace: 'C:/work',
+    status: 'completed',
+    events: [],
+    assignment: { lead: { id: 'claude' }, reviewer: null, workflow: null },
+  });
+  assert.equal(getNode('parallelBudgetSeconds').value, '90');
+  assert.equal(getNode('parallelBudgetCalls').value, '5');
+  assert.equal(getNode('parallelBudgetTokens').value, '9000');
+  assert.match(getNode('parallelBudgetSummary').textContent, /Reported tokens: 9000/);
+
+  // Opening an earlier parallel coding run restores the budget it used.
+  workbench.drafts.clear();
+  workbench.setState({ selected: 'coding-history-budget', current: null });
+  workbench.restoreDraft({
+    id: 'coding-history-budget',
+    workspace: 'C:/work',
+    status: 'completed',
+    peer_review: false,
+    delivery: { suite: 'node', repairs: 0, check_only: false },
+    isolate: true,
+    budget: { limits: { max_agent_calls: 7, max_reported_tokens: 80000 } },
+    events: [
+      {
+        type: 'parallel',
+        phase: 'worker',
+        state: 'completed',
+        agent: 'codex',
+        name: 'Codex',
+        task: 'Worker codex',
+        at_ms: 2,
+        turn: 2,
+      },
+      {
+        type: 'parallel',
+        phase: 'worker',
+        state: 'completed',
+        agent: 'helper',
+        name: 'Helper',
+        task: 'Worker helper',
+        at_ms: 3,
+        turn: 3,
+      },
+      {
+        type: 'parallel',
+        phase: 'merge',
+        state: 'completed',
+        agent: 'claude',
+        name: 'Claude Code',
+        task: 'Merged',
+        at_ms: 4,
+        turn: 4,
+      },
+    ],
+    assignment: { lead: { id: 'claude' }, reviewer: null, workflow: null },
+  });
+  assert.equal(sandbox.isParallelCodingActive(), true);
+  assert.equal(getNode('parallelBudgetSeconds').value, '');
+  assert.equal(getNode('parallelBudgetCalls').value, '7');
+  assert.equal(getNode('parallelBudgetTokens').value, '80000');
+  assert.equal(
+    getNode('parallelBudgetSummary').textContent,
+    'Seconds: Unset · Calls: 7 · Reported tokens: 80000',
+  );
+});
+
+test('parallel coding submit and follow-up send the shared budget and keep it', async () => {
+  const harness = createWorkbenchSandbox({ preflight: true, preflightResponse: PREFLIGHT_OK });
+  const { sandbox, getNode, workbench, requests, setFetchRecord, calls } = harness;
+  workbench.setState({ config: WORKBENCH_CONFIG, selected: '', current: null });
+  sandbox.restoreParallelTeamDraft({
+    parallel: true,
+    parallelCoding: true,
+    parallelWorkers: ['codex', 'helper'],
+  });
+  getNode('suite').value = 'node';
+  for (const [id, value] of [
+    ['parallelBudgetSeconds', '180'],
+    ['parallelBudgetCalls', '12'],
+    ['parallelBudgetTokens', '25000'],
+  ]) {
+    getNode(id).value = value;
+    getNode(id).dispatchEvent({ type: 'input' });
+  }
+  const sessionPosts = () =>
+    requests.filter(
+      (item) => item.url === '/api/sessions' && item.init && item.init.method === 'POST',
+    );
+  const record = (id) => ({
+    id,
+    workspace: 'C:/work',
+    task: 'Fix shipping thresholds.',
+    status: 'queued',
+    parent_id: null,
+    peer_review: false,
+    delivery: { suite: 'node', repairs: 0, check_only: false },
+    isolate: true,
+    events: [],
+    assignment: {
+      lead: { id: 'claude', name: 'Claude Code', engine: 'claude' },
+      reviewer: null,
+      workflow: null,
+    },
+  });
+
+  getNode('task').value = 'Fix shipping thresholds.';
+  setFetchRecord(record('parallel-budget-1'));
+  await workbench.submitRun();
+  assert.equal(sessionPosts().length, 1);
+  const first = JSON.parse(sessionPosts()[0].init.body);
+  assert.deepEqual(first.limits, {
+    max_seconds: 180,
+    max_agent_calls: 12,
+    max_reported_tokens: 25000,
+  });
+  assert.equal(first.project_scope, true);
+  assert.deepEqual(first.parallel_ids, ['codex', 'helper']);
+  assert.equal(calls.confirmMessages.length, 1);
+  // Opening the submitted turn must not reset the visible budget or summary.
+  assert.equal(getNode('parallelBudgetSeconds').value, '180');
+  assert.equal(getNode('parallelBudgetCalls').value, '12');
+  assert.equal(getNode('parallelBudgetTokens').value, '25000');
+  assert.equal(getNode('limitCalls').value, '12');
+  assert.match(getNode('parallelBudgetSummary').textContent, /Reported tokens: 25000/);
+  assert.equal(sandbox.isParallelCodingActive(), true);
+
+  // Follow-up retains and resends the same budget.
+  getNode('task').value = 'Now update the tests.';
+  setFetchRecord(record('parallel-budget-2'));
+  await workbench.submitRun();
+  assert.equal(sessionPosts().length, 2);
+  assert.deepEqual(JSON.parse(sessionPosts()[1].init.body).limits, first.limits);
+  assert.equal(getNode('parallelBudgetCalls').value, '12');
+
+  // Empty fields mean unset: no limits object is sent and the summary says so.
+  for (const id of ['parallelBudgetSeconds', 'parallelBudgetCalls', 'parallelBudgetTokens']) {
+    getNode(id).value = '';
+    getNode(id).dispatchEvent({ type: 'input' });
+  }
+  assert.equal(getNode('parallelBudgetSummary').textContent, 'No limits set');
+  getNode('task').value = 'Run without limits.';
+  setFetchRecord(record('parallel-budget-3'));
+  await workbench.submitRun();
+  assert.equal(sessionPosts().length, 3);
+  const third = JSON.parse(sessionPosts()[2].init.body);
+  assert.equal(Object.hasOwn(third, 'limits'), false);
+  assert.equal(getNode('parallelBudgetSummary').textContent, 'No limits set');
+
+  // Invalid values block the request before anything is sent.
+  getNode('parallelBudgetCalls').value = '0';
+  getNode('parallelBudgetCalls').dispatchEvent({ type: 'input' });
+  getNode('task').value = 'Bad budget.';
+  const before = requests.length;
+  await workbench.submitRun();
+  assert.equal(requests.length, before);
+  assert.match(getNode('parallelBudgetCallsError').textContent, /positive whole number/);
+  assert.equal(getNode('send').disabled, true);
 });
 
 test('approved file list filters credential paths consistently with the backend', async () => {

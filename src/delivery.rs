@@ -21,6 +21,26 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Default cap for verification runs without an explicit user time budget.
+const DEFAULT_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Choose the verification test-runner timeout.
+///
+/// Project-scope parallel coding can use the remaining user wall-clock budget
+/// so a long build is not cut short by the default turn timeout. Other runs
+/// keep the previous `turn_timeout` cap, including project-scope runs when no
+/// wall-clock limit is active.
+fn verification_timeout(
+    turn_timeout: Duration,
+    project_scope: bool,
+    remaining: Option<Duration>,
+) -> Duration {
+    match (project_scope, remaining) {
+        (true, Some(remaining)) => remaining,
+        _ => turn_timeout.min(DEFAULT_VERIFICATION_TIMEOUT),
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Suite {
@@ -455,7 +475,11 @@ impl Run<'_> {
         baseline: &Arc<Snapshot>,
     ) -> Result<Check> {
         self.stage(phase, None)?;
-        let limit = self.hub.turn_timeout.min(Duration::from_secs(300));
+        let limit = verification_timeout(
+            self.hub.turn_timeout,
+            self.hub.project_scope,
+            budget::remaining(),
+        );
         let root = &self.hub.workspace;
         let mut current = match Box::pin(check(root, exe, suite, limit, None)).await {
             Ok(r) => r,
@@ -1113,6 +1137,46 @@ mod tests {
             log: log.into(),
             problem: Some("exit status: 1".into()),
         }
+    }
+
+    #[test]
+    fn verification_timeout_uses_full_budget_for_project_scope_parallel_coding() {
+        let timeout = verification_timeout(
+            Duration::from_secs(600),
+            true,
+            Some(Duration::from_secs(1800)),
+        );
+        assert_eq!(timeout, Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn verification_timeout_honours_short_remaining_project_scope_budget() {
+        let timeout = verification_timeout(
+            Duration::from_secs(600),
+            true,
+            Some(Duration::from_secs(45)),
+        );
+        assert_eq!(timeout, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn verification_timeout_keeps_defaults_without_project_scope_budget() {
+        assert_eq!(
+            verification_timeout(
+                Duration::from_secs(600),
+                false,
+                Some(Duration::from_secs(1800)),
+            ),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            verification_timeout(Duration::from_secs(10), false, None),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            verification_timeout(Duration::from_secs(600), true, None),
+            Duration::from_secs(300)
+        );
     }
 
     #[test]

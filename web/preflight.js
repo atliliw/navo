@@ -3,46 +3,131 @@
 // before a verified task starts.
 let planPreflight = null;
 let pendingHandoff = null;
+// The preflight limit inputs are canonical. Parallel coding shows a mirrored
+// editor inside the composer builder; both edit the same limit values through
+// shared parsing and validation so submit, drafts and handoffs stay aligned.
+const budgetFieldPairs = [
+  {
+    key: 'max_seconds',
+    planId: 'limitSeconds',
+    parallelId: 'parallelBudgetSeconds',
+    summaryKey: 'Seconds: {value}',
+  },
+  {
+    key: 'max_agent_calls',
+    planId: 'limitCalls',
+    parallelId: 'parallelBudgetCalls',
+    summaryKey: 'Calls: {value}',
+  },
+  {
+    key: 'max_reported_tokens',
+    planId: 'limitTokens',
+    parallelId: 'parallelBudgetTokens',
+    summaryKey: 'Reported tokens: {value}',
+  },
+];
+let budgetSyncing = false;
 
 function planKey() {
   return (config?.workspace || '') + '\0' + (el('suite')?.value || '');
 }
 
 function planLimitValues() {
-  return {
-    max_seconds: el('limitSeconds')?.value ?? '',
-    max_agent_calls: el('limitCalls')?.value ?? '',
-    max_reported_tokens: el('limitTokens')?.value ?? '',
-  };
+  const values = {};
+  for (const { key, planId, parallelId } of budgetFieldPairs) {
+    const plan = el(planId);
+    const parallel = el(parallelId);
+    values[key] = plan ? plan.value : parallel ? parallel.value : '';
+  }
+  return values;
 }
 
 function applyPlanLimits(values = {}) {
-  const fields = [
-    ['limitSeconds', 'max_seconds'],
-    ['limitCalls', 'max_agent_calls'],
-    ['limitTokens', 'max_reported_tokens'],
-  ];
-  for (const [id, key] of fields) {
-    const input = el(id);
-    if (input) input.value = values?.[key] ?? '';
+  for (const { key, planId, parallelId } of budgetFieldPairs) {
+    const raw = values?.[key];
+    const value = raw === undefined || raw === null ? '' : String(raw);
+    for (const id of [planId, parallelId]) {
+      const input = el(id);
+      if (input) input.value = value;
+    }
+  }
+}
+
+// Show a visible summary without hiding partial input: empty fields are
+// explicitly unset, invalid text is called out and the rest still shows.
+function renderParallelBudgetSummary(result = null) {
+  const summary = el('parallelBudgetSummary');
+  if (!summary) return;
+  const values = planLimitValues();
+  const parsed = result || parseLimitsInput(values);
+  const anySet = budgetFieldPairs.some(({ key }) => String(values[key] ?? '').trim() !== '');
+  const invalid = budgetFieldPairs.some(({ key }) => !!parsed.errors[key]);
+  const segments = budgetFieldPairs.map(({ key, summaryKey }) => {
+    const raw = String(values[key] ?? '').trim();
+    let value = t('Unset');
+    if (raw) {
+      value = parsed.errors[key] ? t('Invalid value') : String(parsed.limits?.[key] ?? raw);
+    }
+    return format(summaryKey, { value });
+  });
+  summary.textContent = anySet ? segments.join(' · ') : t('No limits set');
+  if (summary.classList) {
+    summary.classList.toggle('has-limits', anySet && !invalid);
+    summary.classList.toggle('is-invalid', invalid);
   }
 }
 
 function validatePlanLimits() {
   const result = parseLimitsInput(planLimitValues());
-  const map = {
-    max_seconds: 'limitSeconds',
-    max_agent_calls: 'limitCalls',
-    max_reported_tokens: 'limitTokens',
-  };
-  for (const [key, id] of Object.entries(map)) {
-    const input = el(id);
-    const hint = el(id + 'Error');
+  for (const { key, planId, parallelId } of budgetFieldPairs) {
     const error = result.errors[key] || '';
-    if (input) input.setAttribute('aria-invalid', error ? 'true' : 'false');
-    if (hint) hint.textContent = error ? t(error) : '';
+    for (const id of [planId, parallelId]) {
+      const input = el(id);
+      if (input) input.setAttribute('aria-invalid', error ? 'true' : 'false');
+      const hint = el(id + 'Error');
+      if (hint) hint.textContent = error ? t(error) : '';
+    }
   }
+  renderParallelBudgetSummary(result);
   return result;
+}
+
+// Mirror the canonical plan values into the parallel coding editor, refresh
+// validation and disable editing while a run locks the composer. The mirror
+// never clears user input, so mode switches and preflight refreshes are safe.
+function syncParallelBudget(options = {}) {
+  if (budgetSyncing) return null;
+  budgetSyncing = true;
+  try {
+    const locked = options.locked !== undefined ? !!options.locked : planInputsLocked();
+    for (const { planId, parallelId } of budgetFieldPairs) {
+      const plan = el(planId);
+      const parallel = el(parallelId);
+      if (parallel) {
+        if (plan && parallel.value !== plan.value) parallel.value = plan.value;
+        parallel.placeholder = t('No limit');
+        parallel.disabled = locked;
+      }
+      if (plan) plan.placeholder = t('No limit');
+    }
+    return validatePlanLimits();
+  } finally {
+    budgetSyncing = false;
+  }
+}
+
+// Editing the parallel editor copies into the canonical inputs first; editing
+// the preflight inputs flows back through the same sync helper.
+function applyBudgetInput(source) {
+  if (source === 'parallel') {
+    for (const { planId, parallelId } of budgetFieldPairs) {
+      const parallel = el(parallelId);
+      const plan = el(planId);
+      if (parallel && plan) plan.value = parallel.value;
+    }
+  }
+  syncParallelBudget();
+  refreshSendButton();
 }
 
 function readPlanLimits() {
@@ -58,7 +143,7 @@ function resetPlanControls() {
   if (isolate) isolate.checked = true;
   const baseline = el('baselineReset');
   if (baseline) baseline.checked = false;
-  validatePlanLimits();
+  syncParallelBudget();
 }
 
 function restorePlanDraft(draft) {
@@ -70,7 +155,7 @@ function restorePlanDraft(draft) {
   if (isolate) isolate.checked = draft?.isolate !== false;
   const baseline = el('baselineReset');
   if (baseline) baseline.checked = draft?.baselineReset === true;
-  validatePlanLimits();
+  syncParallelBudget();
   renderPlan();
 }
 
@@ -79,7 +164,7 @@ function beginPlanHandoff(handoff) {
   applyPlanLimits(limitsFromBudget({ limits: handoff?.limits || {} }));
   const isolate = el('isolate');
   if (isolate) isolate.checked = true;
-  validatePlanLimits();
+  syncParallelBudget();
   renderPlan();
 }
 
@@ -491,6 +576,10 @@ function renderPlan() {
   const workspace = config?.workspace || '';
   const locked = planInputsLocked();
   const coding = typeof isParallelCodingActive === 'function' && isParallelCodingActive();
+  // Parallel coding shows the shared budget editor inside its own builder, so
+  // hide the mirror in the preflight panel to avoid duplicate controls.
+  const limitsBox = el('planLimits');
+  if (limitsBox) limitsBox.hidden = coding;
   // Parallel coding always runs isolated with no repair attempts.
   const isolate = el('isolate');
   if (coding && isolate) isolate.checked = true;
@@ -505,7 +594,7 @@ function renderPlan() {
       repairs.dataset.parallelCodingLocked = '0';
     }
   }
-  validatePlanLimits();
+  syncParallelBudget({ locked });
   if (!suite || !workspace) {
     box.hidden = true;
     return;
@@ -595,13 +684,14 @@ function updateOrdinaryWarning() {
 }
 
 if (typeof document !== 'undefined') {
-  el('limitSeconds').oninput =
-    el('limitCalls').oninput =
-    el('limitTokens').oninput =
-      () => {
-        validatePlanLimits();
-        refreshSendButton();
-      };
-  el('isolate').onchange = () => renderPlan();
-  el('baselineReset').onchange = () => renderPlan();
+  for (const { planId, parallelId } of budgetFieldPairs) {
+    const plan = el(planId);
+    if (plan) plan.oninput = () => applyBudgetInput('plan');
+    const parallel = el(parallelId);
+    if (parallel) parallel.oninput = () => applyBudgetInput('parallel');
+  }
+  const isolate = el('isolate');
+  if (isolate) isolate.onchange = () => renderPlan();
+  const baselineReset = el('baselineReset');
+  if (baselineReset) baselineReset.onchange = () => renderPlan();
 }

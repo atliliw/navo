@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
-use crate::delivery::context::contains_credentials;
+use crate::delivery::context::contains_credentials_in_file;
 use crate::registry::Profile;
 
 use super::super::planner::Assignment;
@@ -364,7 +364,7 @@ fn validate_content(path: &str, content: &str) -> Result<()> {
             clip(path)
         );
     }
-    if contains_credentials(content) {
+    if contains_credentials_in_file(path, content) {
         bail!(
             "Integration review result for {} contains likely credentials",
             clip(path)

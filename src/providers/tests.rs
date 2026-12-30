@@ -698,6 +698,133 @@ async fn anthropic_uses_api_key_header_version_and_streaming() {
 }
 
 #[tokio::test]
+async fn anthropic_edit_scope_raises_ceiling_and_restores_default() {
+    let reply = || {
+        Reply::json(
+            200,
+            json!({
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+        )
+    };
+
+    // Outside the edit scope the default output ceiling stays unchanged.
+    let (base, captured) = spawn_server(reply()).await;
+    let conn = connection(&base, "anthropic_messages", "api_key", false);
+    request(
+        &conn,
+        Some(SECRET),
+        "claude-test",
+        "",
+        "Default call",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(captured.await.unwrap().json()["max_tokens"], 4096);
+
+    // Project worker edit generation opts into the larger ceiling.
+    let (base, captured) = spawn_server(reply()).await;
+    let conn = connection(&base, "anthropic_messages", "api_key", false);
+    with_extended_anthropic_output(request(
+        &conn,
+        Some(SECRET),
+        "claude-test",
+        "",
+        "Edit call",
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(captured.await.unwrap().json()["max_tokens"], 16384);
+
+    // Leaving the scope restores the default for later calls.
+    let (base, captured) = spawn_server(reply()).await;
+    let conn = connection(&base, "anthropic_messages", "api_key", false);
+    request(
+        &conn,
+        Some(SECRET),
+        "claude-test",
+        "",
+        "Follow-up call",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(captured.await.unwrap().json()["max_tokens"], 4096);
+}
+
+#[tokio::test]
+async fn anthropic_edit_scope_clamps_to_remaining_reported_tokens() {
+    let reply = || {
+        Reply::json(
+            200,
+            json!({
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 0, "output_tokens": 0}
+            }),
+        )
+    };
+
+    // 5000 total limit minus 1200 reported tokens leaves a 3800-token ceiling.
+    let (base, captured) = spawn_server(reply()).await;
+    let conn = connection(&base, "anthropic_messages", "api_key", false);
+    let budget = Budget::new(
+        RunLimits {
+            max_reported_tokens: Some(5_000),
+            ..RunLimits::default()
+        },
+        Some(crate::runtime::budget::BudgetReport {
+            reported_tokens: 1_200,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    budget
+        .scope(with_extended_anthropic_output(request(
+            &conn,
+            Some(SECRET),
+            "claude-test",
+            "",
+            "Clamped call",
+            Duration::from_secs(5),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(captured.await.unwrap().json()["max_tokens"], 3800);
+
+    // A remaining allowance below one is clamped to a positive minimum.
+    let (base, captured) = spawn_server(reply()).await;
+    let conn = connection(&base, "anthropic_messages", "api_key", false);
+    let budget = Budget::new(
+        RunLimits {
+            max_reported_tokens: Some(5_000),
+            ..RunLimits::default()
+        },
+        Some(crate::runtime::budget::BudgetReport {
+            reported_tokens: 4_999,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    budget
+        .scope(with_extended_anthropic_output(request(
+            &conn,
+            Some(SECRET),
+            "claude-test",
+            "",
+            "Minimum call",
+            Duration::from_secs(5),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(captured.await.unwrap().json()["max_tokens"], 1);
+}
+
+#[tokio::test]
 async fn responses_uses_store_false_and_streams_completed_event() {
     let events = [
         "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Part \"}\n\n",

@@ -125,6 +125,34 @@ pub(crate) fn contains_credentials(text: &str) -> bool {
     credentials::redact(text).redacted
 }
 
+/// Report whether a source file at `path` contains patterns that look like
+/// credentials.
+///
+/// Rust sources legitimately mention cancellation tokens and token fields
+/// (`let token = CancellationToken::new()`, `token: String`). For `.rs` paths
+/// only, a flagged file is re-checked with the full detector after masking
+/// provably benign Rust type and expression syntax in a temporary copy. The
+/// original bytes are never modified and any quoted value, actual secret,
+/// auth/key/password assignment or unrecognized syntax still fails closed.
+/// Non-Rust paths keep the existing behavior.
+pub(crate) fn contains_credentials_in_file(path: &str, text: &str) -> bool {
+    if !credentials::redact(text).redacted {
+        return false;
+    }
+    if !is_rust_source_path(path) {
+        return true;
+    }
+    match credentials::mask_benign_rust_source(text) {
+        Some(masked) => credentials::redact(&masked).redacted,
+        None => true,
+    }
+}
+
+fn is_rust_source_path(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.ends_with(".rs")
+}
+
 /// Result of building one preview prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffPrompt {

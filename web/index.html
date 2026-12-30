@@ -308,6 +308,78 @@
                       data-t="Navo uses the isolated snapshot. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and file snippets with the selected team, without absolute paths. Each project-scope lead and worker independently uses iterative search and read requests inside its current budget scope and can search beyond the initial manifest; search results and opened file snippets are shared with the team. No shell tools. The lead analyzes the filtered manifest and splits the task; each worker then edits or creates safe source and test files in its own worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply."
                     ></span>
                   </div>
+                  <div
+                    class="parallelBudget"
+                    id="parallelBudget"
+                    role="group"
+                    aria-labelledby="parallelBudgetTitle"
+                    hidden
+                  >
+                    <div class="parallelBudgetHead">
+                      <strong id="parallelBudgetTitle" data-t="Shared execution budget"></strong>
+                      <span
+                        class="parallelBudgetSummary"
+                        id="parallelBudgetSummary"
+                        role="status"
+                        aria-live="polite"
+                        data-t="No limits set"
+                      ></span>
+                    </div>
+                    <div class="parallelBudgetFields">
+                      <label class="parallelBudgetField">
+                        <span data-t="Seconds"></span>
+                        <input
+                          id="parallelBudgetSeconds"
+                          type="number"
+                          min="1"
+                          step="1"
+                          inputmode="numeric"
+                          data-label="Shared time budget in seconds"
+                          aria-label="Shared time budget in seconds"
+                          aria-describedby="parallelBudgetSecondsError parallelBudgetControlsNote parallelBudgetSafeguardNote"
+                        />
+                        <small id="parallelBudgetSecondsError" class="fieldError"></small>
+                      </label>
+                      <label class="parallelBudgetField">
+                        <span data-t="Calls"></span>
+                        <input
+                          id="parallelBudgetCalls"
+                          type="number"
+                          min="1"
+                          step="1"
+                          inputmode="numeric"
+                          data-label="Shared agent call budget"
+                          aria-label="Shared agent call budget"
+                          aria-describedby="parallelBudgetCallsError parallelBudgetControlsNote parallelBudgetSafeguardNote"
+                        />
+                        <small id="parallelBudgetCallsError" class="fieldError"></small>
+                      </label>
+                      <label class="parallelBudgetField">
+                        <span data-t="Reported tokens"></span>
+                        <input
+                          id="parallelBudgetTokens"
+                          type="number"
+                          min="1"
+                          step="1"
+                          inputmode="numeric"
+                          data-label="Shared reported token budget"
+                          aria-label="Shared reported token budget"
+                          aria-describedby="parallelBudgetTokensError parallelBudgetControlsNote parallelBudgetSafeguardNote"
+                        />
+                        <small id="parallelBudgetTokensError" class="fieldError"></small>
+                      </label>
+                    </div>
+                    <div
+                      class="parallelBudgetNote"
+                      id="parallelBudgetControlsNote"
+                      data-t="Your shared budget limits the whole team across project exploration, planning, editing and integration. Leave a field empty to keep it unset; exploration has no fixed round count, file count or total working-set cap."
+                    ></div>
+                    <div
+                      class="parallelBudgetNote"
+                      id="parallelBudgetSafeguardNote"
+                      data-t="Provider context limits, per-file checks, message limits and stalled-loop detection still apply. Reported tokens depend on provider usage reporting, and a call already in progress can exceed the remaining allowance."
+                    ></div>
+                  </div>
                   <div class="parallelWorkersHead">
                     <span class="parallelWorkersLabel" data-t="Workers (2–8)"></span>
                     <span

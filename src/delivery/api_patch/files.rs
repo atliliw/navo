@@ -162,7 +162,7 @@ pub(super) fn approve_one(root: &Path, normalized: &str) -> Result<ApprovedFile>
     }
     let content = String::from_utf8(bytes)
         .map_err(|_| anyhow::anyhow!("Selected file is not UTF-8 text: {normalized}"))?;
-    if crate::delivery::context::contains_credentials(&content) {
+    if crate::delivery::context::contains_credentials_in_file(normalized, &content) {
         bail!(
             "Selected file {normalized} contains likely credentials and cannot be sent to a model"
         );

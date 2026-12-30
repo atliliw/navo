@@ -321,9 +321,28 @@ function restoreParallelHistory(next) {
     const repairsInput = el('repairs');
     if (repairsInput) repairsInput.value = '0';
   }
+  if (
+    team.coding &&
+    next?.budget &&
+    typeof limitsFromBudget === 'function' &&
+    typeof applyPlanLimits === 'function'
+  ) {
+    // Reopen earlier parallel coding turns with the shared budget they used
+    // so a follow-up starts from the visible configuration instead of blank.
+    applyPlanLimits(limitsFromBudget({ limits: next.budget.limits || {} }));
+    if (typeof validatePlanLimits === 'function') validatePlanLimits();
+  }
   if (typeof noteTeamManual === 'function') noteTeamManual();
   preferences();
   return true;
+}
+function budgetHasValues(values) {
+  return (
+    !!values &&
+    ['max_seconds', 'max_agent_calls', 'max_reported_tokens'].some(
+      (key) => String(values[key] ?? '').trim() !== '',
+    )
+  );
 }
 function saveDraft() {
   const key = draftKey();
@@ -674,6 +693,7 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
   busy = true;
   render();
   let submittedRequest = null;
+  let preservedLimits = null;
   try {
     let request;
     if (checkSuite) {
@@ -750,6 +770,7 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
       }
     }
     submittedRequest = request;
+    if (!checkSuite && typeof planLimitValues === 'function') preservedLimits = planLimitValues();
     const record = await api('sessions', request);
     if (!checkSuite) {
       if (Array.isArray(request.parallel_ids))
@@ -775,6 +796,13 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
     }
     if (!threadIndex.byTurn.has(record.id)) indexSessions([record, ...allSessions]);
     await openSession(record.id, { record });
+    if (!checkSuite && budgetHasValues(preservedLimits)) {
+      // Opening the new turn resets composer defaults; keep the user's shared
+      // budget so a follow-up cannot silently run without its limits.
+      if (typeof applyPlanLimits === 'function') applyPlanLimits(preservedLimits);
+      if (typeof validatePlanLimits === 'function') validatePlanLimits();
+      if (typeof preferences === 'function') preferences();
+    }
   } catch (e) {
     if (
       !checkSuite &&

@@ -78,7 +78,13 @@ In a trusted Git project with a commit, choose **New task → Parallel coding**.
 
 Review the selected providers before sending. Project access shares a sample of filtered paths, short excerpts from root manifests and the README, search results, requested line ranges and selected source files from an isolated Git snapshot. Keep secrets out of project files and only use providers you trust with the code. Commit local changes first if the team needs to see them.
 
-The lead and each worker can search eligible tracked paths and code beyond the initial sample, page through matches, open line ranges and repeat as they learn more. Follow searches and reads in the run trace. Each participant has up to 24 exploration rounds within the run budget. Older observations roll out of context. The final working set for each participant is limited to 32 files totaling 2 MiB, independently of how many files they explored.
+The lead and each worker can search eligible tracked paths and code beyond the initial sample, page through matches, open line ranges and repeat as they learn more. Follow searches and reads in the run trace. Project exploration has no fixed round count, file count or combined working-set size.
+
+Set a shared budget for elapsed time, agent calls or reported tokens before starting. Blank fields leave those limits unset. Exploration, planning, editing and integration all draw on the same budget. Reserve enough calls for the team to finish. Token usage depends on provider reporting and a call already in progress can exceed the remaining allowance.
+
+Navo keeps recent observations in a rolling window and excerpts large selections to fit prompts. Agents can request more ranges as needed. Individual file checks, message size limits and stalled-loop detection still apply. Manual file selection for a standalone API agent retains its separate limits.
+
+For project planning, worker patches, conflict resolution and integration review sent through Anthropic Messages, Navo requests up to 16,384 output tokens per response, capped by the remaining reported token allowance when set. Exploration requests keep their 4,096-token output setting. The provider must support the requested response size.
 
 The lead inspects the project and assigns one subtask per worker, including any shared module interfaces. Workers independently select files, propose edits and create new source or test files in separate detached Git worktrees. Navo merges their changes in selection order. If a three-way merge conflicts, the lead receives the base and both versions and proposes a resolution. The lead then checks the merged code for integration errors and can correct the changed files before verification. Large changes are excerpted for review. Follow each worker, merge and conflict in the run trace.
 

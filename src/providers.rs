@@ -97,6 +97,53 @@ pub(super) struct RequestSpec<'a> {
     pub system: &'a str,
     pub prompt: &'a str,
     pub stream: bool,
+    /// Optional Anthropic output ceiling for a large project-scope coding request.
+    pub max_tokens: Option<u64>,
+}
+
+tokio::task_local! {
+    /// Marks the current task as project-scope coding generation (worker edits,
+    /// lead planning, integration review or conflict resolution), which may
+    /// need a larger Anthropic output allowance.
+    static EXTENDED_ANTHROPIC_OUTPUT: bool;
+}
+
+/// Run `future` with the larger Anthropic output ceiling enabled.
+///
+/// Project-scope coding generation wraps its provider calls with this scope:
+/// worker edit patches, lead planning, integration review/synthesis and
+/// conflict resolution. Exploration, manual-mode synthesis and other requests
+/// keep the default output allowance. The scope is task-local and restored
+/// when the future ends.
+pub(crate) async fn with_extended_anthropic_output<F>(future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    EXTENDED_ANTHROPIC_OUTPUT.scope(true, future).await
+}
+
+/// Output ceiling for a project-scope coding Anthropic request, clamped to the
+/// active reported token budget when one is configured. Returns `None` outside
+/// the extended scope so builders keep their default behavior.
+fn extended_anthropic_max_tokens() -> Option<u64> {
+    if !EXTENDED_ANTHROPIC_OUTPUT
+        .try_with(|enabled| *enabled)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let ceiling = anthropic::EXTENDED_MAX_TOKENS;
+    let remaining = budget::current().and_then(|budget| {
+        let report = budget.report();
+        report
+            .limits
+            .max_reported_tokens
+            .map(|max| max.saturating_sub(report.reported_tokens).max(1))
+    });
+    Some(match remaining {
+        Some(remaining) => ceiling.min(remaining),
+        None => ceiling,
+    })
 }
 
 /// Send one request using `connection` and return the model's text.
@@ -156,6 +203,7 @@ async fn request_inner(
         system,
         prompt,
         stream: connection.stream,
+        max_tokens: extended_anthropic_max_tokens(),
     };
     let mut progress = StreamRedactor::new(key);
     let mut capture = UsageCapture::default();

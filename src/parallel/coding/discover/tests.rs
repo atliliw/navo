@@ -235,9 +235,17 @@ fn select_prompt_instructs_iterative_search_open_finish_without_legacy_read() {
     assert!(prompt.contains("\"open\""), "{prompt}");
     assert!(prompt.contains("\"finish\""), "{prompt}");
     assert!(
-        prompt.contains("search first, then open the related files, then finish"),
+        prompt.contains("search first, then open relevant ranges in related files, then finish"),
         "{prompt}"
     );
+    assert!(prompt.contains("concise working set"), "{prompt}");
+    assert!(
+        prompt.contains("shown as excerpts") || prompt.contains("shown excerpted"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("32 files"), "{prompt}");
+    assert!(!prompt.contains("2 MiB"), "{prompt}");
+    assert!(!prompt.contains("24 rounds"), "{prompt}");
     assert!(
         !prompt.contains("\"read\""),
         "new prompt must not show the legacy read action: {prompt}"
@@ -245,7 +253,112 @@ fn select_prompt_instructs_iterative_search_open_finish_without_legacy_read() {
 }
 
 #[test]
-fn finish_selects_up_to_api_limit_without_sixteen_file_cap() {
+fn finish_selects_more_than_thirty_two_files_without_aggregate_cap() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let paths: Vec<String> = (0..40)
+        .map(|number| format!("src/file_{number:02}.js"))
+        .collect();
+    for (number, path) in paths.iter().enumerate() {
+        write_file(
+            repo.path(),
+            path,
+            format!("export const value{number} = {number};\n").as_bytes(),
+        );
+    }
+    add_all(repo.path());
+    let index = Index::build(repo.path(), "list values").unwrap();
+
+    let selected = index.finish(repo.path(), paths.clone()).unwrap();
+    assert_eq!(selected.len(), 40);
+    assert_eq!(selected[39].path, "src/file_39.js");
+    assert_eq!(selected[39].content, "export const value39 = 39;\n");
+
+    // Repeated paths are deduplicated while preserving request order, so the
+    // approved selection still equals the original 40 unique files.
+    let mut duplicated = paths.clone();
+    duplicated.push("src/file_00.js".to_string());
+    let deduplicated = index.finish(repo.path(), duplicated).unwrap();
+    assert_eq!(deduplicated.len(), 40);
+    assert_eq!(
+        deduplicated
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        paths.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert_eq!(deduplicated, selected);
+}
+
+#[test]
+fn finish_selects_more_than_two_mib_combined_without_aggregate_cap() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let chunk = "export const line = 1;\n".repeat(40_000);
+    let paths: Vec<String> = (0..3)
+        .map(|number| format!("src/large_{number}.js"))
+        .collect();
+    for path in &paths {
+        write_file(repo.path(), path, chunk.as_bytes());
+    }
+    assert!(chunk.len() * paths.len() > 2 * 1024 * 1024);
+    add_all(repo.path());
+    let index = Index::build(repo.path(), "large values").unwrap();
+
+    let selected = index.finish(repo.path(), paths.clone()).unwrap();
+    assert_eq!(selected.len(), 3);
+    let total: usize = selected.iter().map(|file| file.content.len()).sum();
+    assert!(total > 2 * 1024 * 1024);
+    for file in &selected {
+        assert_eq!(file.content.len(), chunk.len());
+        assert_eq!(file.sha256.len(), 64);
+    }
+
+    // Manual API patch approval keeps its aggregate byte limit.
+    let error = api_patch::approve(repo.path(), &paths)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("combined limit"), "{error}");
+}
+
+#[test]
+fn finish_rejects_unsafe_late_file_beyond_former_count_limit() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let paths: Vec<String> = (0..40)
+        .map(|number| format!("src/file_{number:02}.js"))
+        .collect();
+    for (number, path) in paths.iter().enumerate().take(39) {
+        write_file(
+            repo.path(),
+            path,
+            format!("export const value{number} = {number};\n").as_bytes(),
+        );
+    }
+    // The unsafe file sits past the former 32-file cap, so rejection must
+    // come from per-file content approval rather than an aggregate count check.
+    write_file(
+        repo.path(),
+        &paths[39],
+        b"const api_key = \"sk-secretvalue1234567890\";\n",
+    );
+    add_all(repo.path());
+    let index = Index::build(repo.path(), "list values").unwrap();
+    assert!(index.catalog.contains(&paths[39]));
+
+    let error = index.finish(repo.path(), paths.clone()).unwrap_err();
+    assert!(
+        error.to_string().contains("credentials"),
+        "unsafe late file must be rejected: {error:#}"
+    );
+
+    // Without the unsafe late file the rest of the selection succeeds.
+    let selected = index.finish(repo.path(), paths[..39].to_vec()).unwrap();
+    assert_eq!(selected.len(), 39);
+}
+
+#[test]
+fn manual_api_patch_approve_still_rejects_more_than_thirty_two_files() {
     let repo = tempfile::tempdir().unwrap();
     init_repo(repo.path());
     let paths: Vec<String> = (0..33)
@@ -259,20 +372,11 @@ fn finish_selects_up_to_api_limit_without_sixteen_file_cap() {
         );
     }
     add_all(repo.path());
-    let index = Index::build(repo.path(), "list values").unwrap();
 
-    let twenty = index.finish(repo.path(), paths[..20].to_vec()).unwrap();
-    assert_eq!(twenty.len(), 20);
-    assert_eq!(twenty[19].path, "src/file_19.js");
-
-    let thirty_two = index.finish(repo.path(), paths[..32].to_vec()).unwrap();
-    assert_eq!(thirty_two.len(), 32);
-
-    let error = index.finish(repo.path(), paths.clone()).unwrap_err();
-    assert!(
-        error.to_string().contains("33") || error.to_string().contains("32"),
-        "{error:#}"
-    );
+    let error = api_patch::approve(repo.path(), &paths)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("at most 32 files"), "{error}");
 }
 
 #[test]

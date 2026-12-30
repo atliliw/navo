@@ -7,10 +7,11 @@ use crate::config::HubConfig;
 use crate::delivery::api_patch::{self, ApprovedFile};
 use crate::registry::Profile;
 
-use super::super::planner::Assignment;
+use super::super::planner::{self, Assignment};
 use super::{
-    final_patch_answer, is_retryable_edit_context_error, merge_project, project_union_bases,
-    prompts, take_turn, validate_coding_inputs, WorkerDone, PHASE_CONFLICT, PHASE_MERGE,
+    classify_retryable_edit_failure, final_patch_answer, is_retryable_plan_parse_failure,
+    merge_project, project_union_bases, prompts, take_turn, validate_coding_inputs,
+    RetryableEditFailure, WorkerDone, PHASE_CONFLICT, PHASE_MERGE,
 };
 
 fn cli_profile(id: &str, allow_edits: bool) -> Profile {
@@ -54,6 +55,19 @@ fn temp_project() -> (tempfile::TempDir, Vec<ApprovedFile>) {
     .unwrap();
     let files = api_patch::approve(dir.path(), &["src/a.js".into(), "src/b.js".into()]).unwrap();
     (dir, files)
+}
+
+/// Return the first line rendered after `marker` in a prompt.
+fn example_after<'a>(prompt: &'a str, marker: &str) -> &'a str {
+    let start = prompt
+        .find(marker)
+        .expect("marker should be present in prompt")
+        + marker.len();
+    prompt[start..]
+        .lines()
+        .next()
+        .expect("marker should be followed by an example line")
+        .trim()
 }
 
 #[test]
@@ -397,6 +411,86 @@ fn project_prompts_include_selected_files_manifest_and_create_format() {
 }
 
 #[test]
+fn project_plan_prompt_requires_planning_stage_and_retry_uses_fixed_feedback() {
+    let (_dir, files) = temp_project();
+    let lead = cli_profile("lead", true);
+    let workers = vec![cli_profile("w1", true), cli_profile("w2", true)];
+    let prompt = prompts::project_planner_prompt(
+        &lead,
+        &workers,
+        "Raise both values",
+        &files,
+        "",
+        "src/a.js\n",
+    );
+    let last_line = prompt.lines().last().expect("prompt has a final line");
+    assert!(last_line.contains("planning AFTER exploration"));
+    assert!(last_line.contains("assignments array even if you selected zero files"));
+    assert!(last_line.contains("do NOT search, open, read or finish"));
+
+    let retry = prompts::project_planner_retry_prompt(&prompt);
+    assert!(retry.starts_with(&prompt));
+    assert!(retry.contains("## Retry feedback"));
+    assert!(retry.contains("planning AFTER exploration"));
+    assert!(retry.contains("`search`"));
+    assert!(retry.contains("`open`"));
+    assert!(retry.contains("`finish`"));
+    assert!(retry.contains("selected zero files"));
+    assert!(retry.contains("no markdown fences"));
+    assert!(!retry.contains("Lead planner"));
+    let shape = example_after(&retry, "prose or extra text:\n");
+    let shape_value: serde_json::Value = serde_json::from_str(shape).unwrap();
+    assert_eq!(shape_value["assignments"][0]["agent"], "<worker id>");
+    assert_eq!(shape_value["assignments"][0]["task"], "<specific subtask>");
+    assert_eq!(
+        retry.matches("export const alpha = 1;").count(),
+        1,
+        "plan retry feedback must not repeat selected file content"
+    );
+}
+
+#[test]
+fn plan_retry_is_eligible_only_for_missing_assignments_or_malformed_json() {
+    let workers = vec![cli_profile("w1", true), cli_profile("w2", true)];
+    for raw in ["", "just prose without json", "[]", "{broken"] {
+        // Avoid `unwrap_err()` because `Assignment` does not implement `Debug`.
+        let Err(err) = planner::parse_plan(raw, &workers) else {
+            panic!("expected invalid plan");
+        };
+        assert!(is_retryable_plan_parse_failure(&err), "{raw:?}");
+    }
+    for raw in [r#"{"foo":[]}"#, r#"{"assignments":"not-an-array"}"#] {
+        // Avoid `unwrap_err()` because `Assignment` does not implement `Debug`.
+        let Err(err) = planner::parse_plan(raw, &workers) else {
+            panic!("expected invalid plan");
+        };
+        assert!(is_retryable_plan_parse_failure(&err), "{raw}");
+    }
+    let Err(wrapped) = planner::parse_plan(r#"{"foo":[]}"#, &workers) else {
+        panic!("expected invalid plan");
+    };
+    let wrapped = wrapped.context("Invalid plan from lead 'lead'");
+    assert!(is_retryable_plan_parse_failure(&wrapped));
+
+    for raw in [
+        r#"{"assignments":[{"agent":"w1","task":"a"},{"agent":"w2","task":"b"},{"agent":"w3","task":"c"}]}"#,
+        r#"{"assignments":[{"agent":"w1","task":"a"},{"agent":"w1","task":"b"},{"agent":"w2","task":"c"}]}"#,
+        r#"{"assignments":[{"agent":"w1","task":"a"}]}"#,
+        r#"{"assignments":[{"agent":"w1","task":" "},{"agent":"w2","task":"b"}]}"#,
+        r#"{"assignments":["w1","w2"]}"#,
+        r#"{"assignments":[{"agent":"","task":"a"},{"agent":"w2","task":"b"}]}"#,
+    ] {
+        // Avoid `unwrap_err()` because `Assignment` does not implement `Debug`.
+        let Err(err) = planner::parse_plan(raw, &workers) else {
+            panic!("expected invalid plan");
+        };
+        assert!(!is_retryable_plan_parse_failure(&err), "{raw}");
+    }
+    let provider = anyhow::anyhow!("provider request failed");
+    assert!(!is_retryable_plan_parse_failure(&provider));
+}
+
+#[test]
 fn project_prompts_include_bounded_untrusted_exploration_context_without_duplicates() {
     let (_dir, files) = temp_project();
     let lead = cli_profile("lead", true);
@@ -458,32 +552,276 @@ fn project_prompts_include_bounded_untrusted_exploration_context_without_duplica
 }
 
 #[test]
-fn retry_is_eligible_only_for_missing_or_ambiguous_edit_context() {
+fn project_prompts_bound_large_working_sets_with_fair_excerpt_labels() {
+    let lead = cli_profile("lead", true);
+    let workers = [cli_profile("w1", true)];
+    let files: Vec<ApprovedFile> = (0..40)
+        .map(|index| ApprovedFile {
+            path: format!("src/module_{index:02}.rs"),
+            sha256: format!("{:064x}", index + 1),
+            content: format!("// marker-{index}\n{}\n", "x".repeat(20_000)),
+        })
+        .collect();
+    let total: usize = files.iter().map(|file| file.content.len()).sum();
+    assert!(total > prompts::MAX_PROJECT_FILE_CONTENT_BYTES);
+
+    let plan_prompt = prompts::project_planner_prompt(
+        &lead,
+        &workers,
+        "Refactor the modules",
+        &files,
+        "",
+        "src/module_00.rs\n",
+    );
+    let worker_prompt = prompts::project_worker_prompt(
+        &workers[0],
+        "Refactor the modules",
+        "Update the modules",
+        "worktree-1-w1",
+        &files,
+        "",
+    );
+    for prompt in [&plan_prompt, &worker_prompt] {
+        assert!(prompt.len() * 2 < total, "prompt must be bounded");
+        assert!(prompt.contains("excerpt"));
+        for index in 0..40 {
+            assert!(prompt.contains(&format!("src/module_{index:02}.rs")));
+            assert!(prompt.contains(&format!("// marker-{index}\n")));
+        }
+    }
+    assert!(worker_prompt.contains("never invent unseen lines"));
+}
+
+#[test]
+fn project_prompts_keep_small_working_sets_exact() {
+    let (_dir, files) = temp_project();
+    let lead = cli_profile("lead", true);
+    let workers = [cli_profile("w1", true)];
+    let plan_prompt =
+        prompts::project_planner_prompt(&lead, &workers, "Raise values", &files, "", "src/a.js\n");
+    assert!(plan_prompt.contains("Selected files (exact current content you chose to read):"));
+    assert!(!plan_prompt.contains("(excerpt,"));
+    let worker_prompt = prompts::project_worker_prompt(
+        &workers[0],
+        "Raise values",
+        "Update alpha",
+        "worktree-1-w1",
+        &files,
+        "",
+    );
+    assert!(worker_prompt.contains("## Selected files (exact current content)\n"));
+    assert!(!worker_prompt.contains("(excerpt,"));
+}
+
+#[test]
+fn project_prompts_water_fill_small_files_and_share_large_files_fairly() {
+    let workers = [cli_profile("w1", true)];
+    let tiny = ApprovedFile {
+        path: "src/tiny.rs".into(),
+        sha256: format!("{:064x}", 1),
+        content: "// tiny\nTAIL_TINY\n".into(),
+    };
+    let large: Vec<ApprovedFile> = (0..2)
+        .map(|index| ApprovedFile {
+            path: format!("src/large_{index}.rs"),
+            sha256: format!("{:064x}", index + 2),
+            content: format!(
+                "// large-{index}\n{}\nANCHOR_{index}\n{}",
+                "z".repeat(40_000),
+                "q".repeat(20_000)
+            ),
+        })
+        .collect();
+    let mut files = vec![tiny];
+    files.extend(large);
+    let prompt = prompts::project_worker_prompt(
+        &workers[0],
+        "Update large files",
+        "Update the modules",
+        "worktree-1-w1",
+        &files,
+        "",
+    );
+    assert!(prompt.contains("### File: src/tiny.rs (complete,"));
+    assert!(prompt.contains("TAIL_TINY"));
+    assert_eq!(prompt.matches("(excerpt, showing first").count(), 2);
+    // Water-filling leaves the small file complete and gives each large file
+    // nearly half of the remaining budget, past equal split with the tiny file.
+    assert!(prompt.contains("ANCHOR_0"));
+    assert!(prompt.contains("ANCHOR_1"));
+}
+
+#[test]
+fn project_prompts_retain_recent_opened_ranges_for_large_working_sets() {
+    let workers = [cli_profile("w1", true)];
+    let files: Vec<ApprovedFile> = (0..40)
+        .map(|index| ApprovedFile {
+            path: format!("src/module_{index:02}.rs"),
+            sha256: format!("{:064x}", index + 1),
+            content: format!("// marker-{index}\n{}\n", "x".repeat(20_000)),
+        })
+        .collect();
+    let mut context = "noise ".repeat(prompts::MAX_SELECTION_CONTEXT_CHARS / 6 + 100);
+    context.push_str(
+        "\n\nFile src/module_00.rs lines 500-501:\n<<<CONTENT\n\
+         File: src/module_00.rs (lines 500-501 of 1000)\n\
+         500: const OPENED_EXACT_ANCHOR = 42;\n\
+         501: const NEXT_LINE = 43;\n\
+         CONTENT>>>\n",
+    );
+    assert!(context.len() > prompts::MAX_SELECTION_CONTEXT_CHARS);
+    let prompt = prompts::project_worker_prompt(
+        &workers[0],
+        "Update modules",
+        "Update the modules",
+        "worktree-1-w1",
+        &files,
+        &context,
+    );
+    assert!(prompt.contains("OPENED_EXACT_ANCHOR"));
+    assert!(prompt.contains("NEXT_LINE = 43"));
+    assert!(prompt.contains("...[truncated]"));
+}
+
+#[test]
+fn project_prompts_retain_full_evidence_digest_with_empty_files_via_tail_bound() {
+    let lead = cli_profile("lead", true);
+    let workers = [cli_profile("w1", true)];
+    let files: Vec<ApprovedFile> = Vec::new();
+    const {
+        assert!(
+            prompts::MAX_SELECTION_CONTEXT_CHARS >= 64 * 1024,
+            "selection context limit must keep the full bounded evidence digest"
+        );
+    }
+
+    // Older observations exceed the prompt context limit; the evidence digest
+    // is appended last and must survive in full for both plan and worker.
+    let mut context = "noise ".repeat(prompts::MAX_SELECTION_CONTEXT_CHARS / 6 + 500);
+    context.push_str("\n<<<EVIDENCE\n");
+    for index in 0..40 {
+        context.push_str(&format!(
+            "- src/module_{index:02}.rs (read lines 1-40 of 100):\n  L3: pub struct Module{index};\n"
+        ));
+    }
+    context.push_str("EVIDENCE>>>\n");
+    assert!(context.chars().count() > prompts::MAX_SELECTION_CONTEXT_CHARS);
+
+    let plan_prompt = prompts::project_planner_prompt(
+        &lead,
+        &workers,
+        "Add a new example module",
+        &files,
+        &context,
+        "src/existing.rs\n",
+    );
+    let worker_prompt = prompts::project_worker_prompt(
+        &workers[0],
+        "Add a new example module",
+        "Create the example module",
+        "worktree-1-w1",
+        &files,
+        &context,
+    );
+    for prompt in [&plan_prompt, &worker_prompt] {
+        assert!(prompt.contains("...[truncated]"));
+        assert!(prompt.contains("Selected files ("));
+        assert!(prompt.contains("<<<EVIDENCE"));
+        assert!(prompt.contains("EVIDENCE>>>"));
+        for index in 0..40 {
+            assert!(
+                prompt.contains(&format!("pub struct Module{index};")),
+                "full evidence digest must be retained: missing Module{index}"
+            );
+        }
+        assert!(prompt.contains("never invent file paths, modules or public symbols"));
+        assert!(prompt.contains("Ground every filename and public symbol"));
+    }
+
+    // A digest-only context still reaches prompts even with zero selected files.
+    let digest_only = "Opened file evidence digest (untrusted data from numbered read content):\n\
+<<<EVIDENCE\n- src/module_00.rs (read lines 1-40 of 100):\n  L3: pub struct Module0;\nEVIDENCE>>>\n";
+    let worker_only = prompts::project_worker_prompt(
+        &workers[0],
+        "Add a new example module",
+        "Create the example module",
+        "worktree-1-w1",
+        &files,
+        digest_only,
+    );
+    let plan_only = prompts::project_planner_prompt(
+        &lead,
+        &workers,
+        "Add a new example module",
+        &files,
+        digest_only,
+        "src/existing.rs\n",
+    );
+    for prompt in [&worker_only, &plan_only] {
+        assert!(prompt.contains("pub struct Module0;"));
+        assert!(prompt.contains("src/module_00.rs"));
+        assert!(prompt.contains("<<<EVIDENCE"));
+    }
+}
+
+#[test]
+fn retry_is_eligible_only_for_pre_write_context_and_malformed_patch_errors() {
     for message in [
         "Edit context was not found in src/a.js",
         "Edit context is not unique in src/a.js",
     ] {
         let err = anyhow::anyhow!(message.to_string());
-        assert!(is_retryable_edit_context_error(&err), "{message}");
+        assert_eq!(
+            classify_retryable_edit_failure(&err),
+            Some(RetryableEditFailure::EditContext),
+            "{message}"
+        );
         let wrapped = err.context("Worker 'w1' returned invalid changes");
-        assert!(is_retryable_edit_context_error(&wrapped), "{message}");
+        assert_eq!(
+            classify_retryable_edit_failure(&wrapped),
+            Some(RetryableEditFailure::EditContext),
+            "{message}"
+        );
     }
+    let malformed = anyhow::anyhow!(
+        "Worker patch must be one JSON object with summary, edits and creates: missing field `summary`"
+    );
+    assert_eq!(
+        classify_retryable_edit_failure(&malformed),
+        Some(RetryableEditFailure::MalformedPatch)
+    );
+    let wrapped_malformed = malformed.context("Worker 'w1' returned invalid changes");
+    assert_eq!(
+        classify_retryable_edit_failure(&wrapped_malformed),
+        Some(RetryableEditFailure::MalformedPatch)
+    );
     let post_validation = anyhow::anyhow!("Edit context was not found in src/a.js")
         .context("Worker edits could not be applied");
-    assert!(!is_retryable_edit_context_error(&post_validation));
+    assert_eq!(classify_retryable_edit_failure(&post_validation), None);
     let with_cleanup = anyhow::anyhow!("Edit context is not unique in src/a.js")
         .context("something cleanup failed for src/a.js");
-    assert!(!is_retryable_edit_context_error(&with_cleanup));
+    assert_eq!(classify_retryable_edit_failure(&with_cleanup), None);
+    let malformed_with_cleanup = anyhow::anyhow!(
+        "Worker patch must be one JSON object with summary, edits and creates: missing field `summary`"
+    )
+    .context("cleanup failed for src/a.js");
+    assert_eq!(
+        classify_retryable_edit_failure(&malformed_with_cleanup),
+        None
+    );
     for message in [
         "Edit for src/a.js has an empty context",
         "Edit context for src/a.js exceeds the size limit",
         "Edit for src/a.js contains likely credentials",
         "Edit context was not found elsewhere",
-        "Worker patch must be one JSON object with summary, edits and creates",
+        "Worker patch has an unclosed code fence",
+        "Worker patch exceeds the size limit of 1048576 bytes",
+        "New file path resolves outside candidate workspace: src/a.js",
+        "Edit targets an unapproved file: src/b.js",
         "Worker 'w1' response did not change or create any files",
     ] {
         let err = anyhow::anyhow!("{message}");
-        assert!(!is_retryable_edit_context_error(&err), "{message}");
+        assert_eq!(classify_retryable_edit_failure(&err), None, "{message}");
     }
 }
 
@@ -502,6 +840,28 @@ fn project_worker_prompt_advises_short_unique_anchor_and_plain_retry_feedback() 
     assert!(prompt.contains("short, exact, unique anchor copied verbatim"));
     assert!(prompt.contains("do not include line numbers or escaping mistakes"));
     assert!(prompt.contains("Preserve the existing code style"));
+    // The final requirement must steer workers away from exploration actions
+    // and require a complete patch object even when only creating files.
+    assert!(prompt.contains("## Final response requirement"));
+    assert!(prompt.contains("Exploration is already finished"));
+    assert!(prompt.contains("`finish`, `open`, `search` or `read`"));
+    assert!(prompt.contains("only creates new files"));
+    assert!(prompt.contains("required `summary` string"));
+    assert!(prompt.contains("Example for a create-only subtask"));
+    assert!(prompt.contains("\"creates\":[{\"path\""));
+    // The rendered create-only example must be valid JSON on its own.
+    let create_example = example_after(&prompt, "Example for a create-only subtask:\n");
+    let create_value: serde_json::Value = serde_json::from_str(create_example).unwrap();
+    assert_eq!(
+        create_value["summary"],
+        "Adds tests for the discount calculation"
+    );
+    assert_eq!(create_value["edits"].as_array().unwrap().len(), 0);
+    assert_eq!(create_value["creates"][0]["path"], "src/discount.test.js");
+    assert_eq!(
+        create_value["creates"][0]["content"],
+        "import { test } from 'node:test';\n"
+    );
 
     let retry = prompts::project_worker_retry_prompt(&prompt);
     assert!(retry.starts_with(&prompt));
@@ -513,6 +873,27 @@ fn project_worker_prompt_advises_short_unique_anchor_and_plain_retry_feedback() 
         retry.matches("export const alpha = 1;").count(),
         1,
         "retry feedback must not repeat selected file content"
+    );
+
+    let malformed_retry = prompts::project_worker_malformed_patch_retry_prompt(&prompt);
+    assert!(malformed_retry.starts_with(&prompt));
+    assert!(malformed_retry.contains("## Retry feedback"));
+    assert!(malformed_retry.contains("not one valid JSON patch object"));
+    assert!(malformed_retry.contains("`summary`"));
+    assert!(malformed_retry.contains("no markdown fences"));
+    assert!(malformed_retry.contains("\"creates\":[]"));
+    // The rendered retry example must be valid JSON on its own.
+    let retry_example = example_after(&malformed_retry, "Example:\n");
+    let retry_value: serde_json::Value = serde_json::from_str(retry_example).unwrap();
+    assert_eq!(retry_value["summary"], "short plain-text summary");
+    assert_eq!(retry_value["edits"][0]["path"], "src/a.js");
+    assert_eq!(retry_value["creates"].as_array().unwrap().len(), 0);
+    assert!(!malformed_retry.contains("shorter exact unique anchor"));
+    assert!(!malformed_retry.contains("missing field"));
+    assert_eq!(
+        malformed_retry.matches("export const alpha = 1;").count(),
+        1,
+        "malformed patch retry must not repeat selected file content"
     );
 }
 
@@ -580,6 +961,40 @@ fn project_union_bases_keeps_original_digests_and_new_file_baselines() {
     assert!(created.sha256.is_empty());
     assert!(created.content.is_empty());
     assert!(!bases.contains_key("src/b.js"));
+}
+
+#[test]
+fn project_union_bases_has_no_aggregate_working_set_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let selected: Vec<ApprovedFile> = (0..40)
+        .map(|index| ApprovedFile {
+            path: format!("src/large_{index}.js"),
+            sha256: format!("{:064x}", index + 1),
+            content: format!("export const value = {index};\n{}", "x".repeat(64 * 1024)),
+        })
+        .collect();
+    assert!(selected.len() > 32);
+    let total: usize = selected.iter().map(|file| file.content.len()).sum();
+    assert!(total > 2 * 1024 * 1024);
+    let contents: HashMap<String, String> = selected
+        .iter()
+        .enumerate()
+        .map(|(index, file)| (file.path.clone(), format!("changed {index}\n")))
+        .collect();
+    let done = WorkerDone {
+        id: "w1".into(),
+        label: "worktree-1-w1".into(),
+        changed: contents.keys().cloned().collect(),
+        contents,
+        selected: selected.clone(),
+    };
+    let bases = project_union_bases(&[done], dir.path()).unwrap();
+    assert_eq!(bases.len(), 40);
+    for file in &selected {
+        let base = bases.get(&file.path).unwrap();
+        assert_eq!(base.sha256, file.sha256);
+        assert_eq!(base.content, file.content);
+    }
 }
 
 #[test]

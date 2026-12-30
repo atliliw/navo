@@ -97,6 +97,122 @@ pub(super) fn redact(input: &str) -> Redaction {
     Redaction { text, redacted }
 }
 
+/// Placeholder identifier substituted for benign Rust cancellation-token
+/// identifiers in the detection-only copy. It must not match any secret name.
+const RUST_BENIGN_IDENT: &str = "navo_benign_rust_ident";
+
+/// Exact allowed identifier and following syntax pairs for benign Rust
+/// cancellation-token declarations and assignments. Matching is exact, with
+/// identifier boundaries and no recursive parsing, so any other secret name or
+/// value shape keeps failing closed.
+const BENIGN_RUST_PATTERNS: &[(&str, &[&str])] = &[
+    (
+        "token",
+        &[
+            "= CancellationToken::new()",
+            ": String",
+            ": &str",
+            ": CancellationToken",
+            ": token.to_string()",
+        ],
+    ),
+    (
+        "cancellation_token",
+        &[
+            ": Option<CancellationToken>",
+            "= Some(token)",
+            "= other.cancellation_token",
+        ],
+    ),
+    ("saw_token", &["= false", "= true"]),
+];
+
+/// Mask provably benign Rust cancellation-token syntax in a detection copy.
+///
+/// The returned string is only used to re-run the credential detector; callers
+/// must keep using the original bytes for approval, digests and model input.
+/// Lines containing quotes are never changed, and only exact allow-listed
+/// identifier and right-hand patterns are masked, so real credentials still
+/// fail closed. Returns `None` when no benign syntax was masked.
+pub(super) fn mask_benign_rust_source(input: &str) -> Option<String> {
+    let mut output = String::with_capacity(input.len());
+    let mut changed = false;
+    for line in input.split_inclusive('\n') {
+        match mask_benign_rust_line(line) {
+            Some(masked) => {
+                changed = true;
+                output.push_str(&masked);
+            }
+            None => output.push_str(line),
+        }
+    }
+    changed.then_some(output)
+}
+
+/// Mask benign secret-named identifiers on one Rust source line.
+fn mask_benign_rust_line(line: &str) -> Option<String> {
+    // Quoted content (strings, chars, raw strings and lifetimes) is never
+    // treated as benign Rust syntax.
+    if line.bytes().any(|byte| matches!(byte, b'"' | b'\'' | b'`')) {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let starts_identifier = (byte.is_ascii_alphabetic() || byte == b'_')
+            && (index == 0 || !is_ident_byte(bytes[index - 1]));
+        if !starts_identifier {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        index += 1;
+        while index < bytes.len() && is_ident_byte(bytes[index]) {
+            index += 1;
+        }
+        if is_benign_rust_pattern(&line[start..index], &line[index..]) {
+            spans.push((start, index));
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    let mut output = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        output.push_str(&line[cursor..start]);
+        output.push_str(RUST_BENIGN_IDENT);
+        cursor = end;
+    }
+    output.push_str(&line[cursor..]);
+    Some(output)
+}
+
+/// Report whether an exact identifier followed by an exact allowed right-hand
+/// form with a clean trailing boundary is benign Rust cancellation syntax.
+fn is_benign_rust_pattern(identifier: &str, rest: &str) -> bool {
+    let Some((_, patterns)) = BENIGN_RUST_PATTERNS
+        .iter()
+        .find(|(name, _)| *name == identifier)
+    else {
+        return false;
+    };
+    // The identifier ends before any separating whitespace, so ignore only
+    // leading spaces and tabs before matching the exact allowed patterns.
+    let rest = rest.trim_start_matches([' ', '\t']);
+    patterns.iter().any(|pattern| {
+        rest.strip_prefix(pattern).is_some_and(|tail| {
+            tail.is_empty()
+                || matches!(
+                    tail.as_bytes()[0],
+                    b',' | b';' | b')' | b'}' | b']' | b'\r' | b'\n'
+                )
+        })
+    })
+}
+
 fn redact_line(line: &str) -> (String, bool) {
     let (text, headers) = redact_auth_headers(line);
     let (text, assignments) = redact_assignments(&text);

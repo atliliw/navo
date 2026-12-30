@@ -43,22 +43,39 @@ pub fn approve(root: &std::path::Path, paths: &[String]) -> Result<Vec<ApprovedF
             files::MAX_APPROVED_FILES
         );
     }
+    let approved = approve_paths(root, paths)?;
+    files::check_approved_limits(&approved)?;
+    Ok(approved)
+}
+
+/// Approve a project working set with per-file checks and no aggregate bounds.
+///
+/// Project-scope parallel coding selections may contain any number of files
+/// and any combined size. Every path is still normalized, deduplicated and
+/// approved individually: links, credential-looking content, per-file size
+/// limits and digests are enforced exactly as in [`approve`]. The manual
+/// [`approve`] limits remain unchanged.
+pub(crate) fn approve_project(
+    root: &std::path::Path,
+    paths: &[String],
+) -> Result<Vec<ApprovedFile>> {
+    approve_paths(root, paths)
+}
+
+/// Normalize, deduplicate and approve each listed path individually.
+fn approve_paths(root: &std::path::Path, paths: &[String]) -> Result<Vec<ApprovedFile>> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
     let mut approved = Vec::with_capacity(paths.len());
+    let mut keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in paths {
         let normalized = files::normalize_relative_path(path)?;
-        let key = files::path_key(&normalized);
-        if approved
-            .iter()
-            .any(|existing: &ApprovedFile| files::path_key(&existing.path) == key)
-        {
+        if !keys.insert(files::path_key(&normalized)) {
             bail!("Duplicate selected file path: {normalized}");
         }
         approved.push(files::approve_one(root, &normalized)?);
     }
-    files::check_approved_limits(&approved)?;
     Ok(approved)
 }
 

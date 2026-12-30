@@ -600,7 +600,7 @@ pub(crate) async fn implement(
         parent_budget,
         lead.id.clone(),
         PHASE_SYNTHESIS.to_string(),
-        runner::call_agent(hub, lead, synthesis_prompt),
+        call_project_agent(hub, lead, synthesis_prompt, project_scope),
     )
     .await;
     let summary = match synthesis {
@@ -674,7 +674,54 @@ pub(crate) async fn implement(
     Ok(summary)
 }
 
+/// Invoke one agent, enabling the extended Anthropic output ceiling only when
+/// `extended` is set (project-scope coding generation). Manual mode and
+/// exploration keep the default output allowance.
+async fn call_project_agent(
+    hub: &HubConfig,
+    profile: &Profile,
+    prompt: String,
+    extended: bool,
+) -> Result<(String, Duration)> {
+    let call = runner::call_agent(hub, profile, prompt);
+    if extended {
+        crate::providers::with_extended_anthropic_output(call).await
+    } else {
+        call.await
+    }
+}
+
+/// Planner parser messages for missing assignments or a malformed JSON object.
+const PLAN_EMPTY_RESPONSE_ERROR: &str = "Lead planner returned an empty response";
+const PLAN_INVALID_JSON_OBJECT_ERROR: &str = "Lead planner did not return a valid JSON object";
+const PLAN_MISSING_ASSIGNMENTS_ERROR: &str =
+    "Lead planner JSON must contain an 'assignments' array";
+
+/// Whether a planner parse failure may be retried once in project scope.
+///
+/// Only a missing `assignments` array or a malformed/absent JSON object is
+/// retryable. Worker-id and other semantic validation failures are not.
+fn is_retryable_plan_parse_failure(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let message = cause.to_string();
+        message.starts_with(PLAN_EMPTY_RESPONSE_ERROR)
+            || message.starts_with(PLAN_INVALID_JSON_OBJECT_ERROR)
+            || message.starts_with(PLAN_MISSING_ASSIGNMENTS_ERROR)
+    })
+}
+
+/// Failure from one planning turn, separating provider/budget errors from
+/// rejected plan responses so only the latter close the turn as rejected.
+enum PlanPromptFailure {
+    Call(anyhow::Error),
+    InvalidPlan(anyhow::Error),
+}
+
 /// Run one lead planning call with an already-built prompt.
+///
+/// In project scope only, a retryable parse failure is retried once inside the
+/// same budget scope with the original prompt plus fixed feedback. The single
+/// trace turn duration covers every attempt.
 #[allow(clippy::too_many_arguments)]
 async fn run_plan_prompt(
     hub: &HubConfig,
@@ -689,21 +736,42 @@ async fn run_plan_prompt(
     emit_parallel(sink, PHASE_PLAN, STATE_QUEUED, lead, task, turn);
     emit_parallel(sink, PHASE_PLAN, STATE_RUNNING, lead, task, turn);
     emit_turn_started(sink, turn, &lead.id);
+    let started = Instant::now();
     let result = crate::runtime::budget::parallel_scope(
         budget,
         lead.id.clone(),
         PHASE_PLAN.to_string(),
-        runner::call_agent(hub, lead, planner_prompt),
+        async {
+            let mut attempt_prompt = planner_prompt.clone();
+            let mut retried = false;
+            loop {
+                let (output, _) =
+                    call_project_agent(hub, lead, attempt_prompt.clone(), hub.project_scope)
+                        .await
+                        .map_err(PlanPromptFailure::Call)?;
+                match planner::parse_plan(&output, workers) {
+                    Ok(plan) => return Ok(plan),
+                    Err(err) => {
+                        let retryable =
+                            hub.project_scope && !retried && is_retryable_plan_parse_failure(&err);
+                        if !retryable {
+                            return Err(PlanPromptFailure::InvalidPlan(err));
+                        }
+                        // The retry is a second paid call in the same plan
+                        // budget scope; refuse it when the budget cannot cover
+                        // another call.
+                        crate::runtime::budget::can_start_call()
+                            .map_err(PlanPromptFailure::Call)?;
+                        retried = true;
+                        attempt_prompt = prompts::project_planner_retry_prompt(&planner_prompt);
+                    }
+                }
+            }
+        },
     )
     .await;
-    let (output, duration) = match result {
-        Ok(value) => value,
-        Err(err) => {
-            emit_parallel(sink, PHASE_PLAN, STATE_FAILED, lead, task, turn);
-            return Err(err.context(format!("Parallel coding planning failed for '{}'", lead.id)));
-        }
-    };
-    match planner::parse_plan(&output, workers) {
+    let duration = started.elapsed();
+    match result {
         Ok(plan) => {
             emit_turn_finished(
                 sink,
@@ -715,7 +783,11 @@ async fn run_plan_prompt(
             emit_parallel(sink, PHASE_PLAN, STATE_COMPLETED, lead, task, turn);
             Ok(plan)
         }
-        Err(err) => {
+        Err(PlanPromptFailure::Call(err)) => {
+            emit_parallel(sink, PHASE_PLAN, STATE_FAILED, lead, task, turn);
+            Err(err.context(format!("Parallel coding planning failed for '{}'", lead.id)))
+        }
+        Err(PlanPromptFailure::InvalidPlan(err)) => {
             emit_turn_finished(sink, turn, &lead.id, "Planning response rejected", duration);
             emit_parallel(sink, PHASE_PLAN, STATE_FAILED, lead, task, turn);
             Err(err.context(format!("Invalid plan from lead '{}'", lead.id)))
@@ -801,22 +873,44 @@ async fn run_project_worker(
     let mut attempt_prompt = prompt.clone();
     let mut retried = false;
     let contents = loop {
-        let (output, _) = runner::call_agent(hub, worker, attempt_prompt.clone()).await?;
+        // Project-scope coding generation, including worker edit patches, lead
+        // planning, integration review and conflict resolution, may need the
+        // extended Anthropic output ceiling. Exploration keeps the default.
+        let (output, _) = crate::providers::with_extended_anthropic_output(runner::call_agent(
+            hub,
+            worker,
+            attempt_prompt.clone(),
+        ))
+        .await?;
         match changes::apply_worker(tree.root(), candidate, &selected, &output) {
             Ok(contents) if !contents.is_empty() => break contents,
             Ok(_) => bail!(
                 "Worker '{}' response did not change or create any files",
                 worker.id
             ),
-            Err(err) if !retried && is_retryable_edit_context_error(&err) => {
+            Err(err) => {
+                let kind = if retried {
+                    None
+                } else {
+                    classify_retryable_edit_failure(&err)
+                };
+                let Some(kind) = kind else {
+                    return Err(
+                        err.context(format!("Worker '{}' returned invalid changes", worker.id))
+                    );
+                };
                 // The retry is a second paid call inside the same worker budget
                 // scope; refuse it when the budget cannot cover another call.
                 crate::runtime::budget::can_start_call()?;
                 retried = true;
-                attempt_prompt = prompts::project_worker_retry_prompt(&prompt);
-            }
-            Err(err) => {
-                return Err(err.context(format!("Worker '{}' returned invalid changes", worker.id)));
+                attempt_prompt = match kind {
+                    RetryableEditFailure::EditContext => {
+                        prompts::project_worker_retry_prompt(&prompt)
+                    }
+                    RetryableEditFailure::MalformedPatch => {
+                        prompts::project_worker_malformed_patch_retry_prompt(&prompt)
+                    }
+                };
             }
         }
     };
@@ -834,27 +928,45 @@ async fn run_project_worker(
     })
 }
 
-/// Whether a worker change error is a pre-write edit-context validation
-/// failure that may be retried once: the `before` anchor was not found or was
-/// not unique in the current selected file content.
-fn is_retryable_edit_context_error(err: &anyhow::Error) -> bool {
-    let mut retryable = false;
+/// Exact prefix emitted by `changes::parse_worker_answer` when the response is
+/// not one valid JSON patch object (for example a missing `summary` field).
+const MALFORMED_PATCH_ERROR_PREFIX: &str =
+    "Worker patch must be one JSON object with summary, edits and creates";
+
+/// Kind of pre-write worker response failure that may be retried once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryableEditFailure {
+    /// A `before` anchor was not found or not unique in the selected file.
+    EditContext,
+    /// The response was not one valid JSON patch object.
+    MalformedPatch,
+}
+
+/// Classify a worker change error that may be retried once before any write.
+///
+/// Both retryable kinds are rejected during pre-write validation. Errors raised
+/// while applying already-validated writes, or path safety errors, are never
+/// retried.
+fn classify_retryable_edit_failure(err: &anyhow::Error) -> Option<RetryableEditFailure> {
+    let mut kind = None;
     for cause in err.chain() {
         let message = cause.to_string();
         // Edit errors raised while applying already-validated writes are not
-        // pre-write context validation failures and must not be retried.
+        // pre-write failures and must not be retried.
         if message.starts_with("Worker edits could not be applied")
             || message.contains("cleanup failed")
         {
-            return false;
+            return None;
         }
         if message.starts_with("Edit context was not found in ")
             || message.starts_with("Edit context is not unique in ")
         {
-            retryable = true;
+            kind = Some(RetryableEditFailure::EditContext);
+        } else if message.starts_with(MALFORMED_PATCH_ERROR_PREFIX) {
+            kind = Some(RetryableEditFailure::MalformedPatch);
         }
     }
-    retryable
+    kind
 }
 
 /// Merge sparse project-scope worker maps. Missing paths are unchanged; new
@@ -1033,6 +1145,13 @@ fn project_union_bases(
 
     let mut bases: BTreeMap<String, ApprovedFile> = BTreeMap::new();
     for done in ordered {
+        // Index this worker's selected files once so large working sets avoid
+        // repeated linear searches for each changed path.
+        let own_selected: HashMap<&str, &ApprovedFile> = done
+            .selected
+            .iter()
+            .map(|file| (file.path.as_str(), file))
+            .collect();
         for path in done.contents.keys() {
             let normalized = api_patch::validate_path(path).map_err(|err| {
                 anyhow!(
@@ -1045,17 +1164,13 @@ fn project_union_bases(
                 bail!("Worker '{}' changed unnormalized path: {}", done.id, path);
             }
             if let Some(base) = selected.get(path) {
-                let own = done
-                    .selected
-                    .iter()
-                    .find(|file| &file.path == path)
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Worker '{}' attempted to create existing file {}",
-                            done.id,
-                            path
-                        )
-                    })?;
+                let own = *own_selected.get(path.as_str()).ok_or_else(|| {
+                    anyhow!(
+                        "Worker '{}' attempted to create existing file {}",
+                        done.id,
+                        path
+                    )
+                })?;
                 if !own.sha256.eq_ignore_ascii_case(&base.sha256) || own.content != base.content {
                     bail!(
                         "Worker '{}' changed {} from a different original digest",
@@ -1136,7 +1251,7 @@ async fn resolve_conflict(
         budget,
         lead.id.clone(),
         PHASE_CONFLICT.to_string(),
-        runner::call_agent(hub, lead, conflict_prompt),
+        call_project_agent(hub, lead, conflict_prompt, hub.project_scope),
     )
     .await;
     let (output, duration) = match result {

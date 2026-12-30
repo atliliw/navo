@@ -61,7 +61,7 @@ pub(super) fn apply(root: &Path, approved_files: &[ApprovedFile], answer: &str) 
             );
         }
         keys.insert(key, file.path.clone());
-        if crate::delivery::context::contains_credentials(&file.content) {
+        if crate::delivery::context::contains_credentials_in_file(&file.path, &file.content) {
             bail!(
                 "Selected file {} contains likely credentials and cannot be sent to a model",
                 clip(&file.path)
@@ -76,7 +76,7 @@ pub(super) fn apply(root: &Path, approved_files: &[ApprovedFile], answer: &str) 
         let (_, bytes, _) = read_current(root, &root_canonical, &file.path, &file.sha256)?;
         let content = String::from_utf8(bytes)
             .map_err(|_| anyhow::anyhow!("Approved file is not UTF-8 text: {}", file.path))?;
-        if crate::delivery::context::contains_credentials(&content) {
+        if crate::delivery::context::contains_credentials_in_file(&file.path, &content) {
             bail!(
                 "Selected file {} contains likely credentials and cannot be sent to a model",
                 clip(&file.path)
