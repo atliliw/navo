@@ -36,6 +36,10 @@ pub const USAGE_REASON_REQUEST_FAILED: &str = "request_failed";
 pub const USAGE_REASON_PROVIDER_OMITTED: &str = "provider_omitted";
 pub const USAGE_REASON_INTERRUPTED: &str = "interrupted";
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Optional positive limits for one queued execution.
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunLimits {
@@ -106,6 +110,11 @@ pub struct CallRecord {
     /// legacy records whose missing usage remains unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_reason: Option<String>,
+    /// Explicit retry marker set only for a missing API attempt that failed
+    /// with `transport_error` inside the project-scope API runner task-local
+    /// context. Other missing usage, including legacy records, stays false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transient_retry: bool,
     #[serde(default)]
     pub cache_read_tokens: u64,
     #[serde(default)]
@@ -285,6 +294,23 @@ impl Inner {
             });
             &mut self.phases[index]
         }
+    }
+
+    /// Missing usage that still requires strict blocking. Only attempts with
+    /// the explicit parallel transport retry marker may continue under a token
+    /// limit; inherited unknown or legacy missing usage is never exempted.
+    fn unverified_missing_usage(&self) -> u32 {
+        let retryable = self
+            .ledger
+            .iter()
+            .filter(|call| {
+                call.missing_usage
+                    && call.transient_retry
+                    && call.usage_reason.as_deref() == Some(USAGE_REASON_TRANSPORT_ERROR)
+            })
+            .count()
+            .min(u32::MAX as usize) as u32;
+        self.missing_usage.saturating_sub(retryable)
     }
 
     /// Resolve the profile ID that owns a phase. Reviewer phases use the
@@ -639,6 +665,7 @@ impl Budget {
                 // Reported usage, including an explicit zero, is never a
                 // missing-usage attempt.
                 call.usage_reason = None;
+                call.transient_retry = false;
                 reported_index = Some(index);
             }
         }
@@ -704,14 +731,18 @@ impl Budget {
     }
 
     /// Attach a missing-usage reason to one API reservation unless actual usage
-    /// was already reported for it.
+    /// was already reported for it. Only a transport failure observed inside
+    /// the project-scope API runner task-local context receives the explicit
+    /// retry marker used to keep transient retries moving under a token limit.
     fn set_call_usage_reason(&self, index: usize, reason: &str) {
+        let project_scoped = project_scope_active();
         let mut inner = self.lock();
         if inner.reported_calls.contains(&index) {
             return;
         }
         if let Some(call) = inner.ledger.get_mut(index) {
             call.usage_reason = Some(reason.to_string());
+            call.transient_retry = project_scoped && reason == USAGE_REASON_TRANSPORT_ERROR;
         }
     }
 
@@ -765,9 +796,14 @@ impl Budget {
                 // was cancelled or interrupted before reporting usage.
                 if api_attempt && call.usage_reason.is_none() {
                     call.usage_reason = Some(USAGE_REASON_INTERRUPTED.to_string());
+                    call.transient_retry = false;
+                }
+                if call.usage_reason.as_deref() != Some(USAGE_REASON_TRANSPORT_ERROR) {
+                    call.transient_retry = false;
                 }
             } else if reported {
                 call.usage_reason = None;
+                call.transient_retry = false;
             }
             if call.stop_reason.is_none() {
                 if budget_stop.is_some() {
@@ -832,8 +868,12 @@ fn call_gate(inner: &mut Inner) -> Result<()> {
             );
         }
         // Missing usage means the remaining token budget cannot be verified.
-        // Block further paid calls until a new budget or handoff is chosen.
-        if inner.missing_usage > 0 {
+        // Transient API transport failures inside the project-scope API runner
+        // context carry an explicit retry marker and may continue; all other
+        // missing usage (successful omissions, request failures, interruptions,
+        // legacy records and unflagged inherited calls) stays strictly blocked.
+        let unverified_missing = inner.unverified_missing_usage();
+        if unverified_missing > 0 {
             inner.stop_reason = Some(STOP_MISSING_USAGE.to_string());
             bail!("Cannot verify the remaining token budget because prior usage was not reported");
         }
@@ -982,12 +1022,26 @@ struct ParallelContext {
 tokio::task_local! {
     static BUDGET: Budget;
     static PARALLEL: ParallelContext;
+    /// Marks tasks running the project-scope API runner path.
+    static PROJECT_SCOPE: ();
     /// Ledger index of the call reserved by the current task.
     static CALL_INDEX: Cell<Option<usize>>;
 }
 
 fn parallel_context() -> Option<ParallelContext> {
     PARALLEL.try_with(Clone::clone).ok()
+}
+
+fn project_scope_active() -> bool {
+    PROJECT_SCOPE.try_with(|_| ()).is_ok()
+}
+
+/// Mark `future` as running the project-scope API runner path.
+///
+/// Only calls made inside this context may carry the transient transport retry
+/// marker; manual coding and ordinary parallel analysis stay strict.
+pub(crate) async fn project_scope<F: std::future::Future>(future: F) -> F::Output {
+    PROJECT_SCOPE.scope((), future).await
 }
 
 fn current_call_index() -> Option<usize> {
@@ -2151,6 +2205,543 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn parallel_transport_error_retry_keeps_attempts_and_exact_counts() {
+        let budget = Budget::new(
+            RunLimits {
+                max_reported_tokens: Some(100),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let scope_budget = budget.clone();
+        budget
+            .scope(async move {
+                parallel_scope(
+                    Some(scope_budget),
+                    "worker".to_string(),
+                    "implement".to_string(),
+                    project_scope(async {
+                        {
+                            let mut call = reserve_call()?.expect("budget context");
+                            call.mark_started();
+                            call.mark_api_attempt();
+                            call.mark_usage_reason(USAGE_REASON_TRANSPORT_ERROR);
+                        }
+                        {
+                            let mut call = reserve_call()?.expect("transient retry must continue");
+                            call.mark_started();
+                            call.mark_api_attempt();
+                            call.record_usage(6, 4, 1, 2, Some("end_turn"));
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    }),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+
+        let report = budget.report();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.reported_tokens, 10);
+        assert_eq!(report.missing_usage, 1);
+        assert_eq!(report.cache_read_tokens, 1);
+        assert_eq!(report.cache_write_tokens, 2);
+        assert!(report.stop_reason.is_none());
+        assert_eq!(report.ledger.len(), 2);
+        let failed = &report.ledger[0];
+        assert!(failed.missing_usage);
+        assert_eq!(
+            failed.usage_reason.as_deref(),
+            Some(USAGE_REASON_TRANSPORT_ERROR)
+        );
+        assert!(failed.transient_retry);
+        assert_eq!((failed.input_tokens, failed.output_tokens), (0, 0));
+        let retried = &report.ledger[1];
+        assert!(!retried.missing_usage);
+        assert!(!retried.transient_retry);
+        assert!(retried.usage_reason.is_none());
+        assert_eq!((retried.input_tokens, retried.output_tokens), (6, 4));
+        let phase = report
+            .phases
+            .iter()
+            .find(|phase| phase.phase == "implement")
+            .unwrap();
+        assert_eq!(phase.calls, 2);
+        assert_eq!(phase.reported_tokens, 10);
+        assert_eq!(phase.missing_usage, 1);
+    }
+
+    #[tokio::test]
+    async fn non_parallel_transport_error_is_not_exempted() {
+        let budget = Budget::new(
+            RunLimits {
+                max_reported_tokens: Some(100),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let result: Result<()> = budget
+            .scope(async {
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    call.mark_api_attempt();
+                    call.mark_usage_reason(USAGE_REASON_TRANSPORT_ERROR);
+                }
+                let err = reserve_call()
+                    .expect_err("non-parallel transport failure must block")
+                    .to_string();
+                assert!(err.contains("usage was not reported"), "{err}");
+                Ok(())
+            })
+            .await;
+        assert!(result.is_ok());
+        let report = budget.report();
+        assert_eq!(report.calls, 1);
+        assert_eq!(report.missing_usage, 1);
+        assert!(report.ledger[0].missing_usage);
+        assert!(!report.ledger[0].transient_retry);
+        assert_eq!(report.stop_reason.as_deref(), Some(STOP_MISSING_USAGE));
+    }
+
+    #[tokio::test]
+    async fn ordinary_parallel_transport_error_is_not_exempted() {
+        let budget = Budget::new(
+            RunLimits {
+                max_reported_tokens: Some(100),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let scope_budget = budget.clone();
+        budget
+            .scope(async move {
+                parallel_scope(
+                    Some(scope_budget),
+                    "worker".to_string(),
+                    "implement".to_string(),
+                    async {
+                        {
+                            let mut call = reserve_call()?.expect("budget context");
+                            call.mark_started();
+                            call.mark_api_attempt();
+                            call.mark_usage_reason(USAGE_REASON_TRANSPORT_ERROR);
+                        }
+                        let err = reserve_call()
+                            .expect_err("ordinary parallel transport failure must block")
+                            .to_string();
+                        assert!(err.contains("usage was not reported"), "{err}");
+                        Ok::<_, anyhow::Error>(())
+                    },
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        let report = budget.report();
+        assert_eq!(report.calls, 1);
+        assert_eq!(report.missing_usage, 1);
+        assert!(report.ledger[0].missing_usage);
+        assert!(!report.ledger[0].transient_retry);
+        assert_eq!(
+            report.ledger[0].usage_reason.as_deref(),
+            Some(USAGE_REASON_TRANSPORT_ERROR)
+        );
+        assert_eq!(report.stop_reason.as_deref(), Some(STOP_MISSING_USAGE));
+    }
+
+    #[tokio::test]
+    async fn parallel_non_transport_and_interrupted_missing_usage_stay_strict() {
+        for reason in [
+            Some(USAGE_REASON_PROVIDER_OMITTED),
+            Some(USAGE_REASON_REQUEST_FAILED),
+            None,
+        ] {
+            let budget = Budget::new(
+                RunLimits {
+                    max_reported_tokens: Some(100),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let scope_budget = budget.clone();
+            budget
+                .scope(async move {
+                    parallel_scope(
+                        Some(scope_budget),
+                        "worker".to_string(),
+                        "implement".to_string(),
+                        async move {
+                            {
+                                let mut call = reserve_call()?.expect("budget context");
+                                call.mark_started();
+                                call.mark_api_attempt();
+                                if let Some(reason) = reason {
+                                    call.mark_usage_reason(reason);
+                                }
+                            }
+                            let err = reserve_call()
+                                .expect_err("non-transport missing usage must block")
+                                .to_string();
+                            assert!(err.contains("usage was not reported"), "{err}");
+                            Ok::<_, anyhow::Error>(())
+                        },
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+            let report = budget.report();
+            assert_eq!(report.calls, 1);
+            assert_eq!(report.missing_usage, 1);
+            assert_eq!(report.reported_tokens, 0);
+            assert!(report.ledger[0].missing_usage);
+            assert!(!report.ledger[0].transient_retry);
+            let expected = reason.unwrap_or(USAGE_REASON_INTERRUPTED);
+            assert_eq!(report.ledger[0].usage_reason.as_deref(), Some(expected));
+            assert_eq!(report.stop_reason.as_deref(), Some(STOP_MISSING_USAGE));
+        }
+    }
+
+    #[tokio::test]
+    async fn inherited_transport_retry_allows_retry_and_preserves_prior_ledger() {
+        let parent = Budget::new(
+            RunLimits {
+                max_reported_tokens: Some(100),
+                max_agent_calls: Some(5),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let parent_budget = parent.clone();
+        parent
+            .scope(async move {
+                parallel_scope(
+                    Some(parent_budget),
+                    "worker".to_string(),
+                    "implement".to_string(),
+                    project_scope(async {
+                        {
+                            let mut call = reserve_call()?.expect("budget context");
+                            call.mark_started();
+                            call.mark_api_attempt();
+                            call.mark_usage_reason(USAGE_REASON_TRANSPORT_ERROR);
+                        }
+                        {
+                            let mut call = reserve_call()?.expect("parent transient retry allowed");
+                            call.mark_started();
+                            call.mark_api_attempt();
+                            call.record_usage(3, 4, 0, 0, Some("end_turn"));
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    }),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        let prior = parent.report();
+        assert_eq!(prior.calls, 2);
+        assert_eq!(prior.reported_tokens, 7);
+        assert_eq!(prior.missing_usage, 1);
+        assert!(prior.ledger[0].transient_retry);
+        let parent_call_id = prior.ledger[0].call_id.clone();
+
+        let child = Budget::new(
+            RunLimits {
+                max_reported_tokens: Some(100),
+                max_agent_calls: Some(5),
+                ..Default::default()
+            },
+            Some(prior.clone()),
+        )
+        .unwrap();
+        child
+            .scope(async {
+                let mut call = reserve_call()?.expect("inherited transient retry must continue");
+                call.mark_started();
+                call.mark_api_attempt();
+                call.record_usage(10, 5, 1, 0, Some("end_turn"));
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let report = child.report();
+        assert_eq!(report.calls, 3);
+        assert_eq!(report.reported_tokens, 22);
+        assert_eq!(report.missing_usage, 1);
+        assert_eq!(report.inherited_calls, 2);
+        assert_eq!(report.ledger.len(), 3);
+        assert_eq!(report.ledger[0].call_id, parent_call_id);
+        assert!(report.ledger[0].missing_usage);
+        assert!(report.ledger[0].transient_retry);
+        assert_eq!(
+            report.ledger[0].usage_reason.as_deref(),
+            Some(USAGE_REASON_TRANSPORT_ERROR)
+        );
+        assert!(!report.ledger[1].transient_retry);
+        assert!(!report.ledger[2].missing_usage);
+        assert!(!report.ledger[2].transient_retry);
+        assert_eq!(
+            (
+                report.ledger[2].input_tokens,
+                report.ledger[2].output_tokens
+            ),
+            (10, 5)
+        );
+        assert!(report.stop_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn inherited_missing_without_transport_flag_still_blocks() {
+        let legacy = BudgetReport {
+            calls: 1,
+            missing_usage: 1,
+            ..BudgetReport::default()
+        };
+        let child = Budget::new(
+            RunLimits {
+                max_reported_tokens: Some(100),
+                ..Default::default()
+            },
+            Some(legacy),
+        )
+        .unwrap();
+        let result: Result<()> = child
+            .scope(async {
+                let err = reserve_call()
+                    .expect_err("legacy missing usage must block")
+                    .to_string();
+                assert!(err.contains("usage was not reported"), "{err}");
+                Ok(())
+            })
+            .await;
+        assert!(result.is_ok());
+        let report = child.report();
+        assert_eq!(report.missing_usage, 1);
+        assert!(report.ledger.is_empty());
+        assert_eq!(report.stop_reason.as_deref(), Some(STOP_MISSING_USAGE));
+
+        // Mixed inherited ledger: one marked transport retry and one unflagged
+        // missing entry must remain blocked because one cannot be verified.
+        let mixed = BudgetReport {
+            calls: 2,
+            missing_usage: 2,
+            ledger: vec![
+                CallRecord {
+                    call_id: "transport".into(),
+                    phase: "implement".into(),
+                    profile_id: "worker".into(),
+                    missing_usage: true,
+                    usage_reason: Some(USAGE_REASON_TRANSPORT_ERROR.into()),
+                    transient_retry: true,
+                    ..CallRecord::default()
+                },
+                CallRecord {
+                    call_id: "unknown".into(),
+                    phase: "implement".into(),
+                    profile_id: "worker".into(),
+                    missing_usage: true,
+                    ..CallRecord::default()
+                },
+            ],
+            ..BudgetReport::default()
+        };
+        let child = Budget::new(
+            RunLimits {
+                max_reported_tokens: Some(100),
+                ..Default::default()
+            },
+            Some(mixed),
+        )
+        .unwrap();
+        let result: Result<()> = child
+            .scope(async {
+                let err = reserve_call()
+                    .expect_err("mixed inherited missing usage must block")
+                    .to_string();
+                assert!(err.contains("usage was not reported"), "{err}");
+                Ok(())
+            })
+            .await;
+        assert!(result.is_ok());
+        let report = child.report();
+        assert_eq!(report.inherited_calls, 2);
+        assert_eq!(report.missing_usage, 2);
+        assert!(report.ledger[0].transient_retry);
+        assert!(!report.ledger[1].transient_retry);
+        assert_eq!(report.stop_reason.as_deref(), Some(STOP_MISSING_USAGE));
+    }
+
+    #[tokio::test]
+    async fn parallel_transient_retry_respects_token_and_call_cap_boundaries() {
+        let budget = Budget::new(
+            RunLimits {
+                max_reported_tokens: Some(10),
+                max_agent_calls: Some(10),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let scope_budget = budget.clone();
+        budget
+            .scope(async move {
+                parallel_scope(
+                    Some(scope_budget),
+                    "worker".to_string(),
+                    "implement".to_string(),
+                    project_scope(async {
+                        {
+                            let mut call = reserve_call()?.expect("budget context");
+                            call.mark_started();
+                            call.mark_api_attempt();
+                            call.record_usage(6, 3, 0, 0, Some("end_turn"));
+                        }
+                        {
+                            let mut call = reserve_call()?.expect("below token cap");
+                            call.mark_started();
+                            call.mark_api_attempt();
+                            call.mark_usage_reason(USAGE_REASON_TRANSPORT_ERROR);
+                        }
+                        {
+                            let mut call =
+                                reserve_call()?.expect("transient retry below token cap");
+                            call.mark_started();
+                            call.mark_api_attempt();
+                            call.record_usage(1, 0, 0, 0, Some("end_turn"));
+                        }
+                        let err = reserve_call()
+                            .expect_err("exact reported token cap must block")
+                            .to_string();
+                        assert!(err.contains("token limit"), "{err}");
+                        Ok::<_, anyhow::Error>(())
+                    }),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        let report = budget.report();
+        assert_eq!(report.calls, 3);
+        assert_eq!(report.reported_tokens, 10);
+        assert_eq!(report.missing_usage, 1);
+        assert!(report.ledger[1].transient_retry);
+        assert_eq!(
+            report.stop_reason.as_deref(),
+            Some(STOP_MAX_REPORTED_TOKENS)
+        );
+
+        let budget = Budget::new(
+            RunLimits {
+                max_reported_tokens: Some(100),
+                max_agent_calls: Some(2),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let scope_budget = budget.clone();
+        budget
+            .scope(async move {
+                parallel_scope(
+                    Some(scope_budget),
+                    "worker".to_string(),
+                    "implement".to_string(),
+                    project_scope(async {
+                        {
+                            let mut call = reserve_call()?.expect("budget context");
+                            call.mark_started();
+                            call.mark_api_attempt();
+                            call.mark_usage_reason(USAGE_REASON_TRANSPORT_ERROR);
+                        }
+                        {
+                            let mut call = reserve_call()?.expect("transient retry under call cap");
+                            call.mark_started();
+                            call.mark_api_attempt();
+                            call.record_usage(2, 3, 0, 0, Some("end_turn"));
+                        }
+                        let err = reserve_call()
+                            .expect_err("call cap must block transient retries")
+                            .to_string();
+                        assert!(err.contains("call limit"), "{err}");
+                        Ok::<_, anyhow::Error>(())
+                    }),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        let report = budget.report();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.reported_tokens, 5);
+        assert_eq!(report.missing_usage, 1);
+        assert!(report.ledger[0].transient_retry);
+        assert_eq!(report.stop_reason.as_deref(), Some(STOP_MAX_AGENT_CALLS));
+
+        let prior = BudgetReport {
+            elapsed_ms: 1000,
+            calls: 1,
+            missing_usage: 1,
+            ledger: vec![CallRecord {
+                call_id: "transport".into(),
+                phase: "implement".into(),
+                profile_id: "worker".into(),
+                missing_usage: true,
+                usage_reason: Some(USAGE_REASON_TRANSPORT_ERROR.into()),
+                transient_retry: true,
+                ..CallRecord::default()
+            }],
+            ..BudgetReport::default()
+        };
+        let budget = Budget::new(
+            RunLimits {
+                max_seconds: Some(1),
+                max_reported_tokens: Some(100),
+                ..Default::default()
+            },
+            Some(prior),
+        )
+        .unwrap();
+        let result: Result<()> = budget.scope(async { Ok::<_, anyhow::Error>(()) }).await;
+        assert!(result.is_err());
+        let report = budget.report();
+        assert_eq!(report.stop_reason.as_deref(), Some(STOP_MAX_SECONDS));
+        assert_eq!(report.reported_tokens, 0);
+    }
+
+    #[test]
+    fn transient_retry_flag_round_trips_and_defaults_false() {
+        let flagged = CallRecord {
+            call_id: "transport".into(),
+            phase: "implement".into(),
+            profile_id: "worker".into(),
+            missing_usage: true,
+            usage_reason: Some(USAGE_REASON_TRANSPORT_ERROR.into()),
+            transient_retry: true,
+            ..CallRecord::default()
+        };
+        let json = serde_json::to_string(&flagged).unwrap();
+        let restored: CallRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, flagged);
+
+        let legacy = serde_json::json!({
+            "call_id": "legacy",
+            "missing_usage": true,
+            "usage_reason": USAGE_REASON_TRANSPORT_ERROR
+        });
+        let legacy: CallRecord = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.missing_usage);
+        assert!(!legacy.transient_retry);
+    }
+
     #[test]
     fn legacy_call_records_without_usage_reason_deserialize_as_unknown() {
         let old = serde_json::json!({
@@ -2167,6 +2758,7 @@ mod tests {
         let call: CallRecord = serde_json::from_value(old).unwrap();
         assert!(call.missing_usage);
         assert!(call.usage_reason.is_none());
+        assert!(!call.transient_retry);
         assert_eq!(call.call_id, "legacy");
     }
 }

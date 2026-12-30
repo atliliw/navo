@@ -175,6 +175,12 @@ function usageSummaryTokensText(r) {
   return '';
 }
 function row(parent, r, compact = false) {
+  const stopKey =
+    r.budget && typeof budgetStopReasonKey === 'function'
+      ? budgetStopReasonKey(r.budget)
+      : r.budget?.stop_reason
+        ? stopReasonKey(r.budget.stop_reason)
+        : '';
   const b = action(parent, '', () => openSession(r.id), 'taskrow');
   node('i', '', r.status, b);
   const text = node('div', '', 'rowbody', b);
@@ -205,7 +211,7 @@ function row(parent, r, compact = false) {
       !compact && r.delivery && !r.delivery.check_only && r.isolate === false
         ? t('Direct project folder')
         : null,
-      !compact && r.budget?.stop_reason ? t(stopReasonKey(r.budget.stop_reason)) : null,
+      !compact && stopKey ? t(stopKey) : null,
       !compact && r.budget?.missing_usage ? t('Missing usage') : null,
     ]
       .filter(Boolean)

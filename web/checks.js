@@ -57,8 +57,14 @@ function verificationSummary(run, translate) {
       lines.push(
         t('Some agent calls did not report usage; remaining token budget cannot be confirmed.'),
       );
-    if (run.budget.stop_reason)
-      lines.push(t('Stop reason') + ' · ' + String(run.budget.stop_reason));
+    if (run.budget.stop_reason) {
+      const transportOnly =
+        run.budget.stop_reason === 'missing_usage' &&
+        typeof budgetTransportOnlyMissing === 'function' &&
+        budgetTransportOnlyMissing(run.budget);
+      if (!transportOnly)
+        lines.push(t('Stop reason') + ' · ' + String(run.budget.stop_reason));
+    }
   }
   if (run.delivery.suite === 'cargo')
     lines.push(

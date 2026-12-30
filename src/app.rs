@@ -17,6 +17,7 @@ mod history;
 mod originals;
 mod project_policy;
 mod recall;
+pub(crate) mod recovery;
 mod usage;
 mod workspaces;
 pub use recall::{Excerpt, Selection};
@@ -245,13 +246,74 @@ struct PendingRecoveryEntry {
     responder: tokio::sync::oneshot::Sender<String>,
 }
 
-/// Transient registry of paused API requests keyed by session and recovery id.
-#[derive(Default)]
+/// Transient registry of paused API requests and their durable recovery state.
 pub(crate) struct RecoveryBroker {
     entries: Mutex<Vec<PendingRecoveryEntry>>,
+    durable: Arc<recovery::RecoveryManager>,
+}
+
+impl Default for RecoveryBroker {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            durable: Arc::new(recovery::RecoveryManager::default()),
+        }
+    }
 }
 
 impl RecoveryBroker {
+    /// Load a broker with any durable recovery journals under `data_dir`.
+    pub(crate) fn load(data_dir: &Path) -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            durable: Arc::new(recovery::RecoveryManager::load(data_dir)),
+        }
+    }
+
+    /// Shared durable manager used by coordinators and handlers.
+    pub(crate) fn manager(&self) -> Arc<recovery::RecoveryManager> {
+        self.durable.clone()
+    }
+
+    pub(crate) fn install_coordinator(
+        &self,
+        session_id: &str,
+        coordinator: Arc<recovery::RecoveryCoordinator>,
+    ) {
+        self.durable.install_coordinator(session_id, coordinator);
+    }
+
+    pub(crate) fn coordinator(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<recovery::RecoveryCoordinator>> {
+        self.durable.coordinator(session_id)
+    }
+
+    pub(crate) fn journal_for(&self, session_id: &str) -> Option<recovery::RecoveryJournal> {
+        self.durable.journal_for(session_id)
+    }
+
+    pub(crate) fn restart_pending_for(&self, session_id: &str) -> Vec<PendingRecovery> {
+        self.durable.restart_pending_for(session_id)
+    }
+
+    pub(crate) fn has_journal(&self, session_id: &str) -> bool {
+        self.durable.has_journal(session_id)
+    }
+
+    pub(crate) fn claim_restart(
+        &self,
+        session_id: &str,
+        recovery_id: &str,
+        profile_id: &str,
+    ) -> std::result::Result<recovery::RecoveryJournal, recovery::ClaimError> {
+        self.durable.claim(session_id, recovery_id, profile_id)
+    }
+
+    pub(crate) fn prune_journals(&self, keep: impl Fn(&str) -> bool) {
+        self.durable.prune(keep);
+    }
     /// Register one paused request and return its public descriptor plus the
     /// receiver that resolves with the selected profile id.
     pub(crate) fn register(
@@ -291,12 +353,14 @@ impl RecoveryBroker {
         }
     }
 
-    /// Drop every paused request for a cancelled or finished session.
+    /// Drop every paused request and durable journal for a cancelled or
+    /// finished session.
     pub(crate) fn clear_session(&self, session_id: &str) {
         self.entries
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .retain(|entry| entry.session_id != session_id);
+        self.durable.cancel_session(session_id);
     }
 
     /// Pending requests for one session in registration order.
@@ -490,6 +554,13 @@ impl SessionStore {
         if let Err(error) = crate::workspace::WorkspaceManager::recover(&data_dir) {
             eprintln!("navo: workspace recovery failed: {error}");
         }
+        let recoveries = Arc::new(RecoveryBroker::load(&data_dir));
+        // Only interrupted failed sessions may expose restart-pending journals.
+        recoveries.prune_journals(|id| {
+            sessions
+                .get(id)
+                .is_some_and(|record| record.status == SessionStatus::Failed)
+        });
         Arc::new(Self {
             baselines: crate::delivery::Baselines::desktop(&data_dir),
             projects: crate::projects::Projects::new(&data_dir),
@@ -500,7 +571,7 @@ impl SessionStore {
             budgets: Mutex::new(HashMap::new()),
             steers: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(handoffs::HandoffStore::default()),
-            recoveries: Arc::new(RecoveryBroker::default()),
+            recoveries,
             sessions: Mutex::new(History::restore(sessions)),
         })
     }
@@ -1174,13 +1245,19 @@ async fn cancel_session(
     State(state): State<DesktopState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let tx = state
-        .sessions
-        .stops
-        .lock()
-        .unwrap()
-        .remove(&id)
-        .ok_or_else(|| ApiError(StatusCode::CONFLICT, "Task is no longer active".into()))?;
+    let tx = state.sessions.stops.lock().unwrap().remove(&id);
+    let Some(tx) = tx else {
+        // A restarted failed session has no live task, but cancelling its
+        // durable pending recovery must still reject later stale requests.
+        if state.sessions.recoveries.has_journal(&id) {
+            state.sessions.recoveries.clear_session(&id);
+            return Ok(StatusCode::ACCEPTED);
+        }
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "Task is no longer active".into(),
+        ));
+    };
     // Close the steering handle immediately so a concurrent steer cannot bind
     // to a turn that is already being cancelled.
     if let Some(handle) = state
@@ -1193,7 +1270,7 @@ async fn cancel_session(
         handle.close();
     }
     let _ = tx.send(());
-    // Drop any paused recovery wait immediately so stale requests are rejected.
+    // Drop any paused recovery wait and durable journal immediately.
     state.sessions.recoveries.clear_session(&id);
     Ok(StatusCode::ACCEPTED)
 }
@@ -1217,27 +1294,80 @@ async fn recover_session(
             "recovery_id and profile_id are required",
         ));
     }
-    state
+    let record = state
         .sessions
         .get(&id)
         .ok_or_else(|| ApiError::not_found("session not found"))?;
+    // A live waiter resolves in place exactly as before.
     match state
         .sessions
         .recoveries
         .resolve(&id, &recovery_id, &profile_id)
     {
-        Ok(profile_id) => Ok(Json(json!({
-            "ok": true,
-            "recovery_id": recovery_id,
-            "profile_id": profile_id,
-        }))),
-        Err(RecoveryResolveError::Stale) => {
-            Err(ApiError::conflict("Recovery request is no longer pending"))
+        Ok(profile_id) => {
+            if let Some(coordinator) = state.sessions.recoveries.coordinator(&id) {
+                if let Err(error) = coordinator.remove_pending(&recovery_id) {
+                    eprintln!("navo: cannot update recovery journal: {error}");
+                }
+            }
+            return Ok(Json(json!({
+                "ok": true,
+                "recovery_id": recovery_id,
+                "profile_id": profile_id,
+            })));
         }
-        Err(RecoveryResolveError::NotAllowed) => Err(ApiError::bad_request(
-            "Selected recovery profile is not an approved editable API teammate",
-        )),
+        Err(RecoveryResolveError::NotAllowed) => {
+            return Err(ApiError::bad_request(
+                "Selected recovery profile is not an approved editable API teammate",
+            ))
+        }
+        Err(RecoveryResolveError::Stale) => {}
     }
+    // After a restart there is no live waiter: a matching journal entry launches
+    // one linked continuation through the validated create path.
+    let Some(journal) = state.sessions.recoveries.journal_for(&id) else {
+        return Err(ApiError::conflict("Recovery request is no longer pending"));
+    };
+    let Some(pending) = journal
+        .pending
+        .iter()
+        .find(|pending| pending.id == recovery_id)
+        .cloned()
+    else {
+        return Err(ApiError::conflict("Recovery request is no longer pending"));
+    };
+    if !pending.options.iter().any(|option| option.id == profile_id) {
+        return Err(ApiError::bad_request(
+            "Selected recovery profile is not an approved editable API teammate",
+        ));
+    }
+    recovery::validate_restart_continuation(&state, &record, &journal)?;
+    let journal = match state
+        .sessions
+        .recoveries
+        .claim_restart(&id, &recovery_id, &profile_id)
+    {
+        Ok(journal) => journal,
+        Err(recovery::ClaimError::Stale) => {
+            return Err(ApiError::conflict("Recovery request is no longer pending"))
+        }
+        Err(recovery::ClaimError::NotAllowed) => {
+            return Err(ApiError::bad_request(
+                "Selected recovery profile is not an approved editable API teammate",
+            ))
+        }
+        Err(recovery::ClaimError::Store(error)) => {
+            eprintln!("navo: cannot consume recovery journal: {error}");
+            return Err(ApiError::internal("Cannot consume recovery journal"));
+        }
+    };
+    let continuation = journal
+        .continuation(&pending, profile_id)
+        .map_err(ApiError::conflict)?;
+    let raw_request = journal.request.clone();
+    // Box the large continuation future for the same stack reason as create_session.
+    let record = Box::pin(create_session_inner(state, raw_request, Some(continuation))).await?;
+    Ok(Json(json!({ "session_id": record.id })))
 }
 
 /// Request body for a same-turn steering instruction. `task` and `message`
@@ -1668,8 +1798,31 @@ async fn list_sessions(State(state): State<DesktopState>) -> Json<Vec<SessionSum
 
 async fn create_session(
     State(state): State<DesktopState>,
-    Json(mut request): Json<CreateSessionRequest>,
+    Json(raw_request): Json<serde_json::Value>,
 ) -> Result<(StatusCode, Json<SessionRecord>), ApiError> {
+    // Box the large session creation future so debug builds do not overflow
+    // the worker stack while polling it.
+    let record = Box::pin(create_session_inner(state, raw_request, None)).await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+/// Shared validated session creation used by HTTP and restart continuations.
+async fn create_session_inner(
+    state: DesktopState,
+    raw_request: serde_json::Value,
+    continuation: Option<recovery::RecoveryContinuation>,
+) -> Result<SessionRecord, ApiError> {
+    let snapshot_request = recovery::sanitize_request_json(&raw_request)?;
+    let mut request: CreateSessionRequest = serde_json::from_value(raw_request)
+        .map_err(|err| ApiError(StatusCode::UNPROCESSABLE_ENTITY, err.to_string()))?;
+    if let Some(cont) = &continuation {
+        // Internal recovery args pin the original validated snapshot without
+        // trusting new client choices. Parent linkage is applied after normal
+        // parallel validation, which forbids handoff parents.
+        request.project = Some(PathBuf::from(&cont.workspace));
+        request.revision = Some(cont.registry_revision);
+        request.connection_revisions = Some(cont.connection_revisions.clone());
+    }
     let plan = request.delivery;
     if request.parallel_ids.is_some() {
         validate_parallel_options(&request, state.hub.peer_review)
@@ -1742,6 +1895,21 @@ async fn create_session(
     let peer_review = request.peer_review.unwrap_or(state.hub.peer_review);
     let project = stable_workspace_path(&resolve_project(&state, request.project.as_deref())?);
     let workspace = project.display().to_string();
+    if let Some(cont) = &continuation {
+        if workspace != cont.workspace {
+            return Err(ApiError::conflict(
+                "Recovery workspace changed since the snapshot",
+            ));
+        }
+        let current_head = crate::workspace::discover_repository(&project)
+            .map(|repo| repo.head)
+            .map_err(|_| ApiError::conflict("Workspace is unavailable for recovery"))?;
+        if current_head != cont.project_head {
+            return Err(ApiError::conflict(
+                "Workspace HEAD changed since the recovery snapshot",
+            ));
+        }
+    }
     // A fresh verified task with no explicit choice uses the project's saved
     // implementer. Explicit profile, workflow and lead choices stay manual,
     // and projects without a policy keep the original global default.
@@ -1760,8 +1928,8 @@ async fn create_session(
             }
         }
     }
-    let (assignment, parallel_workers) = if check_only {
-        (None, Vec::new())
+    let (assignment, parallel_workers, registry_revision) = if check_only {
+        (None, Vec::new(), 0)
     } else {
         let guard = state.sessions.registry.lock().unwrap();
         let registry = guard.as_ref().map_err(|e| ApiError::internal(e.clone()))?;
@@ -1771,6 +1939,7 @@ async fn create_session(
                 "Agent configuration changed. Refresh before submitting.".into(),
             ));
         }
+        let registry_revision = registry.revision;
         let (peer, reviewer, workflow) = if parallel_requested {
             (false, None, None)
         } else {
@@ -1794,8 +1963,13 @@ async fn create_session(
         } else {
             Vec::new()
         };
-        (Some(assignment), workers)
+        (Some(assignment), workers, registry_revision)
     };
+    if let Some(cont) = &continuation {
+        recovery::verify_team(&cont.team, assignment.as_ref(), &parallel_workers)
+            .map_err(ApiError::conflict)?;
+        recovery::validate_prior_budget(&cont.budget).map_err(ApiError::conflict)?;
+    }
     if parallel_coding {
         let lead = assignment
             .as_ref()
@@ -1959,7 +2133,20 @@ async fn create_session(
             request.new_baseline || request.resume_candidate,
         )?;
     }
-    let references = recall::resolve(&state.sessions.lock(), &workspace, &request.references)?;
+    let references = if let Some(cont) = &continuation {
+        cont.references.clone()
+    } else {
+        recall::resolve(&state.sessions.lock(), &workspace, &request.references)?
+    };
+    let project_head = if let Some(cont) = &continuation {
+        cont.project_head.clone()
+    } else if project_scope && parallel_coding {
+        crate::workspace::discover_repository(&project)
+            .map(|repo| repo.head)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let now = now_ms();
     let isolated = request.isolate;
     let request_limits = request.limits;
@@ -1980,7 +2167,10 @@ async fn create_session(
         references: references.clone(),
         id: uuid::Uuid::new_v4().to_string(),
         task: task.clone(),
-        parent_id: request.parent_id,
+        parent_id: continuation
+            .as_ref()
+            .map(|cont| cont.original_session_id.clone())
+            .or(request.parent_id),
         live: String::new(),
         usage: None,
         delivery: plan,
@@ -2041,16 +2231,54 @@ async fn create_session(
             assignment.configure(&mut hub, state.mock);
         }
     }
-    let recovery_scope = if project_scope && parallel_coding {
+    let recovery_team = if project_scope && parallel_coding {
         let mut team = Vec::new();
         if let Some(assignment) = assignment.as_ref() {
             team.push(assignment.lead.clone());
         }
         team.extend(parallel_workers.iter().cloned());
+        team
+    } else {
+        Vec::new()
+    };
+    let recovery_continuation = continuation.is_some();
+    let continuation_prior_budget = continuation.as_ref().map(|cont| cont.budget.clone());
+    let continuation_limits = continuation.as_ref().map(|cont| cont.budget.limits);
+    if project_scope && parallel_coding {
+        let snapshot = recovery::RecoverySnapshot {
+            workspace: record.workspace.clone(),
+            project_head: project_head.clone(),
+            request: snapshot_request.clone(),
+            team: recovery_team.clone(),
+            registry_revision,
+            connection_revisions: hub.connection_revisions.clone(),
+            references: references.clone(),
+        };
+        let manager = state.sessions.recoveries.manager();
+        let coordinator = if let Some(cont) = continuation.as_ref() {
+            recovery::RecoveryCoordinator::continuation(
+                manager,
+                session_id.clone(),
+                snapshot,
+                cont.outputs.clone(),
+                cont.budget.clone(),
+                cont.override_role.clone(),
+                cont.override_invocation,
+                cont.override_executor.clone(),
+            )
+        } else {
+            recovery::RecoveryCoordinator::new(manager, session_id.clone(), snapshot)
+        };
+        state
+            .sessions
+            .recoveries
+            .install_coordinator(&session_id, coordinator);
+    }
+    let recovery_scope = if project_scope && parallel_coding {
         Some(RecoveryScope {
             broker: state.sessions.recoveries.clone(),
             session_id: session_id.clone(),
-            team,
+            team: recovery_team,
         })
     } else {
         None
@@ -2117,7 +2345,9 @@ async fn create_session(
                 }
             }
             // Drop the history lock before updating a failed session.
-            let prompt = if check_only {
+            // Recovery continuations replay the original task and references
+            // without appending intervening conversation turns to the prompt.
+            let prompt = if check_only || recovery_continuation {
                 Ok(task.clone())
             } else {
                 sessions
@@ -2146,16 +2376,22 @@ async fn create_session(
             if let Some(r) = sessions.lock().get_mut(&session_id) {
                 r.status = SessionStatus::Running;
             }
-            // Only an explicit repair handoff inherits the parent's remaining
-            // budget. Unrelated continuation turns start fresh instead of
-            // inheriting an exhausted parent budget.
-            let prior = handoff_prior_budget(resume_candidate, || {
-                parent_id.as_deref().and_then(|pid| {
-                    let history = sessions.lock();
-                    history.get(pid).and_then(|p| p.budget.clone())
+            // Recovery continuations inherit the exact cumulative prior budget
+            // validated with the journal snapshot. Other turns keep the existing
+            // handoff-only inheritance rule.
+            let prior = if recovery_continuation {
+                continuation_prior_budget.clone()
+            } else {
+                handoff_prior_budget(resume_candidate, || {
+                    parent_id.as_deref().and_then(|pid| {
+                        let history = sessions.lock();
+                        history.get(pid).and_then(|p| p.budget.clone())
+                    })
                 })
-            });
-            let limits = if resume_candidate {
+            };
+            let limits = if recovery_continuation {
+                continuation_limits.unwrap_or_default()
+            } else if resume_candidate {
                 match resolve_handoff_limits(request_limits, prior.as_ref()) {
                     Ok(limits) => limits,
                     Err(message) => {
@@ -2436,7 +2672,7 @@ async fn create_session(
         sessions.recoveries.clear_session(&session_id);
     });
 
-    Ok((StatusCode::CREATED, Json(record)))
+    Ok(record)
 }
 
 async fn get_session(
@@ -2447,7 +2683,18 @@ async fn get_session(
         .sessions
         .get(&id)
         .ok_or_else(|| ApiError::not_found("session not found"))?;
-    let pending = state.sessions.recoveries.pending_for(&id);
+    let mut pending = state.sessions.recoveries.pending_for(&id);
+    let restart_pending = if record.status == SessionStatus::Failed {
+        state.sessions.recoveries.restart_pending_for(&id)
+    } else {
+        Vec::new()
+    };
+    let restart_recoverable = !restart_pending.is_empty();
+    for item in restart_pending {
+        if !pending.iter().any(|existing| existing.id == item.id) {
+            pending.push(item);
+        }
+    }
     let mut value =
         serde_json::to_value(&record).map_err(|err| ApiError::internal(err.to_string()))?;
     if let Some(object) = value.as_object_mut() {
@@ -2455,6 +2702,7 @@ async fn get_session(
             "pending_recoveries".into(),
             serde_json::to_value(pending).map_err(|err| ApiError::internal(err.to_string()))?,
         );
+        object.insert("restart_recoverable".into(), json!(restart_recoverable));
     }
     Ok(Json(value))
 }

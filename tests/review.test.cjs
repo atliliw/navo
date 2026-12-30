@@ -5,6 +5,9 @@ const {
   limitsFromBudget,
   budgetModel,
   budgetOverview,
+  budgetTransportOnlyMissing,
+  effectiveBudgetStopReason,
+  budgetStopReasonKey,
   stopReasonKey,
   budgetStopNextKey,
   looksLikeTestPath,
@@ -190,6 +193,52 @@ test('budget report marks missing usage and never claims a known token remainder
     missing: 1,
     stopped: 1,
   });
+});
+
+test('transport-only missing usage requires flagged transient retries for every missing call', () => {
+  const retry = {
+    missing_usage: true,
+    usage_reason: 'transport_error',
+    transient_retry: true,
+  };
+  assert.equal(budgetTransportOnlyMissing({ missing_usage: 1, ledger: [retry] }), true);
+  assert.equal(
+    budgetTransportOnlyMissing({
+      missing_usage: 2,
+      ledger: [retry, { ...retry, call_id: 'b' }, { missing_usage: false }],
+    }),
+    true,
+  );
+  // Older records without the transient_retry flag stay treated as real missing usage.
+  assert.equal(
+    budgetTransportOnlyMissing({
+      missing_usage: 1,
+      ledger: [{ missing_usage: true, usage_reason: 'transport_error' }],
+    }),
+    false,
+  );
+  assert.equal(
+    budgetTransportOnlyMissing({
+      missing_usage: 1,
+      ledger: [{ ...retry, transient_retry: false }],
+    }),
+    false,
+  );
+  // The flag alone is not enough; a transport reason must also be recorded.
+  assert.equal(
+    budgetTransportOnlyMissing({
+      missing_usage: 1,
+      ledger: [{ ...retry, usage_reason: 'request_failed' }],
+    }),
+    false,
+  );
+  // The flagged missing count must match the recorded missing usage exactly.
+  assert.equal(budgetTransportOnlyMissing({ missing_usage: 2, ledger: [retry] }), false);
+  assert.equal(
+    budgetTransportOnlyMissing({ missing_usage: 1, ledger: [retry, { ...retry, call_id: 'b' }] }),
+    false,
+  );
+  assert.equal(budgetTransportOnlyMissing({ missing_usage: 0, ledger: [retry] }), false);
 });
 
 test('preflight recommendation resolves profiles and respects manual selection', () => {

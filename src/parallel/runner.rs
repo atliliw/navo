@@ -34,7 +34,8 @@ pub(super) async fn call_agent(
     prompt: String,
 ) -> Result<(String, Duration)> {
     if profile.is_api() {
-        call_api_agent(hub, profile, prompt).await
+        // Keep the large API future out of this async state machine.
+        Box::pin(call_api_agent(hub, profile, prompt)).await
     } else {
         let config = cli_config(hub, profile)?;
         // The empty temporary directory is removed on drop, including timeout
@@ -75,63 +76,115 @@ async fn call_api_agent(
         let output = require_output(profile, raw)?;
         return Ok((output, duration));
     }
-    let started = Instant::now();
-    let original = profile.clone();
-    let mut executor = profile.clone();
-    let mut recovered = false;
-    loop {
-        match invoke_api_with_retries(hub, &original, &executor, &prompt).await {
-            Ok(raw) => {
-                let output = require_output(&executor, raw)?;
-                return Ok((output, started.elapsed()));
-            }
-            Err(err) => {
-                if !is_transient_network_error(&err) || recovered {
-                    return Err(err);
+    // Box the large project-scope future so debug builds do not overflow the
+    // worker stack while polling it.
+    Box::pin(budget::project_scope(async move {
+        let started = Instant::now();
+        let original = profile.clone();
+        let scope = current_recovery_scope();
+        let coordinator = scope
+            .as_ref()
+            .and_then(|scope| scope.broker.coordinator(&scope.session_id));
+        let mut executor = profile.clone();
+        let mut recovered = false;
+        let invocation =
+            if let (Some(scope), Some(coordinator)) = (scope.as_ref(), coordinator.as_ref()) {
+                let invocation = coordinator.next_invocation(&original.id);
+                if let Some(cached) = coordinator.cached_output(&original.id, invocation) {
+                    return Ok((cached.output, Duration::from_millis(cached.duration_ms)));
                 }
-                let Some(scope) = current_recovery_scope() else {
-                    return Err(err);
-                };
-                let options = recovery_options(hub, &original, &scope);
-                if options.is_empty() {
-                    return Err(err);
+                if let Some(selected_id) =
+                    coordinator.take_executor_override(&original.id, invocation)
+                {
+                    executor = resolve_recovery_profile(hub, scope, &selected_id)?;
+                    recovered = true;
                 }
-                // Refuse to pause for a manual recovery choice when the active
-                // budget already blocks another paid call.
-                budget::can_start_call()?;
-                let (pending, receiver) =
-                    scope
-                        .broker
-                        .register(&scope.session_id, &original.id, options);
-                let guard = PendingRecoveryGuard {
-                    broker: scope.broker.clone(),
-                    session_id: scope.session_id.clone(),
-                    recovery_id: pending.id.clone(),
-                };
-                // Never wait past the remaining wall-clock budget so an
-                // expired budget stops the pause immediately.
-                let pause = budget::remaining()
-                    .map(|remaining| remaining.min(RECOVERY_PAUSE))
-                    .unwrap_or(RECOVERY_PAUSE);
-                let decision = wait_for_recovery(receiver, pause).await;
-                // A resolved request was already removed by the broker; a
-                // timeout, cancellation or session clear needs explicit cleanup.
-                drop(guard);
-                // Surface a budget stop that occurred while waiting instead of
-                // reporting a misleading recovery expiry.
-                budget::check_alive()?;
-                let Some(selected_id) = decision else {
-                    return Err(err.context(format!(
-                        "Network retries exhausted; recovery request '{}' expired after {} seconds",
-                        pending.id,
-                        pause.as_secs()
-                    )));
-                };
-                executor = resolve_recovery_profile(hub, &scope, &selected_id)?;
-                recovered = true;
+                Some(invocation)
+            } else {
+                None
+            };
+        loop {
+            match Box::pin(invoke_api_with_retries(hub, &original, &executor, &prompt)).await {
+                Ok(raw) => {
+                    let output = require_output(&executor, raw)?;
+                    let duration = started.elapsed();
+                    if let (Some(coordinator), Some(invocation)) = (&coordinator, invocation) {
+                        let report = budget::current().map(|budget| budget.report());
+                        if let Err(error) = coordinator.record_success(
+                            &original.id,
+                            invocation,
+                            &output,
+                            duration.as_millis() as u64,
+                            report,
+                        ) {
+                            // A successful paid call stays successful even if a
+                            // sibling journal update cannot be written.
+                            eprintln!("navo: cannot update recovery journal: {error}");
+                        }
+                    }
+                    return Ok((output, duration));
+                }
+                Err(err) => {
+                    if !is_transient_network_error(&err) || recovered {
+                        return Err(err);
+                    }
+                    let Some(scope) = scope.as_ref() else {
+                        return Err(err);
+                    };
+                    let options = recovery_options(hub, &original, scope);
+                    if options.is_empty() {
+                        return Err(err);
+                    }
+                    // Refuse to pause for a manual recovery choice when the
+                    // active budget already blocks another paid call.
+                    budget::can_start_call()?;
+                    let (pending, receiver) =
+                        scope
+                            .broker
+                            .register(&scope.session_id, &original.id, options);
+                    if let (Some(coordinator), Some(invocation)) = (&coordinator, invocation) {
+                        let report = budget::current().map(|budget| budget.report());
+                        if let Err(error) = coordinator.pause(
+                            pending.clone(),
+                            &original.id,
+                            invocation,
+                            report,
+                        ) {
+                            scope.broker.remove(&scope.session_id, &pending.id);
+                            return Err(error.context("Cannot persist pending recovery"));
+                        }
+                    }
+                    let guard = PendingRecoveryGuard {
+                        broker: scope.broker.clone(),
+                        session_id: scope.session_id.clone(),
+                        recovery_id: pending.id.clone(),
+                    };
+                    // Never wait past the remaining wall-clock budget so an
+                    // expired budget stops the pause immediately.
+                    let pause = budget::remaining()
+                        .map(|remaining| remaining.min(RECOVERY_PAUSE))
+                        .unwrap_or(RECOVERY_PAUSE);
+                    let decision = wait_for_recovery(receiver, pause).await;
+                    // A resolved request was already removed by the broker; a
+                    // timeout, cancellation or session clear needs explicit cleanup.
+                    drop(guard);
+                    // Surface a budget stop that occurred while waiting instead of
+                    // reporting a misleading recovery expiry.
+                    budget::check_alive()?;
+                    let Some(selected_id) = decision else {
+                        return Err(err.context(format!(
+                            "Network retries exhausted; recovery request '{}' expired after {} seconds",
+                            pending.id,
+                            pause.as_secs()
+                        )));
+                    };
+                    executor = resolve_recovery_profile(hub, scope, &selected_id)?;
+                    recovered = true;
+                }
             }
         }
-    }
+    }))
+    .await
 }
 
 /// Retry only transient network failures at most twice in the active budget.
@@ -203,6 +256,11 @@ struct PendingRecoveryGuard {
 impl Drop for PendingRecoveryGuard {
     fn drop(&mut self) {
         self.broker.remove(&self.session_id, &self.recovery_id);
+        if let Some(coordinator) = self.broker.coordinator(&self.session_id) {
+            if let Err(error) = coordinator.remove_pending(&self.recovery_id) {
+                eprintln!("navo: cannot update recovery journal: {error}");
+            }
+        }
     }
 }
 

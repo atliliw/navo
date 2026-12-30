@@ -365,7 +365,7 @@
                           inputmode="numeric"
                           data-label="Shared reported token budget"
                           aria-label="Shared reported token budget"
-                          aria-describedby="parallelBudgetTokensError parallelBudgetControlsNote parallelBudgetSafeguardNote"
+                          aria-describedby="parallelBudgetTokensError parallelBudgetControlsNote parallelBudgetSafeguardNote parallelBudgetTransientNote"
                         />
                         <small id="parallelBudgetTokensError" class="fieldError"></small>
                       </label>
@@ -379,6 +379,11 @@
                       class="parallelBudgetNote"
                       id="parallelBudgetSafeguardNote"
                       data-t="Provider context limits, per-file checks, message limits and stalled-loop detection still apply. Reported tokens depend on provider usage reporting, and a call already in progress can exceed the remaining allowance."
+                    ></div>
+                    <div
+                      class="parallelBudgetNote"
+                      id="parallelBudgetTransientNote"
+                      data-t="Under a reported token budget, transient errors still count as agent calls and leave usage unknown. The max reported tokens limit is still enforced."
                     ></div>
                   </div>
                   <div class="parallelWorkersHead">

@@ -1096,6 +1096,11 @@ const PROJECT_FIRST_BATCH_START: usize = PROJECT_SINGLE_FIXTURE_COUNT + 1;
 const PROJECT_FIRST_BATCH_END: usize = 44;
 /// First generated fixture opened by the lead's second batched open action.
 const PROJECT_SECOND_BATCH_START: usize = PROJECT_FIRST_BATCH_END + 1;
+/// Explicit large reported-token limit used by retry and recovery regressions.
+/// Failed network attempts stay counted as unknown usage under this limit.
+const PROJECT_LARGE_REPORTED_TOKENS: u64 = 1_000_000_000;
+/// Tokens reported by each successful mock provider response.
+const PROJECT_SUCCESS_TOKENS: u64 = 15;
 
 /// Extract the cumulative opened paths listed in a captured lead chat prompt.
 ///
@@ -1362,6 +1367,10 @@ async fn project_coding_provider_handler(
         && (prompt_text.contains("Project Lead") || prompt_text.contains("lead_ROLE_ONLY"));
     let is_plan = prompt_text.contains("Workers to assign")
         || prompt_text.contains("planning a project-scope");
+    // Project-scope synthesis is the lead integration review prompt. Match its
+    // actual prompt text so sticky restart delegation still dispatches by role.
+    let is_synthesis = prompt_text.contains("performing the final integration review")
+        || prompt_text.contains("Integration review rules:");
     let is_repair = prompt_text.contains("repairing a failed project-scope");
     if is_lead_select && state.take_transient_failure("lead_select") {
         return (
@@ -1375,23 +1384,31 @@ async fn project_coding_provider_handler(
         // same deterministic exploration sequence.
         let turn = state.next_selection_turn(LEAD_MODEL);
         project_lead_explore_response(turn)
+    } else if is_repair && model == LEAD_MODEL {
+        match state.mode {
+            ProjectRepairMode::CrossModule => PROJECT_LEAD_REPAIR_PATCH.to_string(),
+            _ => "UNEXPECTED_LEAD_REPAIR".to_string(),
+        }
+    } else if is_plan && !is_repair {
+        // Planning belongs to the lead role. A sticky restart continuation
+        // delegates every remaining lead invocation to the recovered teammate,
+        // so answer by prompt role before model-based worker dispatch.
+        json!({
+            "assignments": [
+                {"agent": "w1", "task": PROJECT_W1_TASK},
+                {"agent": "w2", "task": PROJECT_W2_TASK}
+            ]
+        })
+        .to_string()
+    } else if is_synthesis && !is_repair {
+        // Project-scope integration review expects structured JSON with an
+        // empty edits list so the reviewed candidate stays unchanged. This is
+        // also a lead-role call and must not wait on the worker barrier.
+        json!({"summary": "PROJECT_SCOPE_SYNTHESIS", "edits": []}).to_string()
     } else if model == LEAD_MODEL {
-        if is_repair {
-            match state.mode {
-                ProjectRepairMode::CrossModule => PROJECT_LEAD_REPAIR_PATCH.to_string(),
-                _ => "UNEXPECTED_LEAD_REPAIR".to_string(),
-            }
-        } else if is_select {
+        if is_select {
             let turn = state.next_selection_turn(model);
             project_lead_explore_response(turn)
-        } else if is_plan {
-            json!({
-                "assignments": [
-                    {"agent": "w1", "task": PROJECT_W1_TASK},
-                    {"agent": "w2", "task": PROJECT_W2_TASK}
-                ]
-            })
-            .to_string()
         } else if prompt_text.contains("resolving a merge conflict") {
             "PROJECT_CONFLICT_UNRESOLVED".to_string()
         } else {
@@ -2747,6 +2764,77 @@ async fn parallel_coding_project_scope_repair_respects_shared_call_budget() {
     );
 }
 
+/// Build a project-scope request with an explicit large reported-token limit
+/// so transient failed attempts are exercised under a configured token budget.
+fn project_request_with_token_limit(
+    fixture: &ProjectCodingFixture,
+    task: &str,
+    max_agent_calls: u32,
+) -> Value {
+    let mut request = fixture.session_request(task, max_agent_calls);
+    request["limits"]["max_reported_tokens"] = json!(PROJECT_LARGE_REPORTED_TOKENS);
+    request
+}
+
+/// Assert every transient network failure remains counted as a physical call
+/// with unknown/missing usage, while successful calls report their tokens.
+fn assert_failed_attempts_counted_unknown(done: &Value, expected_failed: usize) {
+    let budget = &done["budget"];
+    let ledger = budget["ledger"].as_array().expect("budget ledger");
+    assert_eq!(
+        budget["calls"].as_u64(),
+        Some(ledger.len() as u64),
+        "failed network attempts must still be counted: {done}"
+    );
+    assert_eq!(
+        budget["missing_usage"].as_u64(),
+        Some(expected_failed as u64),
+        "{done}"
+    );
+    let failed: Vec<&Value> = ledger
+        .iter()
+        .filter(|call| call["missing_usage"] == true)
+        .collect();
+    assert_eq!(
+        failed.len(),
+        expected_failed,
+        "failed network attempts must remain unknown usage: {done}"
+    );
+    for call in &failed {
+        assert_eq!(call["profile_id"], "lead", "{done}");
+        assert_eq!(call["phase"], "plan", "{done}");
+        assert_eq!(call["usage_reason"], "transport_error", "{done}");
+        assert_eq!(call["input_tokens"], 0, "{done}");
+        assert_eq!(call["output_tokens"], 0, "{done}");
+        assert_eq!(call["transient_retry"], true, "{done}");
+    }
+    let successful = ledger.len().saturating_sub(expected_failed) as u64;
+    assert_eq!(
+        budget["reported_tokens"].as_u64(),
+        Some(successful * PROJECT_SUCCESS_TOKENS),
+        "only successful calls may report tokens: {done}"
+    );
+    assert!(
+        budget.get("stop_reason").is_none_or(Value::is_null),
+        "completed retry and recovery runs must not record a stop reason: {done}"
+    );
+}
+
+/// Recursively copy a durable data directory into a disposable test directory.
+fn copy_data_tree(source: &Path, target: &Path) {
+    std::fs::create_dir_all(target).expect("create copied data directory");
+    for entry in std::fs::read_dir(source).expect("read durable data directory") {
+        let entry = entry.expect("durable data entry");
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        if from.is_dir() {
+            copy_data_tree(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).expect("copy durable data file");
+        }
+    }
+}
+
 /// Poll session detail until one paused API request is exposed.
 async fn wait_pending_recovery(client: &Client, base: &str, id: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -2782,7 +2870,7 @@ async fn parallel_coding_project_scope_retries_transient_failures_twice_then_suc
     let (status, created) = post_json(
         &client,
         format!("{}/api/sessions", fixture.base),
-        fixture.session_request(PROJECT_TASK, 80),
+        project_request_with_token_limit(&fixture, PROJECT_TASK, 80),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -2802,6 +2890,39 @@ async fn parallel_coding_project_scope_retries_transient_failures_twice_then_suc
         "39 successful calls plus exactly two transient retries: {requests:?}"
     );
     assert_eq!(done["budget"]["calls"].as_u64(), Some(41), "{done}");
+    assert_eq!(
+        done["budget"]["limits"]["max_reported_tokens"].as_u64(),
+        Some(PROJECT_LARGE_REPORTED_TOKENS),
+        "{done}"
+    );
+    // Both failed network attempts remain counted as unknown usage under the
+    // explicit token limit without blocking the bounded retries.
+    assert_failed_attempts_counted_unknown(&done, 2);
+    let (status, usage) = get_json(
+        &client,
+        format!("{}/api/sessions/{session_id}/usage", fixture.base),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["legacy"], false, "{usage}");
+    assert_eq!(
+        usage["calls"].as_array().expect("usage calls").len(),
+        41,
+        "{usage}"
+    );
+    assert_eq!(usage["missing_usage"].as_u64(), Some(2), "{usage}");
+    assert_eq!(usage["failed_without_usage"].as_u64(), Some(2), "{usage}");
+    assert_eq!(
+        usage["interrupted_without_usage"].as_u64(),
+        Some(0),
+        "{usage}"
+    );
+    assert_eq!(usage["unreported_usage"].as_u64(), Some(0), "{usage}");
+    assert_eq!(
+        usage["total_tokens"].as_u64(),
+        Some(39 * PROJECT_SUCCESS_TOKENS),
+        "{usage}"
+    );
 }
 
 #[tokio::test]
@@ -2812,7 +2933,7 @@ async fn parallel_coding_project_scope_pauses_then_recovers_with_teammate() {
     let (status, created) = post_json(
         &client,
         format!("{}/api/sessions", fixture.base),
-        fixture.session_request(PROJECT_TASK, 80),
+        project_request_with_token_limit(&fixture, PROJECT_TASK, 80),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -2888,6 +3009,14 @@ async fn parallel_coding_project_scope_pauses_then_recovers_with_teammate() {
         42,
         "39 successful calls plus three exhausted attempts: {requests:?}"
     );
+    assert_eq!(
+        done["budget"]["limits"]["max_reported_tokens"].as_u64(),
+        Some(PROJECT_LARGE_REPORTED_TOKENS),
+        "{done}"
+    );
+    // All three exhausted attempts stay in the call count with unknown usage
+    // even though an explicit reported-token limit is active.
+    assert_failed_attempts_counted_unknown(&done, 3);
 
     // The usage ledger records the actual executor and preserves the original role.
     let (status, usage) = get_json(
@@ -2896,12 +3025,252 @@ async fn parallel_coding_project_scope_pauses_then_recovers_with_teammate() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["legacy"], false, "{usage}");
     let calls = usage["calls"].as_array().expect("usage calls");
+    assert_eq!(calls.len(), 42, "{usage}");
+    assert_eq!(usage["missing_usage"].as_u64(), Some(3), "{usage}");
+    assert_eq!(usage["failed_without_usage"].as_u64(), Some(3), "{usage}");
+    assert_eq!(
+        usage["interrupted_without_usage"].as_u64(),
+        Some(0),
+        "{usage}"
+    );
+    assert_eq!(usage["unreported_usage"].as_u64(), Some(0), "{usage}");
+    assert_eq!(
+        usage["total_tokens"].as_u64(),
+        Some(39 * PROJECT_SUCCESS_TOKENS),
+        "{usage}"
+    );
     assert!(
         calls
             .iter()
             .any(|call| { call["profile_id"] == "w1" && call["original_profile_id"] == "lead" }),
         "recovered call must audit actual executor w1 for original lead: {usage}"
+    );
+}
+
+#[tokio::test]
+async fn parallel_coding_project_scope_restart_while_paused_recovers_into_linked_child() {
+    let client = Client::new();
+    let fixture = setup_project_coding_fixture(&client, "project-restart").await;
+    fixture.provider.fail_transient("lead_select", 3);
+    let (status, created) = post_json(
+        &client,
+        format!("{}/api/sessions", fixture.base),
+        project_request_with_token_limit(&fixture, PROJECT_TASK, 80),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session_id = created["id"].as_str().expect("session id").to_owned();
+
+    let paused = wait_pending_recovery(&client, &fixture.base, &session_id).await;
+    let pending = paused["pending_recoveries"][0].clone();
+    let recovery_id = pending["id"].as_str().expect("recovery id").to_owned();
+    assert_eq!(pending["agent_id"], "lead", "{paused}");
+    assert_eq!(
+        fixture.provider.snapshot().len(),
+        3,
+        "the paused session must have made its three transient attempts"
+    );
+    // Allow any durable pause checkpoint to finish persisting before copying.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Simulate a Navo restart from the same durable data while the original
+    // paused server keeps running against its own data directory.
+    let restarted_data = TestDir::new("project-restart-copy");
+    copy_data_tree(&fixture._data, &restarted_data);
+    let restarted_base = spawn_desktop(&fixture.workspace, &restarted_data).await;
+
+    let (status, after_restart) = get_json(
+        &client,
+        format!("{restarted_base}/api/sessions/{session_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after_restart}");
+    assert_eq!(
+        after_restart["restart_recoverable"], true,
+        "restarted service must expose the paused session as restart recoverable: {after_restart}"
+    );
+    let restored_pending = after_restart["pending_recoveries"]
+        .as_array()
+        .expect("restarted pending recoveries");
+    let restored = restored_pending
+        .iter()
+        .find(|entry| entry["id"] == recovery_id.as_str())
+        .unwrap_or_else(|| {
+            panic!("restarted service must expose the existing recovery id: {after_restart}")
+        });
+    assert_eq!(restored["agent_id"], "lead", "{after_restart}");
+    let restored_options: Vec<&str> = restored["options"]
+        .as_array()
+        .expect("restored recovery options")
+        .iter()
+        .map(|option| option["id"].as_str().expect("option id"))
+        .collect();
+    assert_eq!(
+        restored_options,
+        vec!["lead", "w1", "w2"],
+        "{after_restart}"
+    );
+
+    // Resolve the restored recovery through a linked child rerun.
+    let recover_url = format!("{restarted_base}/api/sessions/{session_id}/recover");
+    let (status, recovered) = post_json(
+        &client,
+        recover_url.clone(),
+        json!({"recovery_id": recovery_id, "profile_id": "w1"}),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {recovered}");
+    let child_id = recovered["session_id"]
+        .as_str()
+        .expect("recover must return the linked child session id")
+        .to_owned();
+    assert_ne!(child_id, session_id, "{recovered}");
+
+    // The same recovery id is stale once consumed and must not start another child.
+    let (status, stale) = post_json(
+        &client,
+        recover_url.clone(),
+        json!({"recovery_id": recovery_id, "profile_id": "lead"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+
+    let child = wait_session(&client, &restarted_base, &child_id).await;
+    assert_eq!(child["status"], "completed", "{child}");
+    assert_eq!(child["parent_id"], session_id.as_str(), "{child}");
+
+    // The linked child inherits the three failed attempts and reruns the full
+    // project-scope workflow, with every provider call counted exactly once.
+    let requests = fixture.provider.snapshot();
+    assert_eq!(
+        requests.len(),
+        42,
+        "3 paused failed attempts plus 39 successful rerun calls: {requests:?}"
+    );
+    assert_eq!(child["budget"]["calls"].as_u64(), Some(42), "{child}");
+    assert_eq!(
+        child["budget"]["inherited_calls"].as_u64(),
+        Some(3),
+        "{child}"
+    );
+    assert_eq!(
+        child["budget"]["limits"]["max_reported_tokens"].as_u64(),
+        Some(PROJECT_LARGE_REPORTED_TOKENS),
+        "{child}"
+    );
+    assert_failed_attempts_counted_unknown(&child, 3);
+    let ledger = child["budget"]["ledger"].as_array().expect("child ledger");
+    assert_eq!(ledger.len(), 42, "{child}");
+    let mut unique_ids = HashSet::new();
+    assert!(
+        ledger
+            .iter()
+            .all(|call| unique_ids.insert(call["call_id"].as_str().unwrap_or_default().to_owned())),
+        "inherited and rerun calls must not double-spend ledger entries: {child}"
+    );
+    assert!(
+        ledger.iter().skip(3).any(|call| call["profile_id"] == "w1"),
+        "the recover profile must execute the rerun request: {child}"
+    );
+
+    // The original paused session was not rerun or charged a second time.
+    let (status, original) = get_json(
+        &client,
+        format!("{restarted_base}/api/sessions/{session_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{original}");
+    assert!(
+        original["budget"]["calls"]
+            .as_u64()
+            .is_none_or(|calls| calls <= 3),
+        "paused session must not be charged for the child rerun: {original}"
+    );
+    assert!(
+        original["pending_recoveries"]
+            .as_array()
+            .is_some_and(|pending| pending.is_empty()),
+        "consumed recovery must not remain pending: {original}"
+    );
+    assert_eq!(
+        fixture.provider.snapshot().len(),
+        42,
+        "no extra provider calls after stale recovery rejection"
+    );
+    let (status, stale_done) = post_json(
+        &client,
+        recover_url,
+        json!({"recovery_id": recovery_id, "profile_id": "w1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale_done}");
+    assert_eq!(fixture.provider.snapshot().len(), 42, "{stale_done}");
+
+    // Child usage reports only the rerun calls; the inherited failed attempts
+    // remain in the linked child's inherited budget ledger above.
+    let (status, usage) = get_json(
+        &client,
+        format!("{restarted_base}/api/sessions/{child_id}/usage"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["legacy"], false, "{usage}");
+    let calls = usage["calls"].as_array().expect("usage calls");
+    assert_eq!(calls.len(), 39, "{usage}");
+    // Sticky restart delegation applies to every lead-role invocation, so all
+    // 29 selections, the planner and the integration review must audit w1 as
+    // the actual executor while preserving lead as the original profile.
+    let delegated: Vec<&Value> = calls
+        .iter()
+        .filter(|call| call["original_profile_id"] == "lead")
+        .collect();
+    assert_eq!(
+        delegated.len(),
+        31,
+        "every delegated lead-role call must be recorded in child usage: {usage}"
+    );
+    assert!(
+        delegated.iter().all(|call| call["profile_id"] == "w1"),
+        "delegated lead-role calls must audit actual executor w1: {usage}"
+    );
+    assert_eq!(
+        delegated
+            .iter()
+            .filter(|call| call["phase"] == "plan")
+            .count(),
+        30,
+        "delegated selections and planner must be recorded under plan: {usage}"
+    );
+    assert_eq!(
+        delegated
+            .iter()
+            .filter(|call| call["phase"] == "synthesis")
+            .count(),
+        1,
+        "delegated integration review must be recorded under synthesis: {usage}"
+    );
+    assert_eq!(usage["missing_usage"].as_u64(), Some(0), "{usage}");
+    assert_eq!(usage["failed_without_usage"].as_u64(), Some(0), "{usage}");
+    assert_eq!(
+        usage["total_tokens"].as_u64(),
+        Some(39 * PROJECT_SUCCESS_TOKENS),
+        "{usage}"
+    );
+
+    // The project root remains untouched until the completed candidate is applied.
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("shipping.js")).unwrap(),
+        SHIPPING_SOURCE
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("cart.js")).unwrap(),
+        CODING_CART_SOURCE
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join(".env")).unwrap(),
+        CODING_FILE_SECRET
     );
 }
 

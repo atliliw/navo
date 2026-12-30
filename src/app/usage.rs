@@ -196,6 +196,7 @@ mod tests {
             output_tokens: output,
             missing_usage: missing,
             usage_reason: None,
+            transient_retry: false,
             cache_read_tokens: 1,
             cache_write_tokens: 2,
             stop_reason: stop.map(str::to_string),

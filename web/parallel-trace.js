@@ -228,12 +228,20 @@
     return null;
   }
 
-  function stopReasonLabel(code) {
+  function stopReasonLabel(code, budget = null) {
     const raw = detailOf(code);
     if (!raw) return '';
     try {
+      if (
+        raw === 'missing_usage' &&
+        budget &&
+        typeof budgetTransportOnlyMissing === 'function' &&
+        budgetTransportOnlyMissing(budget)
+      ) {
+        return translate('Usage unknown', 'Usage unknown');
+      }
       if (typeof stopReasonKey === 'function') {
-        const key = stopReasonKey(raw);
+        const key = stopReasonKey(raw, budget);
         const label = translate(key, key);
         if (label && label !== raw) return label;
       }
@@ -815,7 +823,10 @@
     if (recordError && !errors.some((item) => item.text === recordError)) {
       errors.push({ agent: '', name: '', text: recordError });
     }
-    const budgetStop = detailOf(record.budget?.stop_reason);
+    const budgetStop =
+      typeof budgetStopReasonKey === 'function' && record.budget
+        ? budgetStopReasonKey(record.budget)
+        : detailOf(record.budget?.stop_reason);
     const eventStop = [...repairs].reverse().find((entry) => entry.stopReason)?.stopReason || '';
     const stopReason = budgetStop || eventStop;
     return {
@@ -836,7 +847,7 @@
       repairs,
       synthesis,
       stopReason,
-      stopReasonLabel: stopReasonLabel(stopReason),
+      stopReasonLabel: stopReasonLabel(stopReason, record.budget),
       explorations,
       entries: ordered,
       timeline: { startMs: timelineStart, endMs: timelineEnd, spanMs },

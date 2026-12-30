@@ -225,9 +225,41 @@ function budgetOverview(rows = []) {
   return { tasks, calls, tokens, missing, stopped };
 }
 
-function stopReasonKey(reason) {
+// A budget report can record missing_usage even when every missing call was a
+// flagged transient transport retry. Transient retries still spend calls and
+// leave usage unknown, but they must not claim that further calls were blocked.
+function budgetTransportOnlyMissing(budget) {
+  if (!budget || typeof budget !== 'object') return false;
+  const missing = missingUsageCount(budget.missing_usage);
+  if (!missing) return false;
+  const ledger = Array.isArray(budget.ledger) ? budget.ledger : [];
+  const missingCalls = ledger.filter(
+    (call) => call && typeof call === 'object' && call.missing_usage === true,
+  );
+  if (missingCalls.length !== missing) return false;
+  return missingCalls.every(
+    (call) => call.usage_reason === 'transport_error' && call.transient_retry === true,
+  );
+}
+
+function effectiveBudgetStopReason(budget) {
+  if (!budget || typeof budget !== 'object') return '';
+  const reason = typeof budget.stop_reason === 'string' ? budget.stop_reason : '';
   if (!reason) return '';
+  if (reason === 'missing_usage' && budgetTransportOnlyMissing(budget)) return '';
+  return reason;
+}
+
+function stopReasonKey(reason, budget = null) {
+  if (!reason) return '';
+  if (reason === 'missing_usage' && budget && budgetTransportOnlyMissing(budget))
+    return 'Usage unknown';
   return stopReasonKeys[reason] || 'Execution stopped';
+}
+
+function budgetStopReasonKey(budget) {
+  const reason = effectiveBudgetStopReason(budget);
+  return reason ? stopReasonKey(reason) : '';
 }
 
 function usageReasonKey(reason) {
@@ -804,7 +836,6 @@ function deliveryOutcome(run, changes = null, options = {}) {
       };
     // Plain API chat has no delivery plan and never writes project files
     // automatically, so keep its outcome read-only and separate from CLI chat.
-    const budget = budgetModel(run.budget);
     if (activeStatus)
       return {
         kind: status === 'queued' ? 'queued' : 'running',
@@ -818,17 +849,19 @@ function deliveryOutcome(run, changes = null, options = {}) {
           : outcomeTranslate('Preparing the run.'),
         next: 'Wait for the current check to finish or stop the task.',
       };
-    if (status === 'failed')
+    if (status === 'failed') {
+      const stopReason = effectiveBudgetStopReason(run.budget);
+      const stopKey = stopReason ? stopReasonKey(stopReason) : '';
       return {
-        kind: budget?.stop_reason ? 'budget_stopped' : 'cli_failed',
+        kind: stopKey ? 'budget_stopped' : 'cli_failed',
         tone: 'fail',
-        title: budget?.stop_reason ? 'Execution stopped' : 'Agent request failed',
-        detail:
-          stopReasonKey(budget?.stop_reason) || run.error || 'No verified patch was produced.',
-        next: budget?.stop_reason
-          ? budgetStopNextKey(budget.stop_reason)
+        title: stopKey ? 'Execution stopped' : 'Agent request failed',
+        detail: stopKey || run.error || 'No verified patch was produced.',
+        next: stopKey
+          ? budgetStopNextKey(stopReason)
           : 'Review the provider error, then hand off to another agent or run a local check.',
       };
+    }
     return {
       kind: 'api_ordinary',
       tone: 'info',
@@ -880,18 +913,19 @@ function deliveryOutcome(run, changes = null, options = {}) {
   const currentFailed = !!report && report.passed === false && !noTests && !originalFailed;
   const noOriginals = !baseline || !baseline.files;
   if (status === 'failed' && !report) {
-    const budget = budgetModel(run.budget);
+    const stopReason = effectiveBudgetStopReason(run.budget);
+    const stopKey = stopReason ? stopReasonKey(stopReason) : '';
     return {
-      kind: budget?.stop_reason ? 'budget_stopped' : 'cli_failed',
+      kind: stopKey ? 'budget_stopped' : 'cli_failed',
       tone: 'fail',
-      title: budget?.stop_reason
+      title: stopKey
         ? 'Execution stopped'
         : apiRun
           ? 'Agent request failed'
           : 'Agent CLI failed',
-      detail: stopReasonKey(budget?.stop_reason) || run.error || 'No verified patch was produced.',
-      next: budget?.stop_reason
-        ? budgetStopNextKey(budget.stop_reason)
+      detail: stopKey || run.error || 'No verified patch was produced.',
+      next: stopKey
+        ? budgetStopNextKey(stopReason)
         : apiRun
           ? 'Review the provider error, then hand off to another agent or run a local check.'
           : 'Review the failure, then hand off to another agent or run a local check.',
@@ -1062,6 +1096,7 @@ function handoffModel(run, targetProfile = null, profiles = []) {
   const previousEngine = providerKey(lead) || run.lead_engine || run.lead_agent || '';
   const targetEngine = providerKey(targetProfile);
   const budget = budgetModel(run.budget);
+  const stopReason = effectiveBudgetStopReason(run.budget);
   const baseline = Array.isArray(run.events)
     ? run.events.find((event) => event?.type === 'test_baseline')
     : null;
@@ -1091,10 +1126,10 @@ function handoffModel(run, targetProfile = null, profiles = []) {
         : !report.passed
           ? 'current_failed'
           : 'not_verified'
-      : run.budget?.stop_reason
+      : stopReason
         ? 'stopped'
         : 'cli_failed',
-    stopReason: budget?.stop_reason || null,
+    stopReason: stopReason || null,
   };
 }
 
@@ -1122,6 +1157,9 @@ if (typeof module !== 'undefined')
     limitsFromBudget,
     budgetModel,
     budgetOverview,
+    budgetTransportOnlyMissing,
+    effectiveBudgetStopReason,
+    budgetStopReasonKey,
     stopReasonKey,
     budgetStopNextKey,
     looksLikeTestPath,

@@ -37,6 +37,8 @@
       'Send this parallel coding request with automatic project scope to every selected participant?',
     retryBudget:
       'Automatic transient-error retries in project coding are attempted up to twice and may make paid model calls. Automatic repairs and manual recoveries may also make paid model calls. All of these calls draw on the same shared budget, and a call already in progress can exceed the remaining allowance.',
+    tokenBudgetRetry:
+      'Under a reported token budget, transient errors still count as agent calls and leave usage unknown. The max reported tokens limit is still enforced.',
   };
   const SUITE_KEYS = ['node', 'cargo', 'python'];
   // Top-level manifests are reliable signals for the default test runner.
@@ -311,6 +313,10 @@
       return t(
         'Automatic transient-error retries in project coding are attempted up to twice and may make paid model calls. Automatic repairs and manual recoveries may also make paid model calls. All of these calls draw on the same shared budget, and a call already in progress can exceed the remaining allowance.',
       );
+    if (key === 'tokenBudgetRetry')
+      return t(
+        'Under a reported token budget, transient errors still count as agent calls and leave usage unknown. The max reported tokens limit is still enforced.',
+      );
     return CONSENT_FALLBACK[key] || '';
   }
 
@@ -498,6 +504,9 @@
     // Transient-error retries and manual recoveries are separate from the
     // delivery repair budget, but they still spend the same shared allowance.
     const retryEntry = coding ? { key: consentTemplate('retryBudget', true), values: {} } : null;
+    const tokenRetryEntry = coding
+      ? { key: consentTemplate('tokenBudgetRetry', true), values: {} }
+      : null;
     const entries = [
       { key: consentTemplate('header', coding), values: headerValues },
       ...participants.map((participant) => ({
@@ -510,6 +519,7 @@
       })),
       ...(repairEntry ? [repairEntry] : []),
       ...(retryEntry ? [retryEntry] : []),
+      ...(tokenRetryEntry ? [tokenRetryEntry] : []),
       { key: consentTemplate('footer', coding), values: {} },
     ];
     return { required: true, participants, entries, reasons };

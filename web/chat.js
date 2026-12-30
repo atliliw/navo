@@ -76,10 +76,46 @@ function recoveryProfileName(profileId, recovery, record) {
   return typeof agent === 'function' ? agent(id) : id;
 }
 
+function recoveryRestartRecoverable(record) {
+  return record?.restart_recoverable === true;
+}
+
+function recoverySessionCurrent(sessionId) {
+  if (typeof current !== 'undefined' && current?.id === sessionId) return true;
+  // A historical turn in the open conversation can still own a recovery.
+  if (typeof selected !== 'undefined' && selected && typeof conversation === 'function') {
+    try {
+      const turns = conversation(selected);
+      return Array.isArray(turns) && turns.some((turn) => turn && turn.id === sessionId);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function recoveryTicketCurrent(sessionId, ticket) {
-  if (typeof current !== 'undefined' && current?.id !== sessionId) return false;
+  if (typeof current !== 'undefined' && !recoverySessionCurrent(sessionId)) return false;
   if (typeof epoch === 'number' && epoch !== ticket) return false;
   return true;
+}
+
+function recoveredSessionId(result) {
+  return result &&
+    typeof result === 'object' &&
+    typeof result.session_id === 'string' &&
+    result.session_id.trim()
+    ? result.session_id.trim()
+    : '';
+}
+
+function recoveryMessage(record, originalName) {
+  const key = recoveryRestartRecoverable(record)
+    ? 'Navo restarted while {name} was running. The paused request can resume in a new task: retry the original agent or choose an approved team member.'
+    : '{name} stopped after transient errors. Navo retried twice and waits 90 seconds before another attempt. Retry the original agent or choose an approved team member.';
+  return typeof format === 'function'
+    ? format(key, { name: originalName })
+    : key.replace('{name}', originalName);
 }
 
 function setRecoveryControlState(controls, sessionId, recoveryId) {
@@ -94,14 +130,14 @@ async function recoverSession(record, recovery, profileId, controls = []) {
   const recoveryId = typeof recovery?.id === 'string' ? recovery.id : '';
   const target = typeof profileId === 'string' ? profileId.trim() : '';
   if (!sessionId || !recoveryId || !target) return false;
-  if (typeof current !== 'undefined' && current?.id !== sessionId) return false;
+  if (typeof current !== 'undefined' && !recoverySessionCurrent(sessionId)) return false;
   const key = recoveryKey(sessionId, recoveryId);
   if (recoverySubmissions.has(key)) return false;
   const ticket = typeof epoch === 'number' ? epoch : null;
   recoverySubmissions.set(key, 'pending');
   setRecoveryControlState(controls, sessionId, recoveryId);
   try {
-    await api('sessions/' + encodeURIComponent(sessionId) + '/recover', {
+    const result = await api('sessions/' + encodeURIComponent(sessionId) + '/recover', {
       recovery_id: recoveryId,
       profile_id: target,
     });
@@ -111,6 +147,17 @@ async function recoverSession(record, recovery, profileId, controls = []) {
       if (typeof warn === 'function')
         warn(typeof t === 'function' ? t('Recovery started.') : 'Recovery started.');
       if (typeof render === 'function') render();
+      // A resumed child is a separate session. Navigation advances the epoch
+      // and aborts older polls, while the keyed submission stays done so a
+      // late duplicate click cannot post the same recovery again.
+      const nextId = recoveredSessionId(result);
+      if (nextId && nextId !== sessionId && typeof openSession === 'function') {
+        try {
+          await openSession(nextId);
+        } catch (error) {
+          if (typeof warn === 'function') warn(error);
+        }
+      }
     }
     return true;
   } catch (e) {
@@ -138,17 +185,8 @@ function renderRecoveries(record, parent) {
     const card = node('div', '', 'recovery', box);
     card.dataset.recoveryId = recovery.id;
     card.dataset.agentId = originalId;
-    const message =
-      typeof format === 'function'
-        ? format(
-            '{name} stopped after transient errors. Navo retried twice and waits 90 seconds before another attempt. Retry the original agent or choose an approved team member.',
-            { name: originalName },
-          )
-        : '{name} stopped after transient errors. Navo retried twice and waits 90 seconds before another attempt. Retry the original agent or choose an approved team member.'.replace(
-            '{name}',
-            originalName,
-          );
-    node('div', message, 'recoveryText', card);
+    if (recoveryRestartRecoverable(record)) card.dataset.restart = 'true';
+    node('div', recoveryMessage(record, originalName), 'recoveryText', card);
     const controls = [];
     if (originalId) {
       const retry = node(
@@ -363,6 +401,7 @@ function renderHistoryTurn(turn) {
   row.dataset.turn = turn.id;
   node('div', turn.task, 'question content', row);
   showSources(turn, row);
+  renderRecoveries(turn, row);
   const leadProfile = turn.assignment?.lead || null;
   const engine = leadProfile?.engine || turn.lead_engine || turn.lead_agent || turn.lead_id;
   const name = turn.lead_name || leadProfile?.name || agent(engine);
@@ -650,6 +689,7 @@ function render() {
     r?.purpose,
     r?.candidate_id,
     r?.implementer_id,
+    r?.restart_recoverable,
     r?.pending_recoveries,
     recoveryStateSignature(),
     busy,
@@ -705,6 +745,9 @@ if (typeof module !== 'undefined' && module.exports) {
     recoveryOptions,
     recoveryOriginalId,
     recoveryProfileName,
+    recoveryRestartRecoverable,
+    recoveryMessage,
+    recoveredSessionId,
     recoveryStatus,
     recoverSession,
     renderRecoveries,
