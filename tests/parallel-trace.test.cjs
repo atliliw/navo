@@ -5,6 +5,7 @@ const test = require('node:test');
 const {
   buildParallelTrace,
   parallelTraceIsParallel,
+  parallelTraceRepairEntries,
   parallelTraceFormatDuration,
 } = require('../web/parallel-trace.js');
 
@@ -892,6 +893,141 @@ test('merge and conflict phase labels follow t()', () => {
     if (previous === undefined) delete globalThis.t;
     else globalThis.t = previous;
   }
+});
+
+test('repair phase derives repairer, reason, round, failure and recheck', () => {
+  const rec = record(
+    [
+      ...codingEvents(),
+      parallelEvent('repair', 'queued', 'w1', 'Worker One', 'Repair parser.js round 1', 4400, 8, {
+        round: 1,
+        reason: 'unique_owner',
+        failure: 'parser.test.js expected 2 but got 1',
+        files: ['parser.js'],
+      }),
+      parallelEvent('repair', 'running', 'w1', 'Worker One', 'Repair parser.js round 1', 4500, 8, {
+        round: 1,
+        reason: 'unique_owner',
+      }),
+      parallelEvent('repair', 'completed', 'w1', 'Worker One', 'Repair parser.js round 1', 4700, 8, {
+        round: 1,
+        reason: 'unique_owner',
+        verified: true,
+      }),
+    ],
+    { updated_at_ms: 4800 },
+  );
+  const model = buildParallelTrace({ record: rec, now: 99999 });
+  assert.equal(model.status, 'completed');
+  assert.equal(model.repairs.length, 1);
+  const repair = model.repairs[0];
+  assert.equal(repair.phase, 'repair');
+  assert.equal(repair.phaseLabel, 'Repair');
+  assert.equal(repair.id, 'w1');
+  assert.equal(repair.name, 'Worker One');
+  assert.equal(repair.state, 'completed');
+  assert.equal(repair.round, 1);
+  assert.equal(repair.reason, 'unique_owner');
+  assert.equal(repair.reasonLabel, 'Unique file owner');
+  assert.equal(repair.failure, 'parser.test.js expected 2 but got 1');
+  assert.equal(repair.verified, true);
+  assert.equal(repair.file, 'parser.js');
+  assert.deepEqual(repair.files, ['parser.js']);
+  assert.equal(repair.elapsedMs, 200);
+  assert.equal(repair.startedAtMs, 4500);
+  assert.equal(repair.endedAtMs, 4700);
+  assert.equal(model.entries.at(-1).phase, 'repair');
+  assert.equal(model.entries.at(-1).key, repair.key);
+  assert.equal(model.counts.total, 8);
+  assert.equal(model.counts.completed, 8);
+  const direct = parallelTraceRepairEntries(rec);
+  assert.equal(direct.length, 1);
+  assert.equal(direct[0].name, 'Worker One');
+  assert.equal(direct[0].verified, true);
+});
+
+test('repair rounds sort by round, fall back to the lead and expose stop reasons', () => {
+  const rec = record(
+    [
+      parallelEvent('plan', 'completed', 'lead', 'Lead Profile', 'Plan', 1000, 1),
+      parallelEvent('repair', 'failed', 'lead', 'Lead Profile', 'Repair round 2', 3200, 7, {
+        round: 2,
+        reason: 'cross_module',
+        failure: 'tests failed',
+        verified: false,
+        error: 'patch rejected',
+        stop_reason: 'no_progress',
+      }),
+      parallelEvent('repair', 'completed', 'w1', 'Worker One', 'Repair round 1', 2200, 6, {
+        round: 1,
+        reason: 'ownership_unknown',
+        verified: true,
+      }),
+    ],
+    { status: 'failed', budget: { stop_reason: 'cancelled' }, updated_at_ms: 3300 },
+  );
+  const model = buildParallelTrace({ record: rec, now: 99999 });
+  assert.equal(model.repairs.length, 2);
+  assert.deepEqual(
+    model.repairs.map((entry) => entry.round),
+    [1, 2],
+  );
+  assert.equal(model.repairs[0].reasonLabel, 'Ownership unclear');
+  assert.equal(model.repairs[1].reasonLabel, 'Cross-module change');
+  assert.equal(model.repairs[1].state, 'failed');
+  assert.equal(model.repairs[1].error, 'patch rejected');
+  assert.equal(model.repairs[1].verified, false);
+  assert.equal(model.repairs[1].stopReason, 'no_progress');
+  assert.equal(model.stopReason, 'cancelled');
+  assert.equal(model.stopReasonLabel, 'cancelled');
+  assert.equal(model.errors.some((item) => item.text === 'patch rejected'), true);
+  assert.equal(model.entries.at(-1).phase, 'repair');
+});
+
+test('repair labels follow t() and trace markup/styles expose repair lanes', () => {
+  const previous = globalThis.t;
+  globalThis.t = (key) =>
+    ({
+      Repair: 'LOC Repair',
+      Repairs: 'LOC Repairs',
+      'Unique file owner': 'LOC Owner',
+      'Round {n}': 'LOC Round {n}',
+      'Recheck passed': 'LOC Recheck',
+    })[key] || key;
+  try {
+    const rec = record(
+      [
+        parallelEvent('repair', 'completed', 'w1', 'Worker One', 'Repair parser.js', 2000, 5, {
+          round: 1,
+          reason: 'unique_owner',
+          verified: true,
+        }),
+      ],
+      { updated_at_ms: 2100 },
+    );
+    rec.status = 'completed';
+    const model = buildParallelTrace({ record: rec, now: 9999 });
+    assert.equal(model.repairs[0].phaseLabel, 'LOC Repair');
+    assert.equal(model.repairs[0].reasonLabel, 'LOC Owner');
+  } finally {
+    if (previous === undefined) delete globalThis.t;
+    else globalThis.t = previous;
+  }
+  const source = fs.readFileSync(path.join(ROOT, 'web', 'parallel-trace.js'), 'utf8');
+  assert.match(source, /'repair'/);
+  assert.match(source, /parallelRepairGroup/);
+  assert.match(source, /parallelStripRepairs/);
+  assert.match(source, /parallelRound/);
+  assert.match(source, /parallelReason/);
+  assert.match(source, /parallelRecheck/);
+  assert.match(source, /entry\.stopReason/);
+  assert.doesNotMatch(source, /[\u4e00-\u9fff]/);
+  const css = fs.readFileSync(path.join(ROOT, 'web', 'parallel-trace.css'), 'utf8');
+  assert.match(css, /\.parallelRepairGroup/);
+  assert.match(css, /\.parallelPhaseChip\[data-phase='repair'\]/);
+  assert.match(css, /\.parallelRound/);
+  assert.match(css, /\.parallelStripRepairs/);
+  assert.match(css, /\.parallelRecheck\[data-verified='true'\]/);
 });
 
 test('duration formatting handles millisecond and minute ranges', () => {

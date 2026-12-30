@@ -42,23 +42,29 @@ struct UsageSnapshot {
 }
 
 impl UsageSnapshot {
+    /// Merge one cumulative counter. Streaming deltas may serialize counters
+    /// that were not updated by that event as zero; a zero never replaces a
+    /// previously reported positive count.
+    fn merge_counter(slot: &mut Option<u64>, value: Option<u64>) {
+        if let Some(value) = value {
+            if value > 0 || slot.is_none() || *slot == Some(0) {
+                *slot = Some(value);
+            }
+        }
+    }
+
     /// Merge a usage object, overwriting each present field with the latest value.
     fn merge_from(&mut self, usage: &Value) {
-        if let Some(value) = usage.get("input_tokens").and_then(Value::as_u64) {
-            self.input_tokens = Some(value);
-        }
-        if let Some(value) = usage.get("output_tokens").and_then(Value::as_u64) {
-            self.output_tokens = Some(value);
-        }
-        if let Some(value) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
-            self.cache_read_tokens = Some(value);
-        }
-        if let Some(value) = usage
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64)
-        {
-            self.cache_write_tokens = Some(value);
-        }
+        let field = |name: &str| usage.get(name).and_then(Value::as_u64);
+        Self::merge_counter(&mut self.input_tokens, field("input_tokens"));
+        Self::merge_counter(&mut self.output_tokens, field("output_tokens"));
+        Self::merge_counter(
+            &mut self.cache_read_tokens,
+            field("cache_read_input_tokens"),
+        );
+        let cache_write =
+            field("cache_creation_input_tokens").or_else(|| cache_creation_total(usage));
+        Self::merge_counter(&mut self.cache_write_tokens, cache_write);
     }
 
     fn into_usage(self) -> Option<Usage> {
@@ -71,10 +77,28 @@ impl UsageSnapshot {
     }
 }
 
+/// Some API versions report the cache-write breakdown in a nested
+/// `cache_creation` object instead of the flat `cache_creation_input_tokens`.
+fn cache_creation_total(usage: &Value) -> Option<u64> {
+    let creation = usage.get("cache_creation")?.as_object()?;
+    let mut found = false;
+    let mut total = 0u64;
+    for value in creation.values() {
+        if let Some(value) = value.as_u64() {
+            found = true;
+            total = total.saturating_add(value);
+        }
+    }
+    found.then_some(total)
+}
+
 /// Extract usage from a non-streaming Messages response value.
 pub(super) fn parse_usage(value: &Value) -> Option<Usage> {
     let mut snapshot = UsageSnapshot::default();
-    if let Some(usage) = value.get("usage") {
+    if let Some(usage) = value
+        .get("usage")
+        .or_else(|| value.pointer("/message/usage"))
+    {
         snapshot.merge_from(usage);
     }
     snapshot.into_usage()
@@ -97,15 +121,11 @@ pub(super) fn parse_response(value: &Value) -> Result<Completion> {
             }
         }
     }
-    let mut snapshot = UsageSnapshot::default();
-    if let Some(usage) = value.get("usage") {
-        snapshot.merge_from(usage);
-    }
     let stop_reason = value
         .get("stop_reason")
         .and_then(Value::as_str)
         .map(str::to_string);
-    super::complete_output(text, snapshot.into_usage(), stop_reason)
+    super::complete_output(text, parse_usage(value), stop_reason)
 }
 
 /// Incremental state for a streamed Messages reply.
@@ -146,13 +166,17 @@ impl StreamState {
             .and_then(Value::as_str)
             .or(event.event.as_deref())
             .unwrap_or_default();
+        // Usage can be split across events and nested in `message` on
+        // `message_start`; capture any usage-bearing event before dispatch so
+        // the final counters are merged exactly once.
+        if let Some(usage) = value.get("usage") {
+            self.usage.merge_from(usage);
+        }
+        if let Some(usage) = value.pointer("/message/usage") {
+            self.usage.merge_from(usage);
+        }
         match kind {
-            "message_start" => {
-                if let Some(usage) = value.pointer("/message/usage") {
-                    self.usage.merge_from(usage);
-                }
-                Ok(false)
-            }
+            "message_start" => Ok(false),
             "content_block_delta" => {
                 if let Some(delta) = value.get("delta") {
                     if delta.get("type").and_then(Value::as_str) == Some("text_delta") {
@@ -174,27 +198,16 @@ impl StreamState {
                         }
                     }
                 }
-                if let Some(usage) = value.get("usage") {
-                    self.usage.merge_from(usage);
-                }
                 Ok(false)
             }
             "message_stop" => {
                 self.stopped = true;
                 Ok(true)
             }
-            "error" => {
-                if let Some(usage) = value.get("usage") {
-                    self.usage.merge_from(usage);
-                }
-                bail!("Provider stream returned an error event")
-            }
+            "error" => bail!("Provider stream returned an error event"),
             "ping" => Ok(false),
             _ => {
                 if value.get("error").is_some_and(|error| !error.is_null()) {
-                    if let Some(usage) = value.get("usage") {
-                        self.usage.merge_from(usage);
-                    }
                     bail!("Provider stream returned an error event");
                 }
                 Ok(false)
@@ -216,5 +229,114 @@ impl StreamState {
             bail!("Provider stream ended before completion (incomplete stream)");
         }
         super::complete_output(self.text, self.usage.into_usage(), self.stop_reason)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(data: &str) -> SseEvent {
+        SseEvent {
+            event: None,
+            data: data.to_string(),
+        }
+    }
+
+    #[test]
+    fn merges_split_stream_usage_counters_without_inventing_zeroes() {
+        let mut state = StreamState::default();
+        // `message_start` may omit output tokens and only report input/cache
+        // counters; they must be combined with the final `message_delta`.
+        state
+            .event(&event(
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":2,"cache_creation_input_tokens":3}}}"#,
+            ))
+            .unwrap();
+        state
+            .event(&event(
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}"#,
+            ))
+            .unwrap();
+        state
+            .event(&event(
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"#,
+            ))
+            .unwrap();
+        state.event(&event(r#"{"type":"message_stop"}"#)).unwrap();
+        let usage = state.complete().unwrap().usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (10, 7));
+        assert_eq!((usage.cache_read_tokens, usage.cache_write_tokens), (2, 3));
+
+        // A partial report with only one required counter stays missing rather
+        // than synthesizing a zero for the absent counter.
+        assert!(parse_usage(&json!({"usage": {"input_tokens": 10}})).is_none());
+        let mut partial = StreamState::default();
+        partial
+            .event(&event(
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":10}}}"#,
+            ))
+            .unwrap();
+        assert!(partial.usage().is_none());
+    }
+
+    #[test]
+    fn zero_placeholder_delta_preserves_earlier_stream_counters() {
+        let mut state = StreamState::default();
+        state
+            .event(&event(
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":2,"cache_creation_input_tokens":3}}}"#,
+            ))
+            .unwrap();
+        state
+            .event(&event(
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}"#,
+            ))
+            .unwrap();
+        state
+            .event(&event(
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"output_tokens":7,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#,
+            ))
+            .unwrap();
+        state.event(&event(r#"{"type":"message_stop"}"#)).unwrap();
+        let usage = state.complete().unwrap().usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (10, 7));
+        assert_eq!((usage.cache_read_tokens, usage.cache_write_tokens), (2, 3));
+    }
+
+    #[test]
+    fn parses_nested_cache_creation_and_late_usage_events() {
+        let usage = parse_usage(&json!({
+            "usage": {
+                "input_tokens": 1,
+                "output_tokens": 2,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 4,
+                    "ephemeral_1h_input_tokens": 2
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(usage.cache_write_tokens, 6);
+
+        let mut state = StreamState::default();
+        state
+            .event(&event(
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":4}}}"#,
+            ))
+            .unwrap();
+        state
+            .event(&event(
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}"#,
+            ))
+            .unwrap();
+        state
+            .event(&event(
+                r#"{"type":"message_stop","usage":{"output_tokens":9}}"#,
+            ))
+            .unwrap();
+        let usage = state.complete().unwrap().usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (4, 9));
     }
 }

@@ -61,6 +61,15 @@ const blockedReasonKeys = {
   running: 'A task is still running',
   not_owned: 'The workspace is not owned by this run',
 };
+// Per-call reasons recorded when a usage report is missing. They let the UI
+// separate failed attempts from completed replies without stats while older
+// records without a reason stay unknown.
+const usageReasonKeys = {
+  transport_error: 'Network error before a reply; usage not reported',
+  request_failed: 'Request failed; usage not reported',
+  provider_omitted: 'Reply completed without usage stats',
+  interrupted: 'Interrupted before usage was reported',
+};
 const stopReasonKeys = {
   time_limit: 'Time limit reached',
   max_seconds: 'Time limit reached',
@@ -82,6 +91,14 @@ const stopReasonKeys = {
 function nonNegative(value) {
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+// Optional totals distinguish an explicit zero from an omitted or null field.
+function optionalNonNegative(value) {
+  if (value === undefined || value === null || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 function positiveOrNull(value) {
@@ -213,6 +230,10 @@ function stopReasonKey(reason) {
   return stopReasonKeys[reason] || 'Execution stopped';
 }
 
+function usageReasonKey(reason) {
+  return Object.hasOwn(usageReasonKeys, reason) ? usageReasonKeys[reason] : '';
+}
+
 function deliveryPhaseKey(phase) {
   return phaseKeys[phase] || 'Preparing';
 }
@@ -237,6 +258,14 @@ function usageModel(data) {
       if (seen.has(id)) continue;
       seen.add(id);
     }
+    const rawReason = typeof raw.usage_reason === 'string' ? raw.usage_reason.trim() : '';
+    const usage_reason = Object.hasOwn(usageReasonKeys, rawReason) ? rawReason : '';
+    // A recorded reason always means the call has no complete usage report.
+    const missing_usage = raw.missing_usage === true || rawReason !== '';
+    const tokens_reported =
+      !missing_usage &&
+      ((raw.input_tokens !== undefined && raw.input_tokens !== null) ||
+        (raw.output_tokens !== undefined && raw.output_tokens !== null));
     calls.push({
       call_id: id,
       phase: typeof raw.phase === 'string' ? raw.phase : '',
@@ -245,7 +274,9 @@ function usageModel(data) {
       elapsed_ms: nonNegative(raw.elapsed_ms),
       input_tokens: nonNegative(raw.input_tokens),
       output_tokens: nonNegative(raw.output_tokens),
-      missing_usage: raw.missing_usage === true,
+      missing_usage,
+      tokens_reported,
+      usage_reason,
       cache_read_tokens: nonNegative(raw.cache_read_tokens),
       cache_write_tokens: nonNegative(raw.cache_write_tokens),
       stop_reason: typeof raw.stop_reason === 'string' && raw.stop_reason ? raw.stop_reason : null,
@@ -258,17 +289,43 @@ function usageModel(data) {
   const reportedMissing = nonNegative(data.missing_usage);
   const flaggedMissing = calls.filter((call) => call.missing_usage).length;
   const missing_usage = calls.length ? Math.max(reportedMissing, flaggedMissing) : reportedMissing;
+  const reasonCount = (...reasons) =>
+    calls.filter((call) => call.missing_usage && reasons.includes(call.usage_reason)).length;
+  // Group failed and interrupted attempts apart from completed replies that
+  // omitted stats. Calls recorded before reasons existed remain unknown.
+  const failed_without_usage = reasonCount('transport_error', 'request_failed');
+  const successful_without_usage = reasonCount('provider_omitted');
+  const interrupted_without_usage = reasonCount('interrupted');
+  const unknown_missing_usage = calls.filter(
+    (call) => call.missing_usage && !call.usage_reason,
+  ).length;
+  const reason_counts = {
+    transport_error: reasonCount('transport_error'),
+    request_failed: reasonCount('request_failed'),
+    provider_omitted: reasonCount('provider_omitted'),
+    interrupted: reasonCount('interrupted'),
+    unknown: unknown_missing_usage,
+  };
   const computedTokens = calls.reduce(
     (sum, call) => sum + (call.missing_usage ? 0 : call.input_tokens + call.output_tokens),
     0,
   );
-  const rawTotal = Number(data.total_tokens);
-  const total_tokens = Number.isFinite(rawTotal) && rawTotal >= 0 ? rawTotal : computedTokens;
-  const rawPrompt = Number(data.prompt_bytes);
+  const reportedTotal = optionalNonNegative(data.total_tokens);
+  const total_tokens_explicit = reportedTotal !== null;
+  const total_tokens = total_tokens_explicit ? reportedTotal : computedTokens;
+  const reportedPrompt = optionalNonNegative(data.prompt_bytes);
   const prompt_bytes =
-    Number.isFinite(rawPrompt) && rawPrompt >= 0
-      ? rawPrompt
+    reportedPrompt !== null
+      ? reportedPrompt
       : calls.reduce((sum, call) => sum + call.prompt_bytes, 0);
+  const reported_calls = calls.filter((call) => call.tokens_reported).length;
+  const has_reported_usage =
+    total_tokens_explicit || calls.some((call) => call.tokens_reported) || total_tokens > 0;
+  const total_tokens_known =
+    !legacy &&
+    (total_tokens > 0 ||
+      (missing_usage === 0 &&
+        (total_tokens_explicit || calls.some((call) => call.tokens_reported))));
   const phases = [];
   const byPhase = new Map();
   for (const call of calls) {
@@ -281,6 +338,10 @@ function usageModel(data) {
         prompt_bytes: 0,
         reported_tokens: 0,
         missing_usage: 0,
+        failed_without_usage: 0,
+        successful_without_usage: 0,
+        interrupted_without_usage: 0,
+        unknown_missing_usage: 0,
       };
       byPhase.set(key, phase);
       phases.push(phase);
@@ -289,17 +350,32 @@ function usageModel(data) {
     phase.calls += 1;
     phase.elapsed_ms += call.elapsed_ms;
     phase.prompt_bytes += call.prompt_bytes;
-    if (call.missing_usage) phase.missing_usage += 1;
-    else phase.reported_tokens += call.input_tokens + call.output_tokens;
+    if (call.missing_usage) {
+      phase.missing_usage += 1;
+      if (call.usage_reason === 'transport_error' || call.usage_reason === 'request_failed')
+        phase.failed_without_usage += 1;
+      else if (call.usage_reason === 'provider_omitted') phase.successful_without_usage += 1;
+      else if (call.usage_reason === 'interrupted') phase.interrupted_without_usage += 1;
+      else phase.unknown_missing_usage += 1;
+    } else phase.reported_tokens += call.input_tokens + call.output_tokens;
   }
   return {
     calls,
     phases,
     total_tokens,
+    total_tokens_explicit,
+    total_tokens_known,
+    has_reported_usage,
+    reported_calls,
     missing_usage,
+    failed_without_usage,
+    successful_without_usage,
+    interrupted_without_usage,
+    unknown_missing_usage,
+    reason_counts,
     prompt_bytes,
     legacy,
-    complete: missing_usage === 0,
+    complete: missing_usage === 0 && !legacy && total_tokens_known,
   };
 }
 
@@ -1035,6 +1111,8 @@ if (typeof module !== 'undefined')
     changeStatusLabels,
     blockedReasonKeys,
     stopReasonKeys,
+    usageReasonKeys,
+    usageReasonKey,
     phaseKeys,
     deliveryPhaseKey,
     purposeLabel,

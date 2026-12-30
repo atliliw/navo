@@ -8,6 +8,11 @@
 
   const MIN_WORKERS = 2;
   const MAX_WORKERS = 8;
+  // Parallel coding shares the existing delivery repair setting (0-3) and
+  // defaults to zero so older workflows stay unchanged until opted in.
+  const MIN_REPAIRS = 0;
+  const MAX_REPAIRS = 3;
+  const DEFAULT_PARALLEL_REPAIRS = '0';
   const API_ISSUE_FALLBACK = {
     disabled: 'This API agent is disabled.',
     model_missing: 'This API agent needs a model ID. Edit the agent and enter one.',
@@ -30,6 +35,8 @@
     footer: 'Send this request to every API destination above?',
     codingFooter:
       'Send this parallel coding request with automatic project scope to every selected participant?',
+    retryBudget:
+      'Automatic transient-error retries in project coding are attempted up to twice and may make paid model calls. Automatic repairs and manual recoveries may also make paid model calls. All of these calls draw on the same shared budget, and a call already in progress can exceed the remaining allowance.',
   };
   const SUITE_KEYS = ['node', 'cargo', 'python'];
   // Top-level manifests are reliable signals for the default test runner.
@@ -71,6 +78,9 @@
   let manualSuite = false;
   let parallelActive = false;
   let parallelCoding = false;
+  // Parallel coding keeps its own repair selection so ordinary verified
+  // tasks and mode switches do not overwrite it.
+  let parallelRepairs = DEFAULT_PARALLEL_REPAIRS;
   let selectedWorkers = [];
   let uiSyncing = false;
 
@@ -176,6 +186,49 @@
     return !!person && person.engine === 'api' && person.allow_edits !== true;
   }
 
+  // Parse the shared repair limit. Missing or legacy values default to zero;
+  // out-of-range or malformed explicit values are rejected.
+  function parallelRepairLimitValue(value, { allowDefault = true } = {}) {
+    if (value === undefined || value === null || value === '') {
+      return allowDefault ? MIN_REPAIRS : null;
+    }
+    if (typeof value === 'number') {
+      return Number.isInteger(value) && value >= MIN_REPAIRS && value <= MAX_REPAIRS
+        ? value
+        : null;
+    }
+    const text = String(value).trim();
+    if (!/^\d+$/.test(text)) return null;
+    const number = Number(text);
+    return number >= MIN_REPAIRS && number <= MAX_REPAIRS ? number : null;
+  }
+
+  function normalizeParallelRepairs(value) {
+    const parsed = parallelRepairLimitValue(value);
+    return String(parsed === null ? MIN_REPAIRS : parsed);
+  }
+
+  // Remember the visible repair select while parallel coding owns the
+  // composer so later mode switches restore the same parallel choice.
+  function rememberParallelRepairs(value) {
+    parallelRepairs = normalizeParallelRepairs(value);
+    const input = typeof el === 'function' ? el('repairs') : null;
+    if (parallelActive && parallelCoding && input && input.value !== parallelRepairs) {
+      input.value = parallelRepairs;
+    }
+    return parallelRepairs;
+  }
+
+  function captureParallelRepairs() {
+    if (!parallelActive || !parallelCoding) return parallelRepairs;
+    const input = typeof el === 'function' ? el('repairs') : null;
+    if (input) {
+      const parsed = parallelRepairLimitValue(input.value);
+      if (parsed !== null) parallelRepairs = String(parsed);
+    }
+    return parallelRepairs;
+  }
+
   function parallelTeamIssueModel({
     leadId = '',
     workerIds = [],
@@ -186,6 +239,7 @@
     workflowId = '',
     peerReview = false,
     coding = false,
+    repairs = MIN_REPAIRS,
     profileIssue,
   } = {}) {
     if (!coding && suite) return { code: 'suite' };
@@ -198,6 +252,9 @@
     if (leadIssue) return issueFromProfile(leadIssue, lead, false);
     if (coding) {
       if (!suite) return { code: 'codingSuite' };
+      if (parallelRepairLimitValue(repairs) === null) {
+        return { code: 'repairsRange', values: { min: MIN_REPAIRS, max: MAX_REPAIRS } };
+      }
       if (codingReadOnly(lead)) {
         return {
           code: 'apiReadOnly',
@@ -249,6 +306,10 @@
     if (key === 'codingFooter')
       return t(
         'Send this parallel coding request with automatic project scope to every selected participant?',
+      );
+    if (key === 'retryBudget')
+      return t(
+        'Automatic transient-error retries in project coding are attempted up to twice and may make paid model calls. Automatic repairs and manual recoveries may also make paid model calls. All of these calls draw on the same shared budget, and a call already in progress can exceed the remaining allowance.',
       );
     return CONSENT_FALLBACK[key] || '';
   }
@@ -376,11 +437,30 @@
 
   // Every API participant receives the task and selected context, so the
   // confirmation lists all of them even when the lead is a local CLI agent.
+  function parallelRepairConsentEntry(repairs, names) {
+    const count = parallelRepairLimitValue(repairs) ?? MIN_REPAIRS;
+    if (count === 0) {
+      const key =
+        'Automatic repairs: off (0 rounds). A failed verification stops without additional model calls or changes.';
+      return {
+        key: typeof t === 'function' ? t(key) : key,
+        values: {},
+      };
+    }
+    const key =
+      'Automatic repairs: up to {repairs} repair round(s). A failed verification may add model calls to the lead or the team member that changed the failing files ({names}), within the shared budget and original tests.';
+    return {
+      key: typeof t === 'function' ? t(key) : key,
+      values: { repairs: count, names },
+    };
+  }
+
   function parallelTeamConsentModel({
     leadProfile = null,
     workerProfiles = [],
     connections = [],
     coding = false,
+    repairs = MIN_REPAIRS,
   } = {}) {
     const participants = [];
     if (leadProfile && leadProfile.engine === 'api')
@@ -391,7 +471,13 @@
     }
     const workers = Array.isArray(workerProfiles) ? workerProfiles : [];
     const selected = [leadProfile, ...workers].filter(Boolean);
-    const reasons = { contextOnly: !coding, coding: !!coding, projectScope: !!coding };
+    const repairCount = parallelRepairLimitValue(repairs) ?? MIN_REPAIRS;
+    const reasons = {
+      contextOnly: !coding,
+      coding: !!coding,
+      projectScope: !!coding,
+      repairs: coding ? repairCount : 0,
+    };
     // Ordinary parallel analysis only contacts API participants. Parallel
     // coding always confirms because project relative paths, metadata excerpts
     // and model-selected file contents reach every selected team member,
@@ -406,6 +492,12 @@
     }
     const names = selected.map((person) => person.name || person.id || '').filter(Boolean);
     const headerValues = coding ? { names: names.join(', ') || '—' } : {};
+    const repairEntry = coding
+      ? parallelRepairConsentEntry(repairCount, names.join(', ') || '—')
+      : null;
+    // Transient-error retries and manual recoveries are separate from the
+    // delivery repair budget, but they still spend the same shared allowance.
+    const retryEntry = coding ? { key: consentTemplate('retryBudget', true), values: {} } : null;
     const entries = [
       { key: consentTemplate('header', coding), values: headerValues },
       ...participants.map((participant) => ({
@@ -416,6 +508,8 @@
           model: participant.model || '—',
         },
       })),
+      ...(repairEntry ? [repairEntry] : []),
+      ...(retryEntry ? [retryEntry] : []),
       { key: consentTemplate('footer', coding), values: {} },
     ];
     return { required: true, participants, entries, reasons };
@@ -482,6 +576,8 @@
         return t('Parallel team is analysis-only. Turn off Verify to use it.');
       case 'codingSuite':
         return t('Select Verify to run parallel coding.');
+      case 'repairsRange':
+        return t('Repair limit must be a whole number from 0 to 3.');
       case 'apiReadOnly':
         return t(
           'This API agent is read-only. Enable candidate edits in Agents to use it for verified tasks.',
@@ -527,6 +623,7 @@
       workflowId: el('flow')?.value || '',
       peerReview: !!el('peer')?.checked,
       coding: parallelCoding,
+      repairs: el('repairs')?.value ?? DEFAULT_PARALLEL_REPAIRS,
     });
   }
 
@@ -719,10 +816,10 @@
         if (noticeBox) noticeBox.replaceChildren();
         return;
       }
+      if (parallelActive && parallelCoding) captureParallelRepairs();
       if (parallelCoding) {
-        // Parallel coding always uses an isolated worktree and no repairs.
-        const repairs = el('repairs');
-        if (repairs) repairs.value = '0';
+        // Parallel coding always uses an isolated worktree. Its repair limit
+        // stays user-selectable within the shared 0-3 range.
         const isolate = el('isolate');
         if (isolate) isolate.checked = true;
       }
@@ -774,8 +871,16 @@
         peerInput.dispatchEvent(new Event('change', { bubbles: true }));
       else peerInput.dispatchEvent({ type: 'change', bubbles: true });
     }
+    const wasCoding = parallelActive && parallelCoding;
+    if (wasCoding) captureParallelRepairs();
     parallelActive = true;
     parallelCoding = coding === true;
+    if (parallelCoding && !wasCoding) {
+      // Entering parallel coding starts from its own remembered repair limit,
+      // which defaults to zero for the legacy workflow.
+      const repairs = el('repairs');
+      if (repairs) repairs.value = parallelRepairs;
+    }
     if (typeof noteTeamManual === 'function') noteTeamManual();
     return true;
   }
@@ -875,6 +980,7 @@
 
   // External mode changes call this before their own refresh.
   function deactivateParallelTeam() {
+    captureParallelRepairs();
     parallelActive = false;
     parallelCoding = false;
   }
@@ -883,6 +989,7 @@
     parallelActive = false;
     parallelCoding = false;
     selectedWorkers = [];
+    parallelRepairs = DEFAULT_PARALLEL_REPAIRS;
     autoSuite = null;
     manualSuite = false;
   }
@@ -892,6 +999,13 @@
     selectedWorkers = parallelNormalizeWorkerIds(draft?.parallelWorkers, leadId, currentProfiles());
     parallelActive = draft?.parallel === true && !el('flow')?.value;
     parallelCoding = parallelActive && draft?.parallelCoding === true;
+    if (parallelCoding) {
+      // Draft and history restores keep the saved setting; legacy records
+      // without a repair value fall back to zero.
+      parallelRepairs = normalizeParallelRepairs(draft?.repairs);
+      const repairs = el('repairs');
+      if (repairs) repairs.value = parallelRepairs;
+    }
     if (parallelActive) {
       const peerInput = el('peer');
       if (peerInput && peerInput.checked) peerInput.checked = false;
@@ -940,6 +1054,7 @@
       active: parallelActive,
       coding: parallelActive && parallelCoding,
       workers: selectedWorkers.slice(),
+      repairs: parallelActive && parallelCoding ? captureParallelRepairs() : parallelRepairs,
     };
   }
 
@@ -969,12 +1084,27 @@
         if (typeof preferences === 'function') preferences();
       });
     }
+    const repairsInput = el('repairs');
+    if (repairsInput && !repairsInput.dataset.parallelRepairBound) {
+      repairsInput.dataset.parallelRepairBound = 'true';
+      const remember = () => {
+        if (parallelActive && parallelCoding) rememberParallelRepairs(repairsInput.value);
+      };
+      repairsInput.addEventListener('change', remember);
+      repairsInput.addEventListener('input', remember);
+    }
     syncParallelTeam();
   }
 
   const exported = {
     MIN_WORKERS,
     MAX_WORKERS,
+    MIN_REPAIRS,
+    MAX_REPAIRS,
+    DEFAULT_PARALLEL_REPAIRS,
+    parallelRepairLimitValue,
+    normalizeParallelRepairs,
+    rememberParallelRepairs,
     parallelWorkerCandidates,
     parallelNormalizeWorkerIds,
     detectedSuiteFromTools,

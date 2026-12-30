@@ -16,7 +16,44 @@ function usageCallStopReasonKey(call) {
   const reason = typeof call.stop_reason === 'string' ? call.stop_reason : '';
   if (!reason) return '';
   if (reason === 'missing_usage') return 'Usage unknown';
-  return stopReasonKey(reason);
+  return typeof stopReasonKey === 'function' ? stopReasonKey(reason) : reason;
+}
+
+// Localize why a missing call had no usage report. Old records without a
+// reason fall back to the generic "Tokens unknown" label.
+function usageCallReasonKey(call) {
+  if (!call || typeof call !== 'object' || !call.usage_reason) return '';
+  if (typeof usageReasonKey === 'function') return usageReasonKey(call.usage_reason);
+  const keys =
+    typeof usageReasonKeys === 'object' && usageReasonKeys
+      ? usageReasonKeys
+      : {
+          transport_error: 'Network error before a reply; usage not reported',
+          request_failed: 'Request failed; usage not reported',
+          provider_omitted: 'Reply completed without usage stats',
+          interrupted: 'Interrupted before usage was reported',
+        };
+  return Object.hasOwn(keys, call.usage_reason) ? keys[call.usage_reason] : '';
+}
+
+// Missing, omitted and legacy zero totals are unknown, not zero consumption.
+// An explicit zero total or a recorded zero-token call stays zero.
+function usageTokensUnknown(model) {
+  if (!model) return false;
+  if (model.total_tokens > 0) return false;
+  if (model.missing_usage > 0 || model.legacy) return true;
+  if (typeof model.total_tokens_known === 'boolean') return !model.total_tokens_known;
+  return false;
+}
+
+// Reported totals stay visible when any provider value exists.
+function usageReportedTokensText(model) {
+  const count = typeof metric === 'function' ? metric : (value) => String(value);
+  const text = typeof t === 'function' ? t : (key) => key;
+  if (!model) return text('Unknown');
+  if (model.total_tokens > 0) return count(model.total_tokens);
+  if (usageTokensUnknown(model)) return text('Unknown');
+  return count(0);
 }
 
 function usageProfileName(id) {
@@ -72,16 +109,39 @@ function renderUsagePanel(runId, parent) {
       return;
     }
     const grid = node('div', '', 'usageStats', box);
+    const reportedTokens = usageReportedTokensText(model);
+    const unknownLegacyValue = model.legacy
+      ? t('Legacy totals')
+      : model.unknown_missing_usage > 0
+        ? format('{n} call(s)', { n: model.unknown_missing_usage })
+        : t('None');
     const cards = [
       ['Text sent', format('{n} bytes', { n: metric(model.prompt_bytes) }), false],
-      ['Reported tokens', metric(model.total_tokens), false],
+      ['Reported tokens', reportedTokens, usageTokensUnknown(model) || model.missing_usage > 0],
       ['Agent calls', format('{n} call(s)', { n: model.calls.length }), false],
       [
         'Missing usage',
         model.missing_usage > 0 ? format('{n} call(s)', { n: model.missing_usage }) : t('None'),
         model.missing_usage > 0,
       ],
+      [
+        'Failed attempts without usage',
+        format('{n} call(s)', { n: model.failed_without_usage }),
+        model.failed_without_usage > 0,
+      ],
+      [
+        'Successful replies without stats',
+        format('{n} call(s)', { n: model.successful_without_usage }),
+        model.successful_without_usage > 0,
+      ],
     ];
+    if (model.interrupted_without_usage > 0)
+      cards.push([
+        'Interrupted without usage',
+        format('{n} call(s)', { n: model.interrupted_without_usage }),
+        true,
+      ]);
+    cards.push(['Unknown legacy', unknownLegacyValue, model.legacy || model.unknown_missing_usage > 0]);
     for (const [caption, value, missing] of cards) {
       const card = node('div', '', 'budgetCard' + (missing ? ' missing' : ''), grid);
       node('small', t(caption), '', card);
@@ -94,7 +154,14 @@ function renderUsagePanel(runId, parent) {
         node('b', usagePhaseName(phase.phase), '', row);
         node('span', format('{n} call(s)', { n: phase.calls }), '', row);
         node('span', (phase.elapsed_ms / 1000).toFixed(1) + ' s', '', row);
-        node('span', format('{n} reported tokens', { n: metric(phase.reported_tokens) }), '', row);
+        node(
+          'span',
+          phase.missing_usage > 0 && phase.reported_tokens === 0
+            ? t('Unknown')
+            : format('{n} reported tokens', { n: metric(phase.reported_tokens) }),
+          '',
+          row,
+        );
         if (phase.missing_usage)
           node('span', format('Missing usage: {n}', { n: phase.missing_usage }), 'missing', row);
       }
@@ -128,10 +195,13 @@ function renderUsagePanel(runId, parent) {
         const destination = [call.model, call.endpoint].filter(Boolean).join(' · ');
         if (destination) node('span', destination, 'meta usageCallDestination', line);
         node('span', (call.elapsed_ms / 1000).toFixed(1) + ' s', 'meta', line);
+        const reasonKey = usageCallReasonKey(call);
         const bits = [
           format('Prompt {n} bytes', { n: metric(call.prompt_bytes) }),
           call.missing_usage
-            ? t('Tokens unknown')
+            ? reasonKey
+              ? t(reasonKey)
+              : t('Tokens unknown')
             : format('Input {n}', { n: metric(call.input_tokens) }),
           call.missing_usage ? '' : format('Output {n}', { n: metric(call.output_tokens) }),
           call.cache_read_tokens
@@ -168,4 +238,10 @@ function renderUsagePanel(runId, parent) {
   load();
 }
 
-if (typeof module !== 'undefined') module.exports = { usageCallStopReasonKey };
+if (typeof module !== 'undefined')
+  module.exports = {
+    usageCallStopReasonKey,
+    usageCallReasonKey,
+    usageTokensUnknown,
+    usageReportedTokensText,
+  };

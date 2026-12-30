@@ -241,12 +241,21 @@ const drafts = new Map();
 // parallel_ids. Remember submitted workers by record id until history is
 // available from the persisted parallel events.
 const parallelSubmissions = new Map();
-function rememberParallelSubmission(recordId, workerIds, coding = false) {
+function rememberParallelSubmission(recordId, workerIds, coding = false, repairs = 0) {
   if (typeof recordId !== 'string' || !recordId) return;
   const workers = (Array.isArray(workerIds) ? workerIds : []).filter(
     (id) => typeof id === 'string' && id,
   );
-  if (workers.length) parallelSubmissions.set(recordId, { workers, coding: coding === true });
+  const repairLimit =
+    typeof normalizeParallelRepairs === 'function'
+      ? Number(normalizeParallelRepairs(repairs))
+      : Number(repairs) || 0;
+  if (workers.length)
+    parallelSubmissions.set(recordId, {
+      workers,
+      coding: coding === true,
+      repairs: repairLimit,
+    });
   else parallelSubmissions.delete(recordId);
 }
 function isParallelEvent(event, phase) {
@@ -291,15 +300,28 @@ function parallelTeamForRecord(next) {
     .map((id) => (typeof id === 'string' ? id.trim() : ''))
     .find(Boolean);
   if (!leadId) return null;
-  // Parallel coding is identified by its merge/conflict phases or by a
+  // Parallel coding is identified by its merge/conflict/repair phases or by a
   // non-check delivery plan. Ordinary parallel chat has no delivery plan.
   const eventCoding = events.some(
-    (event) => isParallelEvent(event, 'merge') || isParallelEvent(event, 'conflict'),
+    (event) =>
+      isParallelEvent(event, 'merge') ||
+      isParallelEvent(event, 'conflict') ||
+      isParallelEvent(event, 'repair'),
   );
   const deliveryCoding = !!(next.delivery && next.delivery.check_only !== true);
   const rememberedCoding = !Array.isArray(remembered) && remembered?.coding === true;
   const coding = eventCoding || deliveryCoding || (rememberedCoding && !eventWorkers.length);
-  return { leadId, workers, coding };
+  const savedRepairs =
+    next.delivery && next.delivery.repairs !== undefined && next.delivery.repairs !== null
+      ? next.delivery.repairs
+      : !Array.isArray(remembered)
+        ? remembered?.repairs
+        : undefined;
+  const repairs =
+    typeof normalizeParallelRepairs === 'function'
+      ? normalizeParallelRepairs(savedRepairs)
+      : String(Number(savedRepairs) || 0);
+  return { leadId, workers, coding, repairs };
 }
 function restoreParallelHistory(next) {
   if (typeof restoreParallelTeamDraft !== 'function') return false;
@@ -317,11 +339,12 @@ function restoreParallelHistory(next) {
   )
     return false;
   if (team.coding && next?.delivery && typeof next.delivery.suite === 'string') {
-    // Coding history reopens with its verification suite and no repairs.
+    // Coding history reopens with its verification suite and saved repair
+    // limit; older records without the field fall back to zero.
     const suiteInput = el('suite');
     if (suiteInput) suiteInput.value = next.delivery.suite;
     const repairsInput = el('repairs');
-    if (repairsInput) repairsInput.value = '0';
+    if (repairsInput) repairsInput.value = team.repairs;
   }
   if (
     team.coding &&
@@ -392,7 +415,11 @@ function restoreDraft(next = null) {
     if (typeof restoreParallelTeamDraft === 'function')
       restoreParallelTeamDraft(draftParallel ? draft : { parallel: false, parallelWorkers: [] });
     el('suite').value = draft.suite;
-    el('repairs').value = draft.repairs;
+    el('repairs').value = draftParallel && isParallelCodingActive()
+      ? typeof normalizeParallelRepairs === 'function'
+        ? normalizeParallelRepairs(draft.repairs)
+        : draft.repairs
+      : draft.repairs;
     if (typeof restorePlanDraft === 'function') restorePlanDraft(draft);
     if (typeof restoreApiFiles === 'function') restoreApiFiles(draft.apiFiles);
     preferences();
@@ -591,15 +618,19 @@ function sessionRequest(text) {
       parent_id: current?.workspace === config.workspace ? selected : null,
     };
     if (coding) {
-      // Parallel coding always runs a verified, isolated delivery with no
-      // repair attempts. Automatic project scope grants access to safe tracked
-      // files in the isolated candidate without a manual list of approved files.
+      // Parallel coding always runs a verified, isolated delivery. Its repair
+      // limit reuses delivery.repairs (0-3, default 0) and automatic project
+      // scope grants access to safe tracked files without a manual list.
       const suite = el('suite').value;
       if (!suite) throw Error(t('Select Verify to run parallel coding.'));
       const planProblem = typeof planIssue === 'function' ? planIssue() : '';
       if (planProblem) throw Error(planProblem);
       const limits = typeof readPlanLimits === 'function' ? readPlanLimits() : null;
-      request.delivery = { suite, repairs: 0 };
+      const repairs =
+        typeof normalizeParallelRepairs === 'function'
+          ? Number(normalizeParallelRepairs(el('repairs').value))
+          : Number(el('repairs').value) || 0;
+      request.delivery = { suite, repairs };
       request.project_scope = true;
       if (typeof sessionRequestExtras === 'function') {
         Object.assign(
@@ -836,6 +867,10 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
               workerProfiles: request.parallel_ids.map((id) => profile(id)).filter(Boolean),
               connections: apiConnections,
               coding: parallelCodingRequest,
+              repairs:
+                parallelCodingRequest && request.delivery
+                  ? request.delivery.repairs
+                  : 0,
             })
           : { required: false, entries: [] }
         : typeof apiConsentModel === 'function'
@@ -868,6 +903,7 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
           record.id,
           request.parallel_ids,
           typeof isParallelCodingActive === 'function' && isParallelCodingActive(),
+          request.delivery?.repairs ?? 0,
         );
       task.value = '';
       references = [];

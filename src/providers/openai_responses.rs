@@ -46,12 +46,22 @@ fn output_text(value: &Value) -> String {
 
 pub(super) fn parse_usage(value: Option<&Value>) -> Option<Usage> {
     let usage = value?;
-    let input_tokens = usage.get("input_tokens")?.as_u64()?;
-    let output_tokens = usage.get("output_tokens")?.as_u64()?;
-    let cache_read_tokens = usage
-        .pointer("/input_tokens_details/cached_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    // Responses uses `input_tokens`/`output_tokens`; accept the Chat
+    // Completions names when a compatible OpenAI endpoint reports those.
+    // Missing required counters stay missing instead of becoming zero.
+    let input_tokens = ["input_tokens", "prompt_tokens"]
+        .iter()
+        .find_map(|key| usage.get(*key).and_then(Value::as_u64))?;
+    let output_tokens = ["output_tokens", "completion_tokens"]
+        .iter()
+        .find_map(|key| usage.get(*key).and_then(Value::as_u64))?;
+    let cache_read_tokens = [
+        "/input_tokens_details/cached_tokens",
+        "/prompt_tokens_details/cached_tokens",
+    ]
+    .iter()
+    .find_map(|path| usage.pointer(path).and_then(Value::as_u64))
+    .unwrap_or(0);
     Some(Usage {
         input_tokens,
         output_tokens,
@@ -149,7 +159,7 @@ impl StreamState {
                 }
                 Ok(false)
             }
-            "response.completed" => {
+            "response.completed" | "response.done" => {
                 if let Some(response) = value.get("response") {
                     if let Some(usage) = parse_usage(response.get("usage"))
                         .or_else(|| parse_usage(value.get("usage")))
@@ -201,6 +211,13 @@ impl StreamState {
                     self.absorb_terminal(&value, "error");
                     bail!("Provider stream returned an error event");
                 }
+                // Capture usage reported by other protocol event variants so
+                // a final usage report is not dropped before the stream ends.
+                if let Some(usage) = parse_usage(value.get("usage"))
+                    .or_else(|| parse_usage(value.pointer("/response/usage")))
+                {
+                    self.usage = Some(usage);
+                }
                 Ok(false)
             }
         }
@@ -242,5 +259,93 @@ impl StreamState {
             self.text
         };
         super::complete_output(text, self.usage, self.stop_reason)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(data: &str) -> SseEvent {
+        SseEvent {
+            event: None,
+            data: data.to_string(),
+        }
+    }
+
+    #[test]
+    fn parses_usage_field_variants_and_rejects_partial_reports() {
+        let standard = parse_usage(Some(&json!({
+            "input_tokens": 8,
+            "output_tokens": 3,
+            "input_tokens_details": {"cached_tokens": 4}
+        })))
+        .unwrap();
+        assert_eq!((standard.input_tokens, standard.output_tokens), (8, 3));
+        assert_eq!(standard.cache_read_tokens, 4);
+
+        let chat_style = parse_usage(Some(&json!({
+            "prompt_tokens": 6,
+            "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 1}
+        })))
+        .unwrap();
+        assert_eq!((chat_style.input_tokens, chat_style.output_tokens), (6, 2));
+        assert_eq!(chat_style.cache_read_tokens, 1);
+
+        assert!(parse_usage(Some(&json!({"input_tokens": 8}))).is_none());
+        assert!(parse_usage(Some(&json!({"output_tokens": 3}))).is_none());
+        assert!(parse_usage(Some(&json!({}))).is_none());
+    }
+
+    #[test]
+    fn stream_captures_usage_from_completed_and_done_variants() {
+        for terminal in ["response.completed", "response.done"] {
+            let mut state = StreamState::default();
+            state
+                .event(&event(
+                    r#"{"type":"response.output_text.delta","delta":"ok"}"#,
+                ))
+                .unwrap();
+            let payload = json!({
+                "type": terminal,
+                "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 6, "output_tokens": 2}
+                }
+            });
+            assert!(state.event(&event(&payload.to_string())).unwrap());
+            let completion = state.complete().unwrap();
+            assert_eq!(completion.text, "ok");
+            let usage = completion.usage.unwrap();
+            assert_eq!((usage.input_tokens, usage.output_tokens), (6, 2));
+        }
+
+        // Usage on an otherwise unrecognized event is still captured, and an
+        // incomplete terminal event keeps its reported usage.
+        let mut state = StreamState::default();
+        state
+            .event(&event(
+                r#"{"type":"response.usage","usage":{"input_tokens":5,"output_tokens":1}}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            state
+                .usage()
+                .map(|usage| (usage.input_tokens, usage.output_tokens)),
+            Some((5, 1))
+        );
+        assert!(state
+            .event(&event(
+                r#"{"type":"response.incomplete","response":{"status":"incomplete","usage":{"input_tokens":7,"output_tokens":2}}}"#,
+            ))
+            .is_err());
+        assert_eq!(
+            state
+                .usage()
+                .map(|usage| (usage.input_tokens, usage.output_tokens)),
+            Some((7, 2))
+        );
     }
 }

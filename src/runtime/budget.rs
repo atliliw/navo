@@ -27,6 +27,15 @@ pub const STOP_MISSING_USAGE: &str = "missing_usage";
 pub const STOP_NO_PROGRESS: &str = "no_progress";
 pub const STOP_CANCELLED: &str = "cancelled";
 
+/// Why a missing-usage API attempt did not report token counts.
+///
+/// These reasons are attached only to missing API provider attempts. CLI calls
+/// and legacy records keep `usage_reason: None` as unknown missing usage.
+pub const USAGE_REASON_TRANSPORT_ERROR: &str = "transport_error";
+pub const USAGE_REASON_REQUEST_FAILED: &str = "request_failed";
+pub const USAGE_REASON_PROVIDER_OMITTED: &str = "provider_omitted";
+pub const USAGE_REASON_INTERRUPTED: &str = "interrupted";
+
 /// Optional positive limits for one queued execution.
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunLimits {
@@ -79,6 +88,10 @@ pub struct CallRecord {
     pub phase: String,
     #[serde(default)]
     pub profile_id: String,
+    /// Original role whose request was executed by a recovered teammate.
+    /// Absent when `profile_id` is also the original role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_profile_id: Option<String>,
     #[serde(default)]
     pub prompt_bytes: u64,
     #[serde(default)]
@@ -89,6 +102,10 @@ pub struct CallRecord {
     pub output_tokens: u64,
     #[serde(default)]
     pub missing_usage: bool,
+    /// Reason for missing API usage. Absent for reported usage, CLI calls and
+    /// legacy records whose missing usage remains unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_reason: Option<String>,
     #[serde(default)]
     pub cache_read_tokens: u64,
     #[serde(default)]
@@ -511,15 +528,20 @@ impl Budget {
         let mut inner = self.lock();
         call_gate(&mut inner)?;
         inner.calls = inner.calls.saturating_add(1);
-        let (phase, profile_id, parallel_call) = match &parallel {
-            Some(context) => (context.phase.clone(), context.profile_id.clone(), true),
+        let (phase, profile_id, original_profile_id, parallel_call) = match &parallel {
+            Some(context) => (
+                context.phase.clone(),
+                context.profile_id.clone(),
+                context.original_profile_id.clone(),
+                true,
+            ),
             None => {
                 if inner.phase.is_empty() {
                     inner.phase = "run".to_string();
                 }
                 let phase = inner.phase.clone();
                 let profile_id = inner.profile_for_phase(&phase);
-                (phase, profile_id, false)
+                (phase, profile_id, None, false)
             }
         };
         let index = inner.ledger.len();
@@ -527,6 +549,7 @@ impl Budget {
             call_id: uuid::Uuid::new_v4().to_string(),
             phase: phase.clone(),
             profile_id,
+            original_profile_id,
             ..CallRecord::default()
         });
         inner.active_calls.push(index);
@@ -546,6 +569,7 @@ impl Budget {
             started_at: None,
             index,
             previous_call,
+            api_attempt: false,
         })
     }
 
@@ -564,11 +588,31 @@ impl Budget {
         cache_write: u64,
         stop_reason: Option<&str>,
     ) {
+        self.record_usage_target(
+            current_call_index(),
+            input,
+            output,
+            cache_read,
+            cache_write,
+            stop_reason,
+        );
+    }
+
+    /// Record usage for one specific reservation. Provider calls use their own
+    /// guard index so overlapping requests cannot attribute usage to each other.
+    fn record_usage_target(
+        &self,
+        target: Option<usize>,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        stop_reason: Option<&str>,
+    ) {
         let total = input.saturating_add(output);
         let parallel = parallel_context();
-        let task_call = current_call_index();
         let mut inner = self.lock();
-        let target = task_call.or_else(|| inner.active_calls.last().copied());
+        let target = target.or_else(|| inner.active_calls.last().copied());
         inner.reported_tokens = inner.reported_tokens.saturating_add(total);
         inner.cache_read_tokens = inner.cache_read_tokens.saturating_add(cache_read);
         inner.cache_write_tokens = inner.cache_write_tokens.saturating_add(cache_write);
@@ -592,6 +636,9 @@ impl Budget {
                 if let Some(reason) = stop_reason {
                     call.stop_reason = Some(reason.to_string());
                 }
+                // Reported usage, including an explicit zero, is never a
+                // missing-usage attempt.
+                call.usage_reason = None;
                 reported_index = Some(index);
             }
         }
@@ -612,13 +659,28 @@ impl Budget {
         cache_write: u64,
         stop_reason: Option<&str>,
     ) {
+        self.record_usage_details_target(
+            current_call_index(),
+            cache_read,
+            cache_write,
+            stop_reason,
+        );
+    }
+
+    /// Capture non-terminal usage details for one specific reservation.
+    fn record_usage_details_target(
+        &self,
+        target: Option<usize>,
+        cache_read: u64,
+        cache_write: u64,
+        stop_reason: Option<&str>,
+    ) {
         if cache_read == 0 && cache_write == 0 && stop_reason.is_none() {
             return;
         }
         let parallel = parallel_context();
-        let task_call = current_call_index();
         let mut inner = self.lock();
-        let target = task_call.or_else(|| inner.active_calls.last().copied());
+        let target = target.or_else(|| inner.active_calls.last().copied());
         inner.cache_read_tokens = inner.cache_read_tokens.saturating_add(cache_read);
         inner.cache_write_tokens = inner.cache_write_tokens.saturating_add(cache_write);
         let phase_name = inner.event_phase_name(
@@ -641,6 +703,23 @@ impl Budget {
         }
     }
 
+    /// Attach a missing-usage reason to one API reservation unless actual usage
+    /// was already reported for it.
+    fn set_call_usage_reason(&self, index: usize, reason: &str) {
+        let mut inner = self.lock();
+        if inner.reported_calls.contains(&index) {
+            return;
+        }
+        if let Some(call) = inner.ledger.get_mut(index) {
+            call.usage_reason = Some(reason.to_string());
+        }
+    }
+
+    /// Whether one reservation is still active.
+    fn call_is_active(&self, index: usize) -> bool {
+        self.lock().active_calls.contains(&index)
+    }
+
     fn set_call_prompt_bytes(&self, index: usize, bytes: u64) {
         let mut inner = self.lock();
         let (phase, previous) = match inner.ledger.get_mut(index) {
@@ -659,12 +738,13 @@ impl Budget {
         }
     }
 
-    fn finish_call(&self, index: usize, started: bool, elapsed_ms: u64) {
+    fn finish_call(&self, index: usize, started: bool, elapsed_ms: u64, api_attempt: bool) {
         let mut inner = self.lock();
         let reported = inner.reported_calls.remove(&index);
         inner.active_calls.retain(|active| *active != index);
+        let missing = started && !reported;
         let phase = inner.ledger.get(index).map(|call| call.phase.clone());
-        if started && !reported {
+        if missing {
             inner.missing_usage = inner.missing_usage.saturating_add(1);
             let name = phase.unwrap_or_else(|| {
                 if inner.phase.is_empty() {
@@ -679,13 +759,20 @@ impl Budget {
         let budget_stop = inner.stop_reason.clone();
         if let Some(call) = inner.ledger.get_mut(index) {
             call.elapsed_ms = elapsed_ms;
-            if started && !reported {
+            if missing {
                 call.missing_usage = true;
+                // A provider reservation that ends without an explicit outcome
+                // was cancelled or interrupted before reporting usage.
+                if api_attempt && call.usage_reason.is_none() {
+                    call.usage_reason = Some(USAGE_REASON_INTERRUPTED.to_string());
+                }
+            } else if reported {
+                call.usage_reason = None;
             }
             if call.stop_reason.is_none() {
                 if budget_stop.is_some() {
                     call.stop_reason = budget_stop;
-                } else if started && !reported {
+                } else if missing {
                     call.stop_reason = Some(STOP_MISSING_USAGE.to_string());
                 }
             }
@@ -766,6 +853,9 @@ pub(crate) struct CallGuard {
     /// Task-local call index that was active before this reservation, restored
     /// when the guard drops so nested or sequential calls stay isolated.
     previous_call: Option<Option<usize>>,
+    /// Whether this reservation is an HTTP API provider attempt. Only API
+    /// attempts receive a missing-usage reason on interruption.
+    api_attempt: bool,
 }
 
 impl CallGuard {
@@ -780,6 +870,53 @@ impl CallGuard {
     pub(crate) fn mark_prompt_bytes(&mut self, bytes: u64) {
         self.budget.set_call_prompt_bytes(self.index, bytes);
     }
+
+    /// Mark this reservation as an API provider attempt so cancellation before
+    /// an explicit outcome is reported as `interrupted`.
+    pub(crate) fn mark_api_attempt(&mut self) {
+        self.api_attempt = true;
+    }
+
+    /// Record actual usage for this reservation exactly once, including zeros.
+    pub(crate) fn record_usage(
+        &mut self,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        stop_reason: Option<&str>,
+    ) {
+        self.budget.record_usage_target(
+            Some(self.index),
+            input,
+            output,
+            cache_read,
+            cache_write,
+            stop_reason,
+        );
+    }
+
+    /// Capture cache counters or a stop reason when actual token counts were
+    /// not supplied. This does not mark usage as reported.
+    pub(crate) fn record_usage_details(
+        &mut self,
+        cache_read: u64,
+        cache_write: u64,
+        stop_reason: Option<&str>,
+    ) {
+        self.budget.record_usage_details_target(
+            Some(self.index),
+            cache_read,
+            cache_write,
+            stop_reason,
+        );
+    }
+
+    /// Attach the reason an API attempt ended without usage. Ignored when
+    /// actual usage was already recorded for this reservation.
+    pub(crate) fn mark_usage_reason(&mut self, reason: &str) {
+        self.budget.set_call_usage_reason(self.index, reason);
+    }
 }
 
 impl Drop for CallGuard {
@@ -789,10 +926,19 @@ impl Drop for CallGuard {
             .map(|started| started.elapsed().as_millis() as u64)
             .unwrap_or(0);
         if let Some(previous) = self.previous_call {
-            let _ = CALL_INDEX.try_with(|cell| cell.set(previous));
+            // Only restore this guard's saved index if it is still current.
+            // Overlapping calls may have completed out of order; never clobber
+            // another live reservation's task-local index.
+            let previous = previous.filter(|index| self.budget.call_is_active(*index));
+            let current_index = self.index;
+            let _ = CALL_INDEX.try_with(|cell| {
+                if cell.get() == Some(current_index) {
+                    cell.set(previous);
+                }
+            });
         }
         self.budget
-            .finish_call(self.index, self.started, elapsed_ms);
+            .finish_call(self.index, self.started, elapsed_ms, self.api_attempt);
     }
 }
 
@@ -829,6 +975,8 @@ impl Drop for ScopeGuard {
 struct ParallelContext {
     profile_id: String,
     phase: String,
+    /// Original role when a recovered API teammate executes the request.
+    original_profile_id: Option<String>,
 }
 
 tokio::task_local! {
@@ -857,7 +1005,37 @@ pub(crate) async fn parallel_scope<F: std::future::Future>(
     phase: String,
     future: F,
 ) -> F::Output {
-    let context = ParallelContext { profile_id, phase };
+    let context = ParallelContext {
+        profile_id,
+        phase,
+        original_profile_id: None,
+    };
+    let scoped = PARALLEL.scope(context, CALL_INDEX.scope(Cell::new(None), future));
+    match parent {
+        Some(budget) => BUDGET.scope(budget, scoped).await,
+        None => scoped.await,
+    }
+}
+
+/// Run one physical API call under a recovered executor while keeping the
+/// original task's phase and shared budget.
+///
+/// The ledger records the actual executor in `profile_id` and the original
+/// role in `original_profile_id` so usage can be audited after a recovery.
+pub(crate) async fn executor_scope<F: std::future::Future>(
+    parent: Option<Budget>,
+    profile_id: String,
+    original_profile_id: Option<String>,
+    future: F,
+) -> F::Output {
+    let phase = parallel_context()
+        .map(|context| context.phase)
+        .unwrap_or_default();
+    let context = ParallelContext {
+        profile_id,
+        phase,
+        original_profile_id,
+    };
     let scoped = PARALLEL.scope(context, CALL_INDEX.scope(Cell::new(None), future));
     match parent {
         Some(budget) => BUDGET.scope(budget, scoped).await,
@@ -1817,5 +1995,178 @@ mod tests {
         })
         .await;
         assert!(result);
+    }
+
+    #[tokio::test]
+    async fn executor_scope_audits_actual_executor_and_preserves_phase() {
+        let budget = Budget::new(RunLimits::default(), None).unwrap();
+        let scope_budget = budget.clone();
+        budget
+            .scope(async move {
+                let inner_budget = scope_budget.clone();
+                parallel_scope(
+                    Some(scope_budget),
+                    "w1".to_string(),
+                    "worker".to_string(),
+                    async move {
+                        executor_scope(
+                            Some(inner_budget),
+                            "w2".to_string(),
+                            Some("w1".to_string()),
+                            async move {
+                                let mut call = reserve_call()?.expect("budget");
+                                call.mark_started();
+                                current().unwrap().record_tokens(2, 3);
+                                Ok::<_, anyhow::Error>(())
+                            },
+                        )
+                        .await
+                    },
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        let report = budget.report();
+        assert_eq!(report.calls, 1);
+        assert_eq!(report.reported_tokens, 5);
+        let call = &report.ledger[0];
+        assert_eq!(call.phase, "worker");
+        assert_eq!(call.profile_id, "w2");
+        assert_eq!(call.original_profile_id.as_deref(), Some("w1"));
+        let phase = report
+            .phases
+            .iter()
+            .find(|phase| phase.phase == "worker")
+            .unwrap();
+        assert_eq!(phase.calls, 1);
+        assert_eq!(phase.reported_tokens, 5);
+    }
+
+    #[tokio::test]
+    async fn api_usage_reasons_keep_missing_usage_and_preserve_explicit_zero() {
+        let budget = Budget::new(RunLimits::default(), None).unwrap();
+        budget
+            .scope(async {
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    call.mark_api_attempt();
+                    call.mark_usage_reason(USAGE_REASON_TRANSPORT_ERROR);
+                }
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    call.mark_api_attempt();
+                    call.mark_usage_reason(USAGE_REASON_REQUEST_FAILED);
+                }
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    call.mark_api_attempt();
+                    call.mark_usage_reason(USAGE_REASON_PROVIDER_OMITTED);
+                }
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    call.mark_api_attempt();
+                    // Explicit zeros are real reported usage, not missing data.
+                    call.record_usage(0, 0, 0, 0, Some("stop"));
+                }
+                {
+                    let mut call = reserve_call()?.expect("budget context");
+                    call.mark_started();
+                    call.mark_api_attempt();
+                    // Dropping an interrupted API attempt must report it.
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let report = budget.report();
+        assert_eq!(report.calls, 5);
+        assert_eq!(report.reported_tokens, 0);
+        assert_eq!(report.missing_usage, 4);
+        assert_eq!(
+            report.ledger[0].usage_reason.as_deref(),
+            Some(USAGE_REASON_TRANSPORT_ERROR)
+        );
+        assert_eq!(
+            report.ledger[1].usage_reason.as_deref(),
+            Some(USAGE_REASON_REQUEST_FAILED)
+        );
+        assert_eq!(
+            report.ledger[2].usage_reason.as_deref(),
+            Some(USAGE_REASON_PROVIDER_OMITTED)
+        );
+        assert!(report.ledger[..3].iter().all(|call| call.missing_usage));
+        let zero = &report.ledger[3];
+        assert!(!zero.missing_usage);
+        assert!(zero.usage_reason.is_none());
+        assert_eq!((zero.input_tokens, zero.output_tokens), (0, 0));
+        let interrupted = &report.ledger[4];
+        assert!(interrupted.missing_usage);
+        assert_eq!(
+            interrupted.usage_reason.as_deref(),
+            Some(USAGE_REASON_INTERRUPTED)
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_api_guards_attribute_usage_and_reasons_to_their_own_calls() {
+        let budget = Budget::new(RunLimits::default(), None).unwrap();
+        budget
+            .scope(async {
+                let mut first = reserve_call()?.expect("budget context");
+                first.mark_started();
+                first.mark_api_attempt();
+                let mut second = reserve_call()?.expect("budget context");
+                second.mark_started();
+                second.mark_api_attempt();
+                // Record usage on the first call while the second is the most
+                // recent reservation in the same task.
+                first.record_usage(2, 3, 4, 5, Some("stop"));
+                second.mark_usage_reason(USAGE_REASON_PROVIDER_OMITTED);
+                drop(second);
+                drop(first);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let report = budget.report();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.reported_tokens, 5);
+        assert_eq!(report.missing_usage, 1);
+        let first = &report.ledger[0];
+        assert_eq!((first.input_tokens, first.output_tokens), (2, 3));
+        assert_eq!((first.cache_read_tokens, first.cache_write_tokens), (4, 5));
+        assert!(!first.missing_usage);
+        assert!(first.usage_reason.is_none());
+        let second = &report.ledger[1];
+        assert_eq!((second.input_tokens, second.output_tokens), (0, 0));
+        assert!(second.missing_usage);
+        assert_eq!(
+            second.usage_reason.as_deref(),
+            Some(USAGE_REASON_PROVIDER_OMITTED)
+        );
+    }
+
+    #[test]
+    fn legacy_call_records_without_usage_reason_deserialize_as_unknown() {
+        let old = serde_json::json!({
+            "call_id": "legacy",
+            "phase": "implement",
+            "profile_id": "lead",
+            "prompt_bytes": 10,
+            "elapsed_ms": 20,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "missing_usage": true,
+            "stop_reason": "missing_usage"
+        });
+        let call: CallRecord = serde_json::from_value(old).unwrap();
+        assert!(call.missing_usage);
+        assert!(call.usage_reason.is_none());
+        assert_eq!(call.call_id, "legacy");
     }
 }

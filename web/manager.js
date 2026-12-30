@@ -157,6 +157,23 @@ function head(parent, title, link, fn) {
 function team(r) {
   return [r.lead_name, r.reviewer_name].filter(Boolean).join(' → ');
 }
+// One reported token value per run summary: total_tokens wins over legacy
+// usage pairs. Missing, omitted and legacy zero totals stay unknown.
+function usageSummaryTokensText(r) {
+  const missing = Number(r.missing_usage) > 0;
+  if (r.total_tokens != null && Number.isFinite(Number(r.total_tokens))) {
+    const total = Number(r.total_tokens);
+    if (r.legacy || (missing && total === 0)) return t('Usage unknown');
+    return format('{n} reported tokens', { n: metric(total) });
+  }
+  if (r.usage) {
+    const total = Number(r.usage[0]) + Number(r.usage[1]);
+    if (!Number.isFinite(total)) return '';
+    if (r.legacy || (missing && total === 0)) return t('Usage unknown');
+    return metric(total) + t(' tokens');
+  }
+  return '';
+}
 function row(parent, r, compact = false) {
   const b = action(parent, '', () => openSession(r.id), 'taskrow');
   node('i', '', r.status, b);
@@ -175,12 +192,9 @@ function row(parent, r, compact = false) {
       !compact &&
         !r.delivery?.check_only &&
         format(r.turns === 1 ? '{n} turn' : '{n} turns', { n: r.turns }),
-      !compact && r.usage ? metric(r.usage[0] + r.usage[1]) + t(' tokens') : null,
+      !compact ? usageSummaryTokensText(r) : null,
       !compact && r.prompt_bytes != null && Number.isFinite(Number(r.prompt_bytes))
         ? format('{n} bytes sent', { n: metric(Number(r.prompt_bytes)) })
-        : null,
-      !compact && r.total_tokens != null && Number.isFinite(Number(r.total_tokens))
-        ? format('{n} reported tokens', { n: metric(Number(r.total_tokens)) })
         : null,
       !compact && Number(r.missing_usage) > 0
         ? format('{n} missing call(s)', { n: Number(r.missing_usage) })
@@ -636,11 +650,7 @@ function usageBoard() {
       r.prompt_bytes != null && Number.isFinite(Number(r.prompt_bytes))
         ? format('{n} bytes sent', { n: metric(Number(r.prompt_bytes)) })
         : '',
-      r.total_tokens != null && Number.isFinite(Number(r.total_tokens))
-        ? format('{n} reported tokens', { n: metric(Number(r.total_tokens)) })
-        : r.usage
-          ? metric(r.usage[0] + r.usage[1]) + t(' tokens')
-          : '',
+      usageSummaryTokensText(r),
       Number(r.missing_usage) > 0
         ? format('{n} missing call(s)', { n: Number(r.missing_usage) })
         : '',

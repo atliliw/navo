@@ -214,6 +214,167 @@ pub struct SessionSummary {
     pub workspace: String,
 }
 
+/// One selectable executor for a paused project-scope API request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct RecoveryOption {
+    pub id: String,
+    pub name: String,
+}
+
+/// One paused project-scope API request exposed in session detail while it
+/// waits for an explicit recovery choice.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct PendingRecovery {
+    pub id: String,
+    pub agent_id: String,
+    pub options: Vec<RecoveryOption>,
+}
+
+/// Why a recovery decision could not be delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryResolveError {
+    /// The recovery id is unknown, expired, cancelled or already used.
+    Stale,
+    /// The requested profile is not one of the approved options.
+    NotAllowed,
+}
+
+struct PendingRecoveryEntry {
+    session_id: String,
+    pending: PendingRecovery,
+    responder: tokio::sync::oneshot::Sender<String>,
+}
+
+/// Transient registry of paused API requests keyed by session and recovery id.
+#[derive(Default)]
+pub(crate) struct RecoveryBroker {
+    entries: Mutex<Vec<PendingRecoveryEntry>>,
+}
+
+impl RecoveryBroker {
+    /// Register one paused request and return its public descriptor plus the
+    /// receiver that resolves with the selected profile id.
+    pub(crate) fn register(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        options: Vec<RecoveryOption>,
+    ) -> (PendingRecovery, tokio::sync::oneshot::Receiver<String>) {
+        let pending = PendingRecovery {
+            id: uuid::Uuid::new_v4().to_string(),
+            agent_id: agent_id.to_string(),
+            options,
+        };
+        let (responder, receiver) = tokio::sync::oneshot::channel();
+        self.entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(PendingRecoveryEntry {
+                session_id: session_id.to_string(),
+                pending: pending.clone(),
+                responder,
+            });
+        (pending, receiver)
+    }
+
+    /// Remove one paused request, ignoring absent or already-resolved ids.
+    pub(crate) fn remove(&self, session_id: &str, recovery_id: &str) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(index) = entries
+            .iter()
+            .position(|entry| entry.session_id == session_id && entry.pending.id == recovery_id)
+        {
+            entries.remove(index);
+        }
+    }
+
+    /// Drop every paused request for a cancelled or finished session.
+    pub(crate) fn clear_session(&self, session_id: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|entry| entry.session_id != session_id);
+    }
+
+    /// Pending requests for one session in registration order.
+    pub(crate) fn pending_for(&self, session_id: &str) -> Vec<PendingRecovery> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter(|entry| entry.session_id == session_id)
+            .map(|entry| entry.pending.clone())
+            .collect()
+    }
+
+    /// Resolve one paused request and wake its waiter with the chosen profile.
+    pub(crate) fn resolve(
+        &self,
+        session_id: &str,
+        recovery_id: &str,
+        profile_id: &str,
+    ) -> Result<String, RecoveryResolveError> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(index) = entries
+            .iter()
+            .position(|entry| entry.session_id == session_id && entry.pending.id == recovery_id)
+        else {
+            return Err(RecoveryResolveError::Stale);
+        };
+        if !entries[index]
+            .pending
+            .options
+            .iter()
+            .any(|option| option.id == profile_id)
+        {
+            return Err(RecoveryResolveError::NotAllowed);
+        }
+        let entry = entries.remove(index);
+        // A dropped receiver means the waiter is gone, so treat the request as stale.
+        entry
+            .responder
+            .send(profile_id.to_string())
+            .map_err(|_| RecoveryResolveError::Stale)?;
+        Ok(profile_id.to_string())
+    }
+}
+
+/// Task-local context installed for project-scope parallel coding so API
+/// runner calls can pause and recover inside the exact session.
+#[derive(Clone)]
+pub(crate) struct RecoveryScope {
+    pub(crate) broker: Arc<RecoveryBroker>,
+    pub(crate) session_id: String,
+    /// Lead and worker profiles authorized for the original request.
+    pub(crate) team: Vec<Profile>,
+}
+
+tokio::task_local! {
+    static RECOVERY_SCOPE: RecoveryScope;
+}
+
+/// Run `future` with an optional recovery context.
+pub(crate) async fn with_recovery_scope<F>(scope: Option<RecoveryScope>, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    match scope {
+        Some(scope) => RECOVERY_SCOPE.scope(scope, future).await,
+        None => future.await,
+    }
+}
+
+/// Current task's recovery context, if any.
+pub(crate) fn current_recovery_scope() -> Option<RecoveryScope> {
+    RECOVERY_SCOPE.try_with(Clone::clone).ok()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -281,6 +442,7 @@ pub struct SessionStore {
     /// Active Codex app-server turn handles keyed by session id.
     steers: Mutex<HashMap<String, crate::codex::SteerHandle>>,
     handoffs: Mutex<handoffs::HandoffStore>,
+    recoveries: Arc<RecoveryBroker>,
     sessions: Mutex<History>,
 }
 
@@ -338,6 +500,7 @@ impl SessionStore {
             budgets: Mutex::new(HashMap::new()),
             steers: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(handoffs::HandoffStore::default()),
+            recoveries: Arc::new(RecoveryBroker::default()),
             sessions: Mutex::new(History::restore(sessions)),
         })
     }
@@ -648,7 +811,7 @@ pub struct CreateSessionRequest {
     /// Explicitly authorize parallel coding to inspect the filtered tracked
     /// project snapshot and edit or create safe source and test files instead
     /// of sending digest-pinned api_files. Only valid for isolated parallel
-    /// coding with repairs 0 and no api_files.
+    /// coding with no api_files; supports automatic repair attempts (0 to 3).
     #[serde(default)]
     pub project_scope: bool,
     /// Exact connection revisions pinned by the client for API agents.
@@ -693,10 +856,12 @@ fn validate_parallel_worker_ids(ids: &[String]) -> Result<(), String> {
 ///
 /// Without a delivery plan parallel chat is read-only analysis. With a
 /// non-check delivery plan the same roster performs parallel coding inside an
-/// isolated verified candidate. Coding requires an isolated task, zero repair
-/// attempts, no reviewer, no workflow and no handoff or candidate continuation.
-/// Participants either use digest-pinned api_files (legacy manual protocol) or
-/// explicitly opt into project_scope instead of api_files (P1-07).
+/// isolated verified candidate. Coding requires an isolated task, at most three
+/// repair attempts (zero for legacy approved-file mode; project_scope may use
+/// automatic repair), no reviewer, no workflow and no handoff or candidate
+/// continuation. Participants either use digest-pinned api_files (legacy
+/// manual protocol) or explicitly opt into project_scope instead of api_files
+/// (P1-07).
 fn validate_parallel_options(
     request: &CreateSessionRequest,
     default_peer_review: bool,
@@ -757,8 +922,16 @@ fn validate_parallel_options(
             Err("Parallel coding does not support local test runs".into())
         }
         Some(plan) => {
-            if plan.repairs != 0 {
-                return Err("Parallel coding requires delivery repairs to be 0".into());
+            if plan.repairs > 3 {
+                return Err("Maximum 3 repair attempts".into());
+            }
+            // Project-scope parallel coding supports automatic repair in place.
+            // Legacy approved-file parallel coding keeps its original zero-repair
+            // workflow.
+            if plan.repairs != 0 && !request.project_scope {
+                return Err(
+                    "Parallel coding without project_scope requires repairs to be 0".into(),
+                );
             }
             if !request.isolate {
                 return Err("Parallel coding requires an isolated verified task".into());
@@ -976,6 +1149,7 @@ pub fn build_router(mut state: DesktopState) -> Router {
             get(project_policy::get).put(project_policy::put),
         )
         .route("/api/sessions/{id}/cancel", post(cancel_session))
+        .route("/api/sessions/{id}/recover", post(recover_session))
         .route("/api/sessions/{id}/steer", post(steer_session))
         .route("/api/sessions/{id}/changes", get(workspaces::changes))
         .route("/api/sessions/{id}/apply", post(workspaces::apply))
@@ -1019,7 +1193,51 @@ async fn cancel_session(
         handle.close();
     }
     let _ = tx.send(());
+    // Drop any paused recovery wait immediately so stale requests are rejected.
+    state.sessions.recoveries.clear_session(&id);
     Ok(StatusCode::ACCEPTED)
+}
+
+/// Request body for resolving one paused project-scope API request.
+#[derive(Debug, Deserialize)]
+struct RecoverRequest {
+    recovery_id: String,
+    profile_id: String,
+}
+
+async fn recover_session(
+    State(state): State<DesktopState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<RecoverRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let recovery_id = body.recovery_id.trim().to_string();
+    let profile_id = body.profile_id.trim().to_string();
+    if recovery_id.is_empty() || profile_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "recovery_id and profile_id are required",
+        ));
+    }
+    state
+        .sessions
+        .get(&id)
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    match state
+        .sessions
+        .recoveries
+        .resolve(&id, &recovery_id, &profile_id)
+    {
+        Ok(profile_id) => Ok(Json(json!({
+            "ok": true,
+            "recovery_id": recovery_id,
+            "profile_id": profile_id,
+        }))),
+        Err(RecoveryResolveError::Stale) => {
+            Err(ApiError::conflict("Recovery request is no longer pending"))
+        }
+        Err(RecoveryResolveError::NotAllowed) => Err(ApiError::bad_request(
+            "Selected recovery profile is not an approved editable API teammate",
+        )),
+    }
 }
 
 /// Request body for a same-turn steering instruction. `task` and `message`
@@ -1823,6 +2041,20 @@ async fn create_session(
             assignment.configure(&mut hub, state.mock);
         }
     }
+    let recovery_scope = if project_scope && parallel_coding {
+        let mut team = Vec::new();
+        if let Some(assignment) = assignment.as_ref() {
+            team.push(assignment.lead.clone());
+        }
+        team.extend(parallel_workers.iter().cloned());
+        Some(RecoveryScope {
+            broker: state.sessions.recoveries.clone(),
+            session_id: session_id.clone(),
+            team,
+        })
+    } else {
+        None
+    };
     let sessions = state.sessions.clone();
     tokio::spawn(async move {
         let observer_id = session_id.clone();
@@ -2116,7 +2348,10 @@ async fn create_session(
                 }
             });
             // Budget scope starts after the semaphore, around actual execution.
-            let future = Baselines::scope(stable_workspace_path(&project_path), budget.scope(work));
+            let future = Baselines::scope(
+                stable_workspace_path(&project_path),
+                budget.scope(with_recovery_scope(recovery_scope, work)),
+            );
             if let Err(err) = crate::runtime::PROGRESS
                 .scope(stream, crate::runtime::METER.scope(meter, future))
                 .await
@@ -2198,6 +2433,7 @@ async fn create_session(
             }
         }
         sessions.stops.lock().unwrap().remove(&session_id);
+        sessions.recoveries.clear_session(&session_id);
     });
 
     Ok((StatusCode::CREATED, Json(record)))
@@ -2206,12 +2442,21 @@ async fn create_session(
 async fn get_session(
     State(state): State<DesktopState>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<SessionRecord>, ApiError> {
-    state
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let record = state
         .sessions
         .get(&id)
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found("session not found"))
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    let pending = state.sessions.recoveries.pending_for(&id);
+    let mut value =
+        serde_json::to_value(&record).map_err(|err| ApiError::internal(err.to_string()))?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "pending_recoveries".into(),
+            serde_json::to_value(pending).map_err(|err| ApiError::internal(err.to_string()))?,
+        );
+    }
+    Ok(Json(value))
 }
 
 /// Start the desktop web UI (and optionally the A2A endpoint is served separately).
@@ -2711,6 +2956,7 @@ mod tests {
         assert!(validate_parallel_options(&request, true)
             .unwrap_err()
             .contains("isolated"));
+        // Project scope allows automatic repair attempts within the existing cap.
         let mut request = parallel_coding_request();
         request.api_files = None;
         request.project_scope = true;
@@ -2719,9 +2965,18 @@ mod tests {
             repairs: 1,
             check_only: false,
         });
+        assert!(validate_parallel_options(&request, true).is_ok());
+        let mut request = parallel_coding_request();
+        request.api_files = None;
+        request.project_scope = true;
+        request.delivery = Some(crate::delivery::Plan {
+            suite: crate::delivery::Suite::Node,
+            repairs: 4,
+            check_only: false,
+        });
         assert!(validate_parallel_options(&request, true)
             .unwrap_err()
-            .contains("repairs"));
+            .contains("3 repair"));
         let mut request = parallel_coding_request();
         request.api_files = None;
         request.project_scope = true;

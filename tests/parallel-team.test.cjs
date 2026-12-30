@@ -485,7 +485,7 @@ test('parallel markup exposes the third mode, chips and context-only flow', () =
     'Navo uses the isolated snapshot. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and file snippets with the selected team, without absolute paths. Each project-scope lead and worker independently uses iterative search and read requests inside its current budget scope and can search beyond the initial manifest; search results and opened file snippets are shared with the team. No shell tools. The lead analyzes the filtered manifest and splits the task; each worker then edits or creates safe source and test files in its own worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply.',
     'Workers (2–8)',
     'Context only: agents analyze the supplied task and references. No agent can read or change project files.',
-    'No approved-file checkboxes: each participant independently uses iterative search and read requests on safe tracked files inside its current budget scope, beyond the initial manifest, and snippets from opened files are shared with the team. Each worker edits or creates safe source and test files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs are off.',
+    'No approved-file checkboxes: each participant independently uses iterative search and read requests on safe tracked files inside its current budget scope, beyond the initial manifest, and snippets from opened files are shared with the team. Each worker edits or creates safe source and test files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs reuse the Repair limit from 0 to 3 (default 0). A failed verification can call the lead or the team member that changed the failing files within the shared budget.',
   ]) {
     assert.ok(html.includes('data-t="' + label + '"'), label);
   }
@@ -682,6 +682,7 @@ test('draft restore and reset preserve parallel selection without stale modes', 
     active: true,
     coding: false,
     workers: ['helper', 'api-one'],
+    repairs: '0',
   });
   lib.syncParallelTeam();
   assert.equal(nodes.parallelBuilder.hidden, false);
@@ -709,6 +710,7 @@ test('draft restore and reset preserve parallel selection without stale modes', 
     active: false,
     coding: false,
     workers: [],
+    repairs: '0',
   });
   sandbox.busy = false;
 });
@@ -1480,6 +1482,7 @@ test('parallel coding draft restore keeps coding mode and resets cleanly', () =>
     active: true,
     coding: true,
     workers: ['codex', 'api-one'],
+    repairs: '0',
   });
   // A saved analysis draft must not inherit coding mode.
   lib.restoreParallelTeamDraft({ parallel: true, parallelWorkers: ['codex', 'helper'] });
@@ -1488,6 +1491,78 @@ test('parallel coding draft restore keeps coding mode and resets cleanly', () =>
   assert.equal(lib.isParallelTeamActive(), false);
   assert.equal(lib.isParallelCodingActive(), false);
   sandbox.busy = false;
+});
+
+test('parallel coding reuses the 0-3 repair limit and remembers its own selection', () => {
+  const harness = createSandbox();
+  const { nodes, lib, profiles, connections } = harness;
+  assert.equal(lib.MIN_REPAIRS, 0);
+  assert.equal(lib.MAX_REPAIRS, 3);
+  assert.equal(lib.normalizeParallelRepairs(undefined), '0');
+  assert.equal(lib.normalizeParallelRepairs('2'), '2');
+  assert.equal(lib.normalizeParallelRepairs(3), '3');
+  assert.equal(lib.normalizeParallelRepairs('4'), '0');
+  assert.equal(lib.normalizeParallelRepairs('bad'), '0');
+
+  nodes.teamModeParallelCoding.dispatchEvent({ type: 'click' });
+  assert.equal(nodes.repairs.value, '0', 'parallel coding defaults to zero repairs');
+  nodes.repairs.value = '3';
+  nodes.repairs.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  lib.syncParallelTeam();
+  assert.equal(nodes.repairs.value, '3', 'sync keeps the selected repair limit');
+  assert.equal(lib.parallelTeamDraftState().repairs, '3');
+
+  // Switching to ordinary analysis and back keeps the parallel-specific choice.
+  nodes.teamModeParallel.dispatchEvent({ type: 'click' });
+  nodes.repairs.value = '1';
+  lib.syncParallelTeam();
+  nodes.teamModeParallelCoding.dispatchEvent({ type: 'click' });
+  assert.equal(lib.isParallelCodingActive(), true);
+  assert.equal(nodes.repairs.value, '3');
+
+  const base = {
+    leadId: 'claude',
+    workerIds: ['codex', 'helper'],
+    profiles,
+    tools: { claude: true, codex: true, api: true },
+    connections,
+    coding: true,
+    suite: 'node',
+  };
+  assert.equal(lib.parallelTeamIssueModel({ ...base, repairs: 0 }), null);
+  assert.equal(lib.parallelTeamIssueModel({ ...base, repairs: '3' }), null);
+  assert.equal(lib.parallelTeamIssueModel({ ...base, repairs: 4 }).code, 'repairsRange');
+  assert.equal(lib.parallelTeamIssueModel({ ...base, repairs: 'x' }).code, 'repairsRange');
+
+  const consent = lib.parallelTeamConsentModel({
+    leadProfile: profiles.find((person) => person.id === 'claude'),
+    workerProfiles: [profiles.find((person) => person.id === 'codex')],
+    connections,
+    coding: true,
+    repairs: 2,
+  });
+  const text = consent.entries
+    .map((entry) =>
+      entry.key.replace(/\{(\w+)\}/g, (_, name) =>
+        entry.values[name] === undefined ? '' : entry.values[name],
+      ),
+    )
+    .join('\n');
+  assert.match(text, /up to 2 repair round/i);
+  assert.match(text, /lead or the team member that changed the failing files/i);
+  assert.match(text, /Claude Code, Codex/);
+  assert.equal(consent.reasons.repairs, 2);
+  const off = lib.parallelTeamConsentModel({
+    leadProfile: profiles.find((person) => person.id === 'claude'),
+    workerProfiles: [profiles.find((person) => person.id === 'codex')],
+    connections,
+    coding: true,
+    repairs: 0,
+  });
+  assert.match(
+    off.entries.map((entry) => entry.key).join('\n'),
+    /Automatic repairs: off/,
+  );
 });
 
 test('parallel coding hides manual file selection while regular API workflows keep the gate', () => {
@@ -1590,7 +1665,7 @@ test('parallel coding submit sends project_scope with verified isolated delivery
   sandbox.planIssue = () => '';
   sandbox.ensurePreflight = async () => null;
   getNode('suite').value = 'node';
-  getNode('repairs').value = '1';
+  getNode('repairs').value = '2';
   getNode('isolate').checked = false;
   getNode('task').value = 'Fix shipping threshold in both modules.';
   const record = {
@@ -1615,7 +1690,7 @@ test('parallel coding submit sends project_scope with verified isolated delivery
   assert.equal(requests.length, 1);
   const body = JSON.parse(requests[0].init.body);
   assert.deepEqual(body.parallel_ids, ['codex', 'api-one']);
-  assert.deepEqual(body.delivery, { suite: 'node', repairs: 0 });
+  assert.deepEqual(body.delivery, { suite: 'node', repairs: 2 });
   assert.equal(body.isolate, true);
   assert.equal(body.project_scope, true);
   assert.equal(Object.hasOwn(body, 'api_files'), false);
@@ -1633,6 +1708,8 @@ test('parallel coding submit sends project_scope with verified isolated delivery
   assert.match(calls.confirmMessages[0], /no absolute paths/i);
   assert.match(calls.confirmMessages[0], /Claude Code, Codex, API One/);
   assert.match(calls.confirmMessages[0], /API One/);
+  assert.match(calls.confirmMessages[0], /up to 2 repair round/i);
+  assert.match(calls.confirmMessages[0], /lead or the team member that changed the failing files/i);
 
   // Missing Verify blocks submission before fetch; no approved-file gate applies.
   const blocked = createWorkbenchSandbox();
@@ -1737,6 +1814,116 @@ test('parallel coding history restores coding mode, workers and verification fro
   assert.equal(analysis.sandbox.isParallelTeamActive(), true);
   assert.equal(analysis.sandbox.isParallelCodingActive(), false);
   assert.equal(analysis.getNode('suite').value, '');
+});
+
+test('parallel coding drafts and history preserve the selected repair limit', () => {
+  const harness = createWorkbenchSandbox();
+  const { sandbox, getNode, workbench } = harness;
+  workbench.setState({
+    config: WORKBENCH_CONFIG,
+    selected: 'parallel-coding-repairs',
+    current: null,
+  });
+  const base = {
+    id: 'parallel-coding-repairs',
+    workspace: 'C:/work',
+    status: 'completed',
+    peer_review: false,
+    delivery: { suite: 'node', repairs: 3, check_only: false },
+    isolate: true,
+    events: [
+      {
+        type: 'parallel',
+        phase: 'worker',
+        state: 'completed',
+        agent: 'codex',
+        name: 'Codex',
+        task: 'Worker codex',
+        at_ms: 2,
+        turn: 2,
+      },
+      {
+        type: 'parallel',
+        phase: 'worker',
+        state: 'completed',
+        agent: 'api-one',
+        name: 'API One',
+        task: 'Worker api-one',
+        at_ms: 3,
+        turn: 3,
+      },
+      {
+        type: 'parallel',
+        phase: 'merge',
+        state: 'completed',
+        agent: 'claude',
+        name: 'Claude Code',
+        task: 'Merged',
+        at_ms: 4,
+        turn: 4,
+      },
+    ],
+    assignment: { lead: { id: 'claude' }, reviewer: null, workflow: null },
+  };
+  workbench.restoreDraft(base);
+  assert.equal(sandbox.isParallelCodingActive(), true);
+  assert.equal(getNode('repairs').value, '3', 'history keeps the recorded repair limit');
+  assert.equal(sandbox.parallelTeamDraftState().repairs, '3');
+
+  // Legacy history without a repair field defaults to zero.
+  workbench.drafts.clear();
+  workbench.restoreDraft({
+    ...base,
+    id: 'parallel-coding-legacy',
+    delivery: { suite: 'node', check_only: false },
+  });
+  assert.equal(getNode('repairs').value, '0');
+
+  // A saved parallel coding draft keeps its own repair setting.
+  workbench.setState({ selected: 'parallel-coding-draft' });
+  workbench.drafts.set('parallel-coding-draft', {
+    text: 'Continue parallel fix',
+    references: [],
+    lead: 'claude',
+    review: false,
+    reviewer: 'codex',
+    workflow: '',
+    suite: 'node',
+    repairs: '2',
+    isolate: true,
+    parallel: true,
+    parallelCoding: true,
+    parallelWorkers: ['codex', 'api-one'],
+  });
+  workbench.restoreDraft({ ...base, id: 'parallel-coding-draft' });
+  assert.equal(sandbox.isParallelCodingActive(), true);
+  assert.equal(getNode('repairs').value, '2');
+  assert.equal(sandbox.parallelTeamDraftState().repairs, '2');
+});
+
+test('parallel coding keeps its repair select editable in preflight', () => {
+  const ready = {
+    available: true,
+    base_commit: 'a'.repeat(40),
+    dirty_paths: [],
+    reason: null,
+    execution: 'C:/work/.navo/worktrees/run-1',
+    recommendation: null,
+  };
+  const harness = createWorkbenchSandbox({ preflight: true, preflightResponse: ready });
+  const { sandbox, getNode, workbench } = harness;
+  workbench.setState({ config: WORKBENCH_CONFIG, selected: '', current: null });
+  sandbox.restoreParallelTeamDraft({
+    parallel: true,
+    parallelCoding: true,
+    parallelWorkers: ['codex', 'helper'],
+    repairs: '2',
+  });
+  getNode('suite').value = 'node';
+  sandbox.preferences();
+  assert.equal(getNode('repairs').value, '2');
+  assert.equal(getNode('repairs').disabled, false);
+  assert.equal(getNode('repairs').dataset.parallelCodingLocked, '0');
 });
 
 test('suite changes refresh parallel summary and hero without losing workers or suite', () => {

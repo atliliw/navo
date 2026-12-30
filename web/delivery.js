@@ -132,6 +132,84 @@ function restoreVerification(r) {
   checkNotice();
 }
 
+function repairStopLabel(code) {
+  const raw = typeof code === 'string' ? code.trim() : '';
+  if (!raw) return '';
+  try {
+    if (typeof stopReasonKey === 'function') return t(stopReasonKey(raw));
+  } catch {
+    // Older bundles may not expose stop reason helpers.
+  }
+  return raw;
+}
+
+function repairEntriesForRecord(r) {
+  if (!r || !Array.isArray(r.events)) return [];
+  if (typeof parallelTraceRepairEntries === 'function') return parallelTraceRepairEntries(r) || [];
+  return [];
+}
+
+// Render the actual repairer, ownership reason, round and recheck outcome from
+// persisted parallel events instead of assuming the lead performed repairs.
+function renderRepairEvidence(r, parent) {
+  const repairs = repairEntriesForRecord(r);
+  const parallelCoding =
+    Array.isArray(r?.events) && r.events.some((event) => event && event.type === 'parallel');
+  const configured =
+    parallelCoding &&
+    r?.delivery &&
+    !r.delivery.check_only &&
+    Number(r.delivery.repairs) > 0;
+  if (!repairs.length && !configured) return;
+  const box = node('div', '', 'repairReport', parent);
+  node('b', t('Automatic repairs'), '', box);
+  if (!repairs.length) {
+    node('div', t('No repair calls were needed.'), 'meta', box);
+  }
+  for (const entry of repairs) {
+    const row = node('div', '', 'repairEntry', box);
+    const line = node('div', '', 'repairEntryHead', row);
+    if (entry.round !== null && entry.round !== undefined) {
+      node('span', format('Round {n}', { n: entry.round }), 'repairRound', line);
+    }
+    node('span', t('Repairer') + ': ' + (entry.name || entry.id || '—'), 'repairRepairer', line);
+    if (entry.stateLabel || entry.state) {
+      node('span', entry.stateLabel || entry.state, 'repairState', line);
+    }
+    if (entry.reasonLabel || entry.reason) {
+      node(
+        'div',
+        t('Selection reason') + ': ' + (entry.reasonLabel || entry.reason),
+        'repairReason',
+        row,
+      );
+    }
+    if (entry.failure) {
+      node('div', t('Failure') + ': ' + entry.failure, 'repairFailure', row);
+    }
+    if (entry.verified === true) node('div', t('Recheck passed'), 'repairRecheck', row);
+    else if (entry.verified === false) node('div', t('Recheck failed'), 'repairRecheck', row);
+    if (entry.verification) node('div', entry.verification, 'repairRecheck', row);
+    if (entry.error) node('div', entry.error, 'repairError', row);
+    if (entry.stopReason) {
+      node(
+        'div',
+        format('Stop reason: {reason}', { reason: repairStopLabel(entry.stopReason) }),
+        'repairStop',
+        row,
+      );
+    }
+  }
+  if (r?.budget?.stop_reason) {
+    node(
+      'div',
+      format('Stop reason: {reason}', { reason: repairStopLabel(r.budget.stop_reason) }),
+      'repairStop',
+      box,
+    );
+  }
+}
+
 function deliveryProfileUnavailable(person) {
   if (!person || !person.enabled) return true;
   if (isApiProfile(person)) return person.allow_edits !== true || !!apiProfileIssue(person);
@@ -326,6 +404,7 @@ function evidence(r, parent, readOnly = false) {
   const report = latestReport(r);
   renderComparison(r, reports, box);
   renderBudget(r, box);
+  renderRepairEvidence(r, box);
   const diagnosis = r.purpose === 'diagnose';
   if (
     !active(r) &&
@@ -538,10 +617,14 @@ function renderBudget(r, parent) {
     budget.limits.max_agent_calls === null
       ? String(budget.calls) + noLimit
       : String(budget.calls) + ' / ' + budget.limits.max_agent_calls;
+  // A zero total next to missing usage is unknown, not zero consumption.
+  const tokensUnknown = budget.missing_usage > 0 && budget.reported_tokens === 0;
   const tokenValue =
     budget.limits.max_reported_tokens === null
-      ? metric(budget.reported_tokens) + noLimit
-      : metric(budget.reported_tokens) + ' / ' + metric(budget.limits.max_reported_tokens);
+      ? (tokensUnknown ? t('Unknown') : metric(budget.reported_tokens)) + noLimit
+      : (tokensUnknown ? t('Unknown') : metric(budget.reported_tokens)) +
+        ' / ' +
+        metric(budget.limits.max_reported_tokens);
   const missingValue =
     budget.missing_usage > 0
       ? budget.missing_usage_exact
@@ -577,7 +660,14 @@ function renderBudget(r, parent) {
       node('span', phaseName(phase.phase), 'budgetPhaseName', row);
       node('span', (phase.elapsed_ms / 1000).toFixed(1) + ' s', '', row);
       node('span', format('{n} call(s)', { n: phase.calls }), '', row);
-      node('span', metric(phase.reported_tokens) + t(' tokens'), '', row);
+      node(
+        'span',
+        phase.missing_usage > 0 && phase.reported_tokens === 0
+          ? t('Usage unknown')
+          : metric(phase.reported_tokens) + t(' tokens'),
+        '',
+        row,
+      );
       node(
         'span',
         phase.missing_usage > 0

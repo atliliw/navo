@@ -46,12 +46,22 @@ pub(super) fn parse_response(value: &Value) -> Result<Completion> {
 
 pub(super) fn parse_usage(value: Option<&Value>) -> Option<Usage> {
     let usage = value?;
-    let input_tokens = usage.get("prompt_tokens")?.as_u64()?;
-    let output_tokens = usage.get("completion_tokens")?.as_u64()?;
-    let cache_read_tokens = usage
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    // Chat Completions uses `prompt_tokens`/`completion_tokens`; accept the
+    // Responses-style names when a compatible OpenAI endpoint reports those.
+    // Missing required counters stay missing instead of becoming zero.
+    let input_tokens = ["prompt_tokens", "input_tokens"]
+        .iter()
+        .find_map(|key| usage.get(*key).and_then(Value::as_u64))?;
+    let output_tokens = ["completion_tokens", "output_tokens"]
+        .iter()
+        .find_map(|key| usage.get(*key).and_then(Value::as_u64))?;
+    let cache_read_tokens = [
+        "/prompt_tokens_details/cached_tokens",
+        "/input_tokens_details/cached_tokens",
+    ]
+    .iter()
+    .find_map(|path| usage.pointer(path).and_then(Value::as_u64))
+    .unwrap_or(0);
     Some(Usage {
         input_tokens,
         output_tokens,
@@ -134,5 +144,81 @@ impl StreamState {
             bail!("Provider stream ended before completion (incomplete stream)");
         }
         super::complete_output(self.text, self.usage, self.stop_reason)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(data: &str) -> SseEvent {
+        SseEvent {
+            event: None,
+            data: data.to_string(),
+        }
+    }
+
+    #[test]
+    fn parses_usage_field_variants_and_rejects_partial_reports() {
+        let standard = parse_usage(Some(&json!({
+            "prompt_tokens": 4,
+            "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 1}
+        })))
+        .unwrap();
+        assert_eq!((standard.input_tokens, standard.output_tokens), (4, 2));
+        assert_eq!(standard.cache_read_tokens, 1);
+
+        let responses_style = parse_usage(Some(&json!({
+            "input_tokens": 5,
+            "output_tokens": 3,
+            "input_tokens_details": {"cached_tokens": 2}
+        })))
+        .unwrap();
+        assert_eq!(
+            (responses_style.input_tokens, responses_style.output_tokens),
+            (5, 3)
+        );
+        assert_eq!(responses_style.cache_read_tokens, 2);
+
+        assert!(parse_usage(Some(&json!({"prompt_tokens": 4}))).is_none());
+        assert!(parse_usage(Some(&json!({"completion_tokens": 2}))).is_none());
+        assert!(parse_usage(Some(&json!({}))).is_none());
+    }
+
+    #[test]
+    fn stream_captures_final_usage_from_split_chunks_exactly_once() {
+        let mut state = StreamState::default();
+        state
+            .event(&event(r#"{"choices":[{"delta":{"content":"ok"}}]}"#))
+            .unwrap();
+        state
+            .event(&event(
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ))
+            .unwrap();
+        let usage_chunk = r#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#;
+        state.event(&event(usage_chunk)).unwrap();
+        // Repeating the same usage report must not double-count it.
+        state.event(&event(usage_chunk)).unwrap();
+        assert!(state.event(&event("[DONE]")).unwrap());
+        let completion = state.complete().unwrap();
+        let usage = completion.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (4, 2));
+    }
+
+    #[test]
+    fn stream_captures_usage_on_the_finish_chunk() {
+        let mut state = StreamState::default();
+        state
+            .event(&event(
+                r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+            ))
+            .unwrap();
+        let completion = state.complete().unwrap();
+        assert_eq!(completion.text, "ok");
+        let usage = completion.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
     }
 }

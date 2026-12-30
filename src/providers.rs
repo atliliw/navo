@@ -23,13 +23,40 @@ use serde_json::Value;
 
 use crate::config::HubConfig;
 use crate::connections::{self, Connection};
-use crate::runtime::budget;
+use crate::runtime::budget::{
+    self, USAGE_REASON_PROVIDER_OMITTED, USAGE_REASON_REQUEST_FAILED, USAGE_REASON_TRANSPORT_ERROR,
+};
 use crate::runtime::{METER, PROGRESS};
 
 use sse::SseEvent;
 
 /// Marker used whenever a secret is removed from text returned to callers.
 const REDACTED: &str = "[REDACTED]";
+
+/// Marker type attached to transient transport or provider-availability
+/// failures that may be retried by project-scope API callers inside the
+/// original request budget.
+#[derive(Debug)]
+pub(crate) struct TransientNetworkError;
+
+impl std::fmt::Display for TransientNetworkError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("transient network failure")
+    }
+}
+
+impl std::error::Error for TransientNetworkError {}
+
+/// Build an error marked as transient while keeping a safe user-facing message.
+pub(crate) fn transient_network_error(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(TransientNetworkError).context(message.into())
+}
+
+/// Whether any cause in the error chain is a transient network failure.
+pub(crate) fn is_transient_network_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<TransientNetworkError>().is_some())
+}
 /// Maximum accepted model ID length in Unicode scalar values.
 const MAX_MODEL_CHARS: usize = 200;
 /// Upper bound for a complete HTTP response body and a complete stream.
@@ -162,7 +189,17 @@ pub async fn request(
     let result = request_inner(connection, key, model, system, prompt, timeout).await;
     match result {
         Ok(text) => Ok(redact_secret(&text, key)),
-        Err(err) => Err(anyhow!("{}", redact_secret(&format!("{err:#}"), key))),
+        Err(err) => {
+            // Redaction rebuilds the message, so preserve the transient marker
+            // explicitly for retry classification by the caller.
+            let transient = is_transient_network_error(&err);
+            let message = redact_secret(&format!("{err:#}"), key);
+            if transient {
+                Err(transient_network_error(message))
+            } else {
+                Err(anyhow!("{message}"))
+            }
+        }
     }
 }
 
@@ -191,6 +228,8 @@ async fn request_inner(
         call.mark_started();
         let bytes = (system.len() as u64).saturating_add(prompt.len() as u64);
         call.mark_prompt_bytes(bytes);
+        // Only API provider attempts receive a reason when usage is missing.
+        call.mark_api_attempt();
     }
 
     // Stay inside the remaining execution time when a budget is active.
@@ -225,22 +264,41 @@ async fn request_inner(
     // failed after the provider reported usage. The meter is independent of
     // the active budget so callers without a budget still observe usage.
     let mut usage_limit_error = None;
-    if let Some(usage) = capture.usage {
+    let usage = capture.usage.take();
+    if let Some(usage) = usage {
         let _ = METER.try_with(|meter| meter(usage.input_tokens, usage.output_tokens));
-        if let Some(budget) = budget::current() {
-            budget.record_usage(
+        if let Some(call) = guard.as_mut() {
+            call.record_usage(
                 usage.input_tokens,
                 usage.output_tokens,
                 usage.cache_read_tokens,
                 usage.cache_write_tokens,
                 capture.stop_reason.as_deref(),
             );
+        }
+        if let Some(budget) = budget::current() {
             if let Err(err) = budget.finish_usage_check() {
                 usage_limit_error = Some(err);
             }
         }
-    } else if let Some(budget) = budget::current().filter(|_| capture.stop_reason.is_some()) {
-        budget.record_usage_details(0, 0, capture.stop_reason.as_deref());
+    } else {
+        // Preserve non-terminal details such as cache counters or a stop reason
+        // without inventing token counts. The guard records the missing-usage
+        // reason before it drops, so failed retries and provider omissions stay
+        // distinguishable without fabricating zero usage.
+        if let Some(call) = guard.as_mut() {
+            if capture.stop_reason.is_some() {
+                call.record_usage_details(0, 0, capture.stop_reason.as_deref());
+            }
+        }
+        let reason = match &outcome {
+            Ok(_) => USAGE_REASON_PROVIDER_OMITTED,
+            Err(err) if is_transient_network_error(err) => USAGE_REASON_TRANSPORT_ERROR,
+            Err(_) => USAGE_REASON_REQUEST_FAILED,
+        };
+        if let Some(call) = guard.as_mut() {
+            call.mark_usage_reason(reason);
+        }
     }
 
     match outcome {

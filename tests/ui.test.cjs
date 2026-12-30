@@ -370,6 +370,37 @@ test('verified delivery summary labels parallel coding runs', () => {
   assert.match(source, /r\.peer_review\s*\?\s*t\('Peer review'\)\s*:\s*t\('Solo'\)/);
 });
 
+test('verified delivery report renders actual repair rounds and stop reasons', () => {
+  const source = read('web', 'delivery.js');
+  for (const marker of [
+    'renderRepairEvidence',
+    'parallelTraceRepairEntries',
+    'Selection reason',
+    'Recheck passed',
+    'Recheck failed',
+    'Stop reason: {reason}',
+    'No repair calls were needed.',
+  ]) {
+    assert.ok(source.includes(marker), marker);
+  }
+  const reportCall = source.indexOf('renderRepairEvidence(r, box)');
+  assert.ok(reportCall > 0, 'evidence() calls the repair renderer');
+  for (const key of [
+    'Repairer',
+    'Selection reason',
+    'Failure',
+    'Recheck passed',
+    'Recheck failed',
+    'Stop reason: {reason}',
+    'Automatic repairs',
+    'No repair calls were needed.',
+    'Round {n}',
+  ]) {
+    assert.equal(typeof zhCN[key], 'string', key);
+    assert.notEqual(zhCN[key], key, key);
+  }
+});
+
 test('locale additions keep values ASCII-escaped and keys unique', () => {
   const marker = '"Enter a positive whole number or leave this field empty."';
   const start = localeSource.indexOf(marker);

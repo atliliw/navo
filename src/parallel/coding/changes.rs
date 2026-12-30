@@ -177,6 +177,66 @@ pub(super) fn apply_worker(
     Ok(changes)
 }
 
+/// Apply one automatic repair patch directly to the candidate workspace.
+///
+/// Repairs only edit existing merged files through the same strict structured
+/// patch validation, path checks, credential filtering and atomic writes used
+/// by worker patches. New files are rejected. Every file digest is re-checked
+/// before writing, and a failed or no-op patch leaves the candidate unchanged.
+/// Returns the plain summary and the sorted edited paths.
+pub(super) fn apply_repair(
+    candidate: &Path,
+    files: &[ApprovedFile],
+    answer: &str,
+) -> Result<(String, Vec<String>)> {
+    let candidate_canonical = fs::canonicalize(candidate).with_context(|| {
+        format!(
+            "Candidate workspace is unavailable: {}",
+            candidate.display()
+        )
+    })?;
+    if !candidate_canonical.is_dir() {
+        bail!("Candidate workspace is not a directory");
+    }
+    let selected_paths = validate_selected_paths(files)?;
+    let mut parsed = parse_worker_answer(answer)?;
+    if !parsed.creates.is_empty() {
+        bail!("Repair patch must only edit existing changed files");
+    }
+    if parsed.edits.is_empty() {
+        bail!("Repair patch contains no edits");
+    }
+    normalize_worker_edits(files, &mut parsed.edits);
+    let working = prepare_worker_edits(
+        candidate,
+        &candidate_canonical,
+        files,
+        &selected_paths,
+        &parsed.edits,
+    )?;
+    let mut changed: Vec<String> = files
+        .iter()
+        .filter_map(|file| {
+            working
+                .get(&file.path)
+                .filter(|content| content.as_str() != file.content.as_str())
+                .map(|_| file.path.clone())
+        })
+        .collect();
+    changed.sort();
+    if changed.is_empty() {
+        bail!("Repair patch did not change any file");
+    }
+    let answer_json = serde_json::json!({
+        "summary": parsed.summary.as_str(),
+        "edits": parsed.edits,
+    })
+    .to_string();
+    let summary = api_patch::apply(candidate, files, &answer_json)
+        .context("Repair patch could not be applied")?;
+    Ok((summary, changed))
+}
+
 /// Apply final merged contents to the candidate workspace.
 ///
 /// `bases` and `contents` are parallel lists. Existing entries carry a digest

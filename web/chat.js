@@ -18,6 +18,194 @@ function chatIsParallelRecord(r) {
     return false;
   }
 }
+
+// Pending manual recoveries for active project-coding runs. The host retries
+// transient errors twice, waits 90 seconds and then exposes each failed agent
+// with its original profile and approved team members that may take over.
+// Submissions stay keyed by session and recovery so duplicate clicks cannot
+// POST twice, while epoch and current checks ignore late stale responses.
+const recoverySubmissions = new Map();
+
+function pendingRecoveries(record) {
+  const rows = Array.isArray(record?.pending_recoveries) ? record.pending_recoveries : [];
+  return rows.filter(
+    (item) => item && typeof item === 'object' && typeof item.id === 'string' && item.id,
+  );
+}
+
+function recoveryOptions(recovery) {
+  const rows = Array.isArray(recovery?.options) ? recovery.options : [];
+  return rows
+    .filter((option) => option && typeof option.id === 'string' && option.id)
+    .map((option) => ({
+      id: option.id,
+      name: typeof option.name === 'string' && option.name.trim() ? option.name.trim() : option.id,
+    }));
+}
+
+function recoveryKey(sessionId, recoveryId) {
+  return String(sessionId) + '\u0000' + String(recoveryId);
+}
+
+function recoveryStatus(sessionId, recoveryId) {
+  return recoverySubmissions.get(recoveryKey(sessionId, recoveryId)) || '';
+}
+
+function recoveryStateSignature() {
+  return [...recoverySubmissions.entries()]
+    .map(([key, status]) => key + '=' + status)
+    .join('|');
+}
+
+function recoveryOriginalId(recovery) {
+  return typeof recovery?.agent_id === 'string' ? recovery.agent_id.trim() : '';
+}
+
+function recoveryProfileName(profileId, recovery, record) {
+  const id = typeof profileId === 'string' ? profileId : '';
+  if (!id) return '';
+  const option = recoveryOptions(recovery).find((item) => item.id === id);
+  if (option) return option.name;
+  const people = [record?.assignment?.lead, record?.assignment?.reviewer].filter(Boolean);
+  const found = people.find((person) => person && person.id === id);
+  if (found?.name) return found.name;
+  if (typeof catalog !== 'undefined' && Array.isArray(catalog?.profiles)) {
+    const listed = catalog.profiles.find((person) => person && person.id === id);
+    if (listed?.name) return listed.name;
+  }
+  return typeof agent === 'function' ? agent(id) : id;
+}
+
+function recoveryTicketCurrent(sessionId, ticket) {
+  if (typeof current !== 'undefined' && current?.id !== sessionId) return false;
+  if (typeof epoch === 'number' && epoch !== ticket) return false;
+  return true;
+}
+
+function setRecoveryControlState(controls, sessionId, recoveryId) {
+  const locked = recoveryStatus(sessionId, recoveryId) !== '';
+  for (const control of Array.isArray(controls) ? controls : []) {
+    if (control) control.disabled = locked;
+  }
+}
+
+async function recoverSession(record, recovery, profileId, controls = []) {
+  const sessionId = typeof record?.id === 'string' ? record.id : '';
+  const recoveryId = typeof recovery?.id === 'string' ? recovery.id : '';
+  const target = typeof profileId === 'string' ? profileId.trim() : '';
+  if (!sessionId || !recoveryId || !target) return false;
+  if (typeof current !== 'undefined' && current?.id !== sessionId) return false;
+  const key = recoveryKey(sessionId, recoveryId);
+  if (recoverySubmissions.has(key)) return false;
+  const ticket = typeof epoch === 'number' ? epoch : null;
+  recoverySubmissions.set(key, 'pending');
+  setRecoveryControlState(controls, sessionId, recoveryId);
+  try {
+    await api('sessions/' + encodeURIComponent(sessionId) + '/recover', {
+      recovery_id: recoveryId,
+      profile_id: target,
+    });
+    recoverySubmissions.set(key, 'done');
+    if (recoveryTicketCurrent(sessionId, ticket)) {
+      setRecoveryControlState(controls, sessionId, recoveryId);
+      if (typeof warn === 'function')
+        warn(typeof t === 'function' ? t('Recovery started.') : 'Recovery started.');
+      if (typeof render === 'function') render();
+    }
+    return true;
+  } catch (e) {
+    recoverySubmissions.delete(key);
+    if (recoveryTicketCurrent(sessionId, ticket)) {
+      setRecoveryControlState(controls, sessionId, recoveryId);
+      if (typeof warn === 'function') warn(e);
+      if (typeof render === 'function') render();
+    }
+    return false;
+  }
+}
+
+function renderRecoveries(record, parent) {
+  const rows = pendingRecoveries(record);
+  if (!rows.length || !parent || typeof node !== 'function') return null;
+  const box = node('div', '', 'recoveries', parent);
+  box.setAttribute('role', 'group');
+  if (typeof t === 'function') node('div', t('Recovery needed'), 'recoveryTitle', box);
+  for (const recovery of rows) {
+    const options = recoveryOptions(recovery);
+    const originalId = recoveryOriginalId(recovery);
+    const originalName =
+      recoveryProfileName(originalId, recovery, record) || originalId || '\u2014';
+    const card = node('div', '', 'recovery', box);
+    card.dataset.recoveryId = recovery.id;
+    card.dataset.agentId = originalId;
+    const message =
+      typeof format === 'function'
+        ? format(
+            '{name} stopped after transient errors. Navo retried twice and waits 90 seconds before another attempt. Retry the original agent or choose an approved team member.',
+            { name: originalName },
+          )
+        : '{name} stopped after transient errors. Navo retried twice and waits 90 seconds before another attempt. Retry the original agent or choose an approved team member.'.replace(
+            '{name}',
+            originalName,
+          );
+    node('div', message, 'recoveryText', card);
+    const controls = [];
+    if (originalId) {
+      const retry = node(
+        'button',
+        typeof t === 'function' ? t('Retry with original agent') : 'Retry with original agent',
+        'recoveryRetry',
+        card,
+      );
+      retry.type = 'button';
+      retry.title = originalName;
+      retry.onclick = () => recoverSession(record, recovery, originalId, controls);
+      controls.push(retry);
+    }
+    if (options.length) {
+      const picker = node('label', '', 'recoveryPicker', card);
+      node(
+        'span',
+        typeof t === 'function' ? t('Approved team member') : 'Approved team member',
+        'recoveryPickerLabel',
+        picker,
+      );
+      const select = node('select', '', 'recoveryProfile', picker);
+      select.setAttribute(
+        'aria-label',
+        typeof t === 'function' ? t('Approved team member') : 'Approved team member',
+      );
+      for (const option of options) {
+        const item = node('option', option.name, '', select);
+        item.value = option.id;
+      }
+      select.value = options[0].id;
+      select.onchange = () => {
+        const target =
+          typeof select.value === 'string' && select.value ? select.value : options[0].id;
+        recoverSession(record, recovery, target, controls);
+      };
+      const submit = node(
+        'button',
+        typeof t === 'function'
+          ? t('Recover with selected member')
+          : 'Recover with selected member',
+        'recoverySubmit',
+        picker,
+      );
+      submit.type = 'button';
+      submit.onclick = () => {
+        const target =
+          typeof select.value === 'string' && select.value ? select.value : options[0].id;
+        recoverSession(record, recovery, target, controls);
+      };
+      controls.push(select, submit);
+    }
+    setRecoveryControlState(controls, record.id, recovery.id);
+  }
+  return box;
+}
+
 function renderLive(parent, text) {
   const parts = text.split(/(^› [^\n]*)/gm);
   let tools = [];
@@ -317,6 +505,7 @@ function renderLatestTurn(r) {
   node('div', r.task, 'question content', article);
   showSources(r, article);
   renderSteerEvents(r, article);
+  renderRecoveries(r, article);
   // Parallel runs use a fork/join chart with their own expandable outputs;
   // sequential runs keep the existing compact topology and timeline.
   let runningAgent = null;
@@ -461,6 +650,8 @@ function render() {
     r?.purpose,
     r?.candidate_id,
     r?.implementer_id,
+    r?.pending_recoveries,
+    recoveryStateSignature(),
     busy,
     history.map((x) => [x.id, x.status, x.updated_at_ms]),
     liveParent?.live,
@@ -504,4 +695,18 @@ function render() {
     if (expanded[i] !== undefined) d.open = expanded[i];
   });
   if (bottom) log.scrollTop = log.scrollHeight;
+}
+
+// Keep pure recovery helpers usable from focused Node tests without loading
+// the whole browser workbench.
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    pendingRecoveries,
+    recoveryOptions,
+    recoveryOriginalId,
+    recoveryProfileName,
+    recoveryStatus,
+    recoverSession,
+    renderRecoveries,
+  };
 }

@@ -430,7 +430,8 @@ fn coding_steps(events: &[Value], created_at_ms: u64, updated_at_ms: u64) -> Vec
                 "synthesis",
                 "merge",
                 "conflict",
-                "explore"
+                "explore",
+                "repair"
             ]
             .contains(&phase.as_str()),
             "{event}"
@@ -1159,25 +1160,76 @@ fn open_range(path: &str, start: usize, end: usize) -> Value {
 
 /// W1 edits only the file it independently selected to read.
 const PROJECT_W1_PATCH: &str = r#"{"summary":"Update fee boundary","edits":[{"path":"shipping.js","before":"n > 100 ? 0 : 5","after":"n >= 100 ? 0 : 5"}],"creates":[]}"#;
+/// W1's first patch is still wrong so verification must trigger automatic repair.
+const PROJECT_W1_WRONG_PATCH: &str = r#"{"summary":"Move fee boundary","edits":[{"path":"shipping.js","before":"n > 100 ? 0 : 5","after":"n > 101 ? 0 : 5"}],"creates":[]}"#;
 /// W2 edits cart.js and creates one new normal source file.
 const PROJECT_W2_PATCH: &str = r#"{"summary":"Normalize cart total and add label","edits":[{"path":"cart.js","before":"exports.total = n => n;","after":"exports.total = n => n * 1;"}],"creates":[{"path":"extra.js","content":"exports.label = 'created';\n"}]}"#;
+/// W2's first patch is wrong in the cross-module scenario.
+const PROJECT_W2_WRONG_CART_PATCH: &str = r#"{"summary":"Change cart total and add label","edits":[{"path":"cart.js","before":"exports.total = n => n;","after":"exports.total = n => n + 1;"}],"creates":[{"path":"extra.js","content":"exports.label = 'created';\n"}]}"#;
+/// W1 repair patch fixing its own shipping.js change.
+const PROJECT_W1_REPAIR_PATCH: &str = r#"{"summary":"Restore fee threshold","edits":[{"path":"shipping.js","before":"n > 101 ? 0 : 5","after":"n >= 100 ? 0 : 5"}]}"#;
+/// Lead cross-module repair patch fixing both changed modules.
+const PROJECT_LEAD_REPAIR_PATCH: &str = r#"{"summary":"Repair fee and cart modules","edits":[{"path":"shipping.js","before":"n > 101 ? 0 : 5","after":"n >= 100 ? 0 : 5"},{"path":"cart.js","before":"exports.total = n => n + 1;","after":"exports.total = n => n * 1;"}]}"#;
+/// Test file whose first failing test spans both changed modules.
+const CROSS_MODULE_TEST: &str = r#"const test = require('node:test');
+const assert = require('node:assert/strict');
+const { fee } = require('./shipping.js');
+const { total } = require('./cart.js');
+test('cross module totals', () => { assert.equal(fee(100), 0); assert.equal(total(42), 42); });
+test('below threshold', () => assert.equal(fee(99), 5));
+test('above threshold', () => assert.equal(fee(101), 0));
+"#;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectRepairMode {
+    None,
+    UniqueOwner,
+    CrossModule,
+    InvalidPatch,
+}
 
 #[derive(Clone)]
 struct ProjectCodingProviderState {
+    mode: ProjectRepairMode,
     requests: Arc<Mutex<Vec<Captured>>>,
     /// Reused by both workers so selection calls overlap and so do patches.
     workers: Arc<tokio::sync::Barrier>,
     /// Counts selection-prompt turns per model so each participant advances
     /// through its deterministic search, open, finish sequence.
     selection_turns: Arc<Mutex<HashMap<String, usize>>>,
+    /// Remaining simulated transient 503 responses keyed by request kind.
+    transient_failures: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl ProjectCodingProviderState {
-    fn new() -> Self {
+    fn new(mode: ProjectRepairMode) -> Self {
         Self {
+            mode,
             requests: Arc::new(Mutex::new(Vec::new())),
             workers: Arc::new(tokio::sync::Barrier::new(2)),
             selection_turns: Arc::new(Mutex::new(HashMap::new())),
+            transient_failures: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn fail_transient(&self, key: &str, times: usize) {
+        self.transient_failures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key.to_owned(), times);
+    }
+
+    fn take_transient_failure(&self, key: &str) -> bool {
+        let mut failures = self
+            .transient_failures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match failures.get_mut(key) {
+            Some(remaining) if *remaining > 0 => {
+                *remaining -= 1;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1306,10 +1358,30 @@ async fn project_coding_provider_handler(
         .unwrap_or_default();
     let prompt_text = body.to_string();
     let is_select = prompt_text.contains("selecting project files");
+    let is_lead_select = is_select
+        && (prompt_text.contains("Project Lead") || prompt_text.contains("lead_ROLE_ONLY"));
     let is_plan = prompt_text.contains("Workers to assign")
         || prompt_text.contains("planning a project-scope");
-    let text = if model == LEAD_MODEL {
-        if is_select {
+    let is_repair = prompt_text.contains("repairing a failed project-scope");
+    if is_lead_select && state.take_transient_failure("lead_select") {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"error\":\"simulated transient outage\"}",
+        )
+            .into_response();
+    }
+    let text = if is_lead_select {
+        // Any recovered teammate answering the exact lead prompt advances the
+        // same deterministic exploration sequence.
+        let turn = state.next_selection_turn(LEAD_MODEL);
+        project_lead_explore_response(turn)
+    } else if model == LEAD_MODEL {
+        if is_repair {
+            match state.mode {
+                ProjectRepairMode::CrossModule => PROJECT_LEAD_REPAIR_PATCH.to_string(),
+                _ => "UNEXPECTED_LEAD_REPAIR".to_string(),
+            }
+        } else if is_select {
             let turn = state.next_selection_turn(model);
             project_lead_explore_response(turn)
         } else if is_plan {
@@ -1328,22 +1400,38 @@ async fn project_coding_provider_handler(
             json!({"summary": "PROJECT_SCOPE_SYNTHESIS", "edits": []}).to_string()
         }
     } else if model == W1_MODEL || model == W2_MODEL {
-        // Both workers must overlap for selection and again for editing.
-        let reached = tokio::time::timeout(Duration::from_secs(10), state.workers.wait()).await;
-        if reached.is_err() {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "{\"error\":\"project coding worker barrier timeout\"}",
-            )
-                .into_response();
-        }
-        if is_select {
-            let turn = state.next_selection_turn(model);
-            project_worker_explore_response(model, turn)
-        } else if model == W1_MODEL {
-            PROJECT_W1_PATCH.to_string()
+        if is_repair {
+            if model == W1_MODEL && state.mode == ProjectRepairMode::UniqueOwner {
+                PROJECT_W1_REPAIR_PATCH.to_string()
+            } else if model == W1_MODEL && state.mode == ProjectRepairMode::InvalidPatch {
+                "REPAIR_INVALID_PATCH".to_string()
+            } else {
+                "UNEXPECTED_WORKER_REPAIR".to_string()
+            }
         } else {
-            PROJECT_W2_PATCH.to_string()
+            // Both workers must overlap for selection and again for editing.
+            let reached = tokio::time::timeout(Duration::from_secs(10), state.workers.wait()).await;
+            if reached.is_err() {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "{\"error\":\"project coding worker barrier timeout\"}",
+                )
+                    .into_response();
+            }
+            if is_select {
+                let turn = state.next_selection_turn(model);
+                project_worker_explore_response(model, turn)
+            } else if model == W1_MODEL {
+                if state.mode == ProjectRepairMode::None {
+                    PROJECT_W1_PATCH.to_string()
+                } else {
+                    PROJECT_W1_WRONG_PATCH.to_string()
+                }
+            } else if state.mode == ProjectRepairMode::CrossModule {
+                PROJECT_W2_WRONG_CART_PATCH.to_string()
+            } else {
+                PROJECT_W2_PATCH.to_string()
+            }
         }
     } else {
         "UNKNOWN_PROJECT_CODING_MODEL".to_string()
@@ -1356,8 +1444,10 @@ async fn project_coding_provider_handler(
         .unwrap()
 }
 
-async fn spawn_project_coding_provider() -> (String, ProjectCodingProviderState) {
-    let state = ProjectCodingProviderState::new();
+async fn spawn_project_coding_provider(
+    mode: ProjectRepairMode,
+) -> (String, ProjectCodingProviderState) {
+    let state = ProjectCodingProviderState::new(mode);
     let router = Router::<ProjectCodingProviderState>::new()
         .fallback(project_coding_provider_handler)
         .with_state(state.clone());
@@ -1411,16 +1501,35 @@ impl ProjectCodingFixture {
             "limits": {"max_agent_calls": max_agent_calls}
         })
     }
+
+    fn session_request_with_repairs(&self, task: &str, max_agent_calls: u32, repairs: u8) -> Value {
+        let mut request = self.session_request(task, max_agent_calls);
+        request["delivery"]["repairs"] = json!(repairs);
+        request
+    }
 }
 
 /// Wire the same three API profiles as the manual fixture without approving
 /// files up front; project scope discovers the filtered manifest itself.
 async fn setup_project_coding_fixture(client: &Client, label: &str) -> ProjectCodingFixture {
+    setup_project_coding_fixture_with_mode(client, label, ProjectRepairMode::None).await
+}
+
+async fn setup_project_coding_fixture_with_mode(
+    client: &Client,
+    label: &str,
+    mode: ProjectRepairMode,
+) -> ProjectCodingFixture {
     let workspace = TestDir::new(&format!("{label}-ws"));
     let data = TestDir::new(&format!("{label}-data"));
     std::fs::write(workspace.join("shipping.js"), SHIPPING_SOURCE).unwrap();
     std::fs::write(workspace.join("cart.js"), CODING_CART_SOURCE).unwrap();
-    std::fs::write(workspace.join("shipping.test.js"), CODING_TEST).unwrap();
+    let test_content = if mode == ProjectRepairMode::CrossModule {
+        CROSS_MODULE_TEST
+    } else {
+        CODING_TEST
+    };
+    std::fs::write(workspace.join("shipping.test.js"), test_content).unwrap();
     std::fs::write(workspace.join(".env"), CODING_FILE_SECRET).unwrap();
     std::fs::create_dir_all(workspace.join("fixtures")).unwrap();
     for index in 1..=PROJECT_FIXTURE_COUNT {
@@ -1432,7 +1541,7 @@ async fn setup_project_coding_fixture(client: &Client, label: &str) -> ProjectCo
     }
     init_repo(&workspace);
     let head = git_stdout(&workspace, &["rev-parse", "HEAD"]);
-    let (provider_url, provider) = spawn_project_coding_provider().await;
+    let (provider_url, provider) = spawn_project_coding_provider(mode).await;
     let base = spawn_desktop(&workspace, &data).await;
     let gateway = format!("{provider_url}/gw/v1");
     let lead_connection = create_parallel_connection(
@@ -2256,5 +2365,624 @@ async fn parallel_coding_project_scope_stops_at_call_limit_before_writes() {
     assert!(
         events.iter().any(|event| event["type"] == "failed"),
         "{done}"
+    );
+}
+
+/// Count provider calls that carry a project-scope repair prompt.
+fn repair_requests<'a>(requests: &'a [Captured], model: &str) -> Vec<&'a Captured> {
+    requests
+        .iter()
+        .filter(|request| {
+            request.body["model"].as_str() == Some(model)
+                && request.raw.contains("repairing a failed project-scope")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn parallel_coding_project_scope_repair_uses_unique_owner_and_preserves_other_changes() {
+    let client = Client::new();
+    let fixture = setup_project_coding_fixture_with_mode(
+        &client,
+        "project-repair-owner",
+        ProjectRepairMode::UniqueOwner,
+    )
+    .await;
+    let (status, created) = post_json(
+        &client,
+        format!("{}/api/sessions", fixture.base),
+        fixture.session_request_with_repairs(PROJECT_TASK, 60, 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session_id = created["id"].as_str().expect("session id").to_owned();
+    let done = wait_session(&client, &fixture.base, &session_id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+
+    // The project root stays untouched until the user applies the accepted candidate.
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("shipping.js")).unwrap(),
+        SHIPPING_SOURCE
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("cart.js")).unwrap(),
+        CODING_CART_SOURCE
+    );
+    assert!(!fixture.workspace.join(PROJECT_NEW_PATH).exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join(".env")).unwrap(),
+        CODING_FILE_SECRET
+    );
+
+    // Initial run used 39 calls; exactly one additional call (w1 repair) was made.
+    let requests = fixture.provider.snapshot();
+    assert_eq!(
+        requests.len(),
+        40,
+        "shared budget must count the repair call"
+    );
+    let w1_repairs = repair_requests(&requests, W1_MODEL);
+    assert_eq!(
+        w1_repairs.len(),
+        1,
+        "only w1 repairs its own file: {requests:?}"
+    );
+    let repair = w1_repairs[0];
+    assert!(repair.raw.contains("Repair round: 1"), "{}", repair.raw);
+    assert!(
+        repair.raw.contains("unique patch owner w1") && repair.raw.contains("shipping.js"),
+        "{}",
+        repair.raw
+    );
+    assert!(repair.raw.contains("n > 101 ? 0 : 5"), "{}", repair.raw);
+    assert!(
+        !repair.raw.contains("not ok ") && !repair.raw.contains("# fail "),
+        "repair must receive structured diagnostics, not raw runner logs: {}",
+        repair.raw
+    );
+    assert!(repair_requests(&requests, W2_MODEL).is_empty());
+    assert!(repair_requests(&requests, LEAD_MODEL).is_empty());
+    for request in &requests {
+        for secret in [LEAD_KEY, W1_KEY, W2_KEY, CODING_FILE_SECRET] {
+            assert!(!request.raw.contains(secret), "request leaked {secret}");
+        }
+        assert!(!request.raw.contains(".env"), ".env path leaked");
+    }
+
+    // The candidate contains the repaired shipping change plus w2's cart and new file.
+    let changes_url = format!("{}/api/sessions/{}/changes", fixture.base, session_id);
+    let (status, changes) = get_json(&client, changes_url).await;
+    assert_eq!(status, StatusCode::OK, "{changes}");
+    assert_eq!(changes["status"], "review_ready", "{changes}");
+    let fingerprint = changes["fingerprint"]
+        .as_str()
+        .expect("candidate fingerprint")
+        .to_owned();
+    let diff = changes["diff"].as_str().unwrap_or_default();
+    for needle in ["shipping.js", "cart.js", PROJECT_NEW_PATH] {
+        assert!(diff.contains(needle), "missing {needle} in {diff}");
+    }
+    let (status, applied) = post_json(
+        &client,
+        format!("{}/api/sessions/{}/apply", fixture.base, session_id),
+        json!({"fingerprint": fingerprint}),
+    )
+    .await;
+    assert!(status.is_success(), "apply failed: {status} {applied}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("shipping.js")).unwrap(),
+        CODING_SHIPPING_FIXED
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("cart.js")).unwrap(),
+        CODING_CART_FIXED
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join(PROJECT_NEW_PATH)).unwrap(),
+        PROJECT_NEW_CONTENT
+    );
+
+    // Parallel events show the real repairer, round and reason, followed by a retest.
+    let events = done["events"].as_array().expect("session events");
+    let created_at_ms = done["created_at_ms"].as_u64().expect("created_at_ms");
+    let updated_at_ms = done["updated_at_ms"].as_u64().expect("updated_at_ms");
+    let steps = coding_steps(events, created_at_ms, updated_at_ms);
+    let repair_steps: Vec<&CodingStep> = steps.iter().filter(|s| s.phase == "repair").collect();
+    assert_eq!(repair_steps.len(), 1, "{steps:?}");
+    let step = repair_steps[0];
+    assert_eq!(step.agent, "w1", "{step:?}");
+    assert_eq!(step.name, "Project Worker One", "{step:?}");
+    assert_eq!(
+        step.states.last().map(String::as_str),
+        Some("completed"),
+        "{step:?}"
+    );
+    assert!(step.task.contains("repair round 1"), "{step:?}");
+    assert!(step.task.contains("unique patch owner w1"), "{step:?}");
+    assert!(step.task.contains("shipping.js"), "{step:?}");
+    let tested = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "delivery" && event["phase"] == "tested" && event["report"].is_object()
+        })
+        .count();
+    assert_eq!(
+        tested, 2,
+        "initial failure and repaired retest must be recorded"
+    );
+
+    // Shared budget and usage include the repair call under the repair phase.
+    let (status, usage) = get_json(
+        &client,
+        format!("{}/api/sessions/{}/usage", fixture.base, session_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    let calls = usage["calls"].as_array().expect("usage calls");
+    assert_eq!(calls.len(), 40, "{usage}");
+    assert!(
+        calls
+            .iter()
+            .any(|call| call["phase"] == "repair" && call["profile_id"] == "w1"),
+        "repair call must be attributed to w1 in the ledger: {usage}"
+    );
+    assert_eq!(done["budget"]["calls"].as_u64(), Some(40), "{done}");
+}
+
+#[tokio::test]
+async fn parallel_coding_project_scope_repair_falls_back_to_lead_for_cross_module_failure() {
+    let client = Client::new();
+    let fixture = setup_project_coding_fixture_with_mode(
+        &client,
+        "project-repair-cross",
+        ProjectRepairMode::CrossModule,
+    )
+    .await;
+    let (status, created) = post_json(
+        &client,
+        format!("{}/api/sessions", fixture.base),
+        fixture.session_request_with_repairs(PROJECT_TASK, 60, 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session_id = created["id"].as_str().expect("session id").to_owned();
+    let done = wait_session(&client, &fixture.base, &session_id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+
+    let requests = fixture.provider.snapshot();
+    assert_eq!(
+        requests.len(),
+        40,
+        "one lead repair call after initial 39 calls"
+    );
+    let lead_repairs = repair_requests(&requests, LEAD_MODEL);
+    assert_eq!(lead_repairs.len(), 1, "{requests:?}");
+    let repair = lead_repairs[0];
+    assert!(repair.raw.contains("Repair round: 1"), "{}", repair.raw);
+    assert!(
+        repair.raw.contains("cross-module patch owners")
+            && repair.raw.contains("shipping.js")
+            && repair.raw.contains("cart.js"),
+        "{}",
+        repair.raw
+    );
+    assert!(
+        repair.raw.contains("n > 101 ? 0 : 5")
+            && repair.raw.contains("exports.total = n => n + 1;"),
+        "lead repair must see current candidate contents: {}",
+        repair.raw
+    );
+    assert!(
+        !repair.raw.contains("not ok ") && !repair.raw.contains("# fail "),
+        "{}",
+        repair.raw
+    );
+    assert!(repair_requests(&requests, W1_MODEL).is_empty());
+    assert!(repair_requests(&requests, W2_MODEL).is_empty());
+
+    let events = done["events"].as_array().expect("session events");
+    let created_at_ms = done["created_at_ms"].as_u64().expect("created_at_ms");
+    let updated_at_ms = done["updated_at_ms"].as_u64().expect("updated_at_ms");
+    let steps = coding_steps(events, created_at_ms, updated_at_ms);
+    let repair_steps: Vec<&CodingStep> = steps.iter().filter(|s| s.phase == "repair").collect();
+    assert_eq!(repair_steps.len(), 1, "{steps:?}");
+    assert_eq!(repair_steps[0].agent, "lead", "{repair_steps:?}");
+    assert_eq!(repair_steps[0].name, "Project Lead", "{repair_steps:?}");
+    assert!(
+        repair_steps[0].task.contains("cross-module"),
+        "{repair_steps:?}"
+    );
+    assert_eq!(
+        repair_steps[0].states.last().map(String::as_str),
+        Some("completed"),
+        "{repair_steps:?}"
+    );
+
+    let changes_url = format!("{}/api/sessions/{}/changes", fixture.base, session_id);
+    let (status, changes) = get_json(&client, changes_url).await;
+    assert_eq!(status, StatusCode::OK, "{changes}");
+    assert_eq!(changes["status"], "review_ready", "{changes}");
+    let fingerprint = changes["fingerprint"]
+        .as_str()
+        .expect("candidate fingerprint")
+        .to_owned();
+    let (status, applied) = post_json(
+        &client,
+        format!("{}/api/sessions/{}/apply", fixture.base, session_id),
+        json!({"fingerprint": fingerprint}),
+    )
+    .await;
+    assert!(status.is_success(), "apply failed: {status} {applied}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("shipping.js")).unwrap(),
+        CODING_SHIPPING_FIXED
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("cart.js")).unwrap(),
+        CODING_CART_FIXED
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join(PROJECT_NEW_PATH)).unwrap(),
+        PROJECT_NEW_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn parallel_coding_project_scope_invalid_repair_stops_without_extra_attempt() {
+    let client = Client::new();
+    let fixture = setup_project_coding_fixture_with_mode(
+        &client,
+        "project-repair-invalid",
+        ProjectRepairMode::InvalidPatch,
+    )
+    .await;
+    let (status, created) = post_json(
+        &client,
+        format!("{}/api/sessions", fixture.base),
+        fixture.session_request_with_repairs(PROJECT_TASK, 60, 2),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session_id = created["id"].as_str().expect("session id").to_owned();
+    let done = wait_session(&client, &fixture.base, &session_id).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    let error = done["error"].as_str().unwrap_or_default().to_lowercase();
+    assert!(
+        error.contains("repair") && error.contains("invalid"),
+        "invalid repair must stop with a clear reason: {done}"
+    );
+
+    // Invalid repair patches stop immediately even with a larger repair budget.
+    let requests = fixture.provider.snapshot();
+    assert_eq!(
+        requests.len(),
+        40,
+        "no second repair round after invalid patch"
+    );
+    assert_eq!(
+        repair_requests(&requests, W1_MODEL).len(),
+        1,
+        "{requests:?}"
+    );
+    assert!(repair_requests(&requests, W2_MODEL).is_empty());
+    assert!(repair_requests(&requests, LEAD_MODEL).is_empty());
+    assert_eq!(done["budget"]["calls"].as_u64(), Some(40), "{done}");
+
+    // The project root stays byte-for-byte unchanged and no success is emitted.
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("shipping.js")).unwrap(),
+        SHIPPING_SOURCE
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("cart.js")).unwrap(),
+        CODING_CART_SOURCE
+    );
+    assert!(!fixture.workspace.join(PROJECT_NEW_PATH).exists());
+    let events = done["events"].as_array().expect("session events");
+    let created_at_ms = done["created_at_ms"].as_u64().expect("created_at_ms");
+    let updated_at_ms = done["updated_at_ms"].as_u64().expect("updated_at_ms");
+    let steps = coding_steps(events, created_at_ms, updated_at_ms);
+    assert!(
+        steps.iter().any(|step| step.phase == "repair"
+            && step.agent == "w1"
+            && step.states.last().map(String::as_str) == Some("failed")),
+        "{steps:?}"
+    );
+    assert!(
+        events.iter().all(|event| event["type"] != "finished"),
+        "{done}"
+    );
+    assert!(
+        events.iter().any(|event| event["type"] == "failed"),
+        "{done}"
+    );
+}
+
+#[tokio::test]
+async fn parallel_coding_project_scope_repair_respects_shared_call_budget() {
+    let client = Client::new();
+    let fixture = setup_project_coding_fixture_with_mode(
+        &client,
+        "project-repair-budget",
+        ProjectRepairMode::UniqueOwner,
+    )
+    .await;
+    let call_limit = 39; // Exactly the initial parallel coding calls; repair is blocked.
+    let (status, created) = post_json(
+        &client,
+        format!("{}/api/sessions", fixture.base),
+        fixture.session_request_with_repairs(PROJECT_TASK, call_limit, 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session_id = created["id"].as_str().expect("session id").to_owned();
+    let done = wait_session(&client, &fixture.base, &session_id).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(
+        done["budget"]["stop_reason"].as_str(),
+        Some("max_agent_calls"),
+        "{done}"
+    );
+    assert_eq!(done["budget"]["calls"].as_u64(), Some(39), "{done}");
+    let error = done["error"].as_str().unwrap_or_default().to_lowercase();
+    assert!(
+        error.contains("call limit") || error.contains("limit reached"),
+        "{done}"
+    );
+    let requests = fixture.provider.snapshot();
+    assert_eq!(
+        requests.len(),
+        39,
+        "no repair provider call after budget stop"
+    );
+    assert!(repair_requests(&requests, W1_MODEL).is_empty());
+    assert!(repair_requests(&requests, LEAD_MODEL).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("shipping.js")).unwrap(),
+        SHIPPING_SOURCE
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("cart.js")).unwrap(),
+        CODING_CART_SOURCE
+    );
+}
+
+/// Poll session detail until one paused API request is exposed.
+async fn wait_pending_recovery(client: &Client, base: &str, id: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let url = format!("{base}/api/sessions/{id}");
+        loop {
+            let (status, row) = get_json(client, url.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{row}");
+            let pending = row["pending_recoveries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if !pending.is_empty() {
+                return row;
+            }
+            if matches!(
+                row["status"].as_str(),
+                Some("failed" | "cancelled" | "completed")
+            ) {
+                panic!("session ended before exposing a pending recovery: {row}");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("pending recovery timeout")
+}
+
+#[tokio::test]
+async fn parallel_coding_project_scope_retries_transient_failures_twice_then_succeeds() {
+    let client = Client::new();
+    let fixture = setup_project_coding_fixture(&client, "project-retry").await;
+    fixture.provider.fail_transient("lead_select", 2);
+    let (status, created) = post_json(
+        &client,
+        format!("{}/api/sessions", fixture.base),
+        fixture.session_request(PROJECT_TASK, 80),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session_id = created["id"].as_str().expect("session id").to_owned();
+    let done = wait_session(&client, &fixture.base, &session_id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(
+        done["pending_recoveries"]
+            .as_array()
+            .is_some_and(|pending| pending.is_empty()),
+        "{done}"
+    );
+    let requests = fixture.provider.snapshot();
+    assert_eq!(
+        requests.len(),
+        41,
+        "39 successful calls plus exactly two transient retries: {requests:?}"
+    );
+    assert_eq!(done["budget"]["calls"].as_u64(), Some(41), "{done}");
+}
+
+#[tokio::test]
+async fn parallel_coding_project_scope_pauses_then_recovers_with_teammate() {
+    let client = Client::new();
+    let fixture = setup_project_coding_fixture(&client, "project-recover").await;
+    fixture.provider.fail_transient("lead_select", 3);
+    let (status, created) = post_json(
+        &client,
+        format!("{}/api/sessions", fixture.base),
+        fixture.session_request(PROJECT_TASK, 80),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session_id = created["id"].as_str().expect("session id").to_owned();
+    let paused = wait_pending_recovery(&client, &fixture.base, &session_id).await;
+    let pending = paused["pending_recoveries"][0].clone();
+    let recovery_id = pending["id"].as_str().expect("recovery id").to_owned();
+    assert!(pending["id"].is_string(), "{paused}");
+    assert_eq!(pending["agent_id"], "lead", "{paused}");
+    let option_ids: Vec<&str> = pending["options"]
+        .as_array()
+        .expect("recovery options")
+        .iter()
+        .map(|option| option["id"].as_str().expect("option id"))
+        .collect();
+    assert_eq!(option_ids, vec!["lead", "w1", "w2"], "{paused}");
+    for option in pending["options"].as_array().expect("recovery options") {
+        assert!(
+            !option["name"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
+            "{paused}"
+        );
+    }
+
+    // Unapproved profiles are rejected without dropping the pending request.
+    let (status, rejected) = post_json(
+        &client,
+        format!("{}/api/sessions/{session_id}/recover", fixture.base),
+        json!({"recovery_id": recovery_id, "profile_id": "ghost"}),
+    )
+    .await;
+    assert!(is_error(status, &rejected), "{status} {rejected}");
+    let (_, still_pending) = get_json(
+        &client,
+        format!("{}/api/sessions/{session_id}", fixture.base),
+    )
+    .await;
+    assert_eq!(still_pending["pending_recoveries"][0]["id"], recovery_id);
+
+    // Recover with an approved editable API teammate.
+    let (status, recovered) = post_json(
+        &client,
+        format!("{}/api/sessions/{session_id}/recover", fixture.base),
+        json!({"recovery_id": recovery_id, "profile_id": "w1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["profile_id"], "w1", "{recovered}");
+
+    // The same recovery id is stale once resolved.
+    let (status, stale) = post_json(
+        &client,
+        format!("{}/api/sessions/{session_id}/recover", fixture.base),
+        json!({"recovery_id": recovery_id, "profile_id": "lead"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+
+    let done = wait_session(&client, &fixture.base, &session_id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(
+        done["pending_recoveries"]
+            .as_array()
+            .is_some_and(|pending| pending.is_empty()),
+        "{done}"
+    );
+    let requests = fixture.provider.snapshot();
+    assert_eq!(
+        requests.len(),
+        42,
+        "39 successful calls plus three exhausted attempts: {requests:?}"
+    );
+
+    // The usage ledger records the actual executor and preserves the original role.
+    let (status, usage) = get_json(
+        &client,
+        format!("{}/api/sessions/{session_id}/usage", fixture.base),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    let calls = usage["calls"].as_array().expect("usage calls");
+    assert!(
+        calls
+            .iter()
+            .any(|call| { call["profile_id"] == "w1" && call["original_profile_id"] == "lead" }),
+        "recovered call must audit actual executor w1 for original lead: {usage}"
+    );
+}
+
+#[tokio::test]
+async fn parallel_coding_project_scope_cancel_during_pause_clears_pending_recovery() {
+    let client = Client::new();
+    let fixture = setup_project_coding_fixture(&client, "project-cancel").await;
+    fixture.provider.fail_transient("lead_select", 10);
+    let (status, created) = post_json(
+        &client,
+        format!("{}/api/sessions", fixture.base),
+        fixture.session_request(PROJECT_TASK, 80),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session_id = created["id"].as_str().expect("session id").to_owned();
+    let paused = wait_pending_recovery(&client, &fixture.base, &session_id).await;
+    let recovery_id = paused["pending_recoveries"][0]["id"]
+        .as_str()
+        .expect("recovery id")
+        .to_owned();
+    let (status, _) = post_json(
+        &client,
+        format!("{}/api/sessions/{session_id}/cancel", fixture.base),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let done = wait_session(&client, &fixture.base, &session_id).await;
+    assert_eq!(done["status"], "cancelled", "{done}");
+    assert!(
+        done["pending_recoveries"]
+            .as_array()
+            .is_some_and(|pending| pending.is_empty()),
+        "{done}"
+    );
+    let (status, stale) = post_json(
+        &client,
+        format!("{}/api/sessions/{session_id}/recover", fixture.base),
+        json!({"recovery_id": recovery_id, "profile_id": "lead"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    let requests = fixture.provider.snapshot();
+    assert_eq!(
+        requests.len(),
+        3,
+        "cancelled wait must not replay the paused request: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn parallel_coding_project_scope_does_not_retry_after_budget_exhaustion() {
+    let client = Client::new();
+    let fixture = setup_project_coding_fixture(&client, "project-retry-budget").await;
+    fixture.provider.fail_transient("lead_select", 10);
+    let (status, created) = post_json(
+        &client,
+        format!("{}/api/sessions", fixture.base),
+        fixture.session_request(PROJECT_TASK, 2),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session_id = created["id"].as_str().expect("session id").to_owned();
+    let done = wait_session(&client, &fixture.base, &session_id).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(
+        done["budget"]["stop_reason"].as_str(),
+        Some("max_agent_calls"),
+        "{done}"
+    );
+    assert!(
+        done["pending_recoveries"]
+            .as_array()
+            .is_some_and(|pending| pending.is_empty()),
+        "budget exhaustion must not pause for recovery: {done}"
+    );
+    let requests = fixture.provider.snapshot();
+    assert_eq!(
+        requests.len(),
+        2,
+        "no replay past the call budget: {requests:?}"
     );
 }

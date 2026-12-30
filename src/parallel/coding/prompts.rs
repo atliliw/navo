@@ -177,6 +177,21 @@ fn render_project_files(
     }
 }
 
+/// Render bounded project file contents for another coding prompt.
+///
+/// Reuses the same exact-content / fair-excerpt limits as project planning and
+/// worker prompts so repair prompts never embed an unbounded working set.
+pub(super) fn project_files_block(
+    files: &[ApprovedFile],
+    exact_heading: &str,
+    excerpt_heading: &str,
+) -> String {
+    let plan = ProjectContentPlan::new(files);
+    let mut prompt = String::new();
+    render_project_files(&mut prompt, files, &plan, exact_heading, excerpt_heading);
+    prompt
+}
+
 /// User task plus an optional worker assignment used as selection goal.
 pub(super) fn selection_goal(task: &str, assignment: Option<&str>) -> String {
     let mut goal = bound(task.trim(), MAX_TASK_CHARS);

@@ -8,7 +8,7 @@ use serde_json::Value;
 use tokio::time::{timeout_at, Instant};
 
 use super::sse::{SseEvent, SseParser};
-use super::{Protocol, MAX_RESPONSE_BYTES};
+use super::{transient_network_error, Protocol, MAX_RESPONSE_BYTES};
 
 /// Known complete endpoint suffixes and the protocol each belongs to.
 const FULL_ENDPOINTS: [(&str, Protocol); 3] = [
@@ -39,7 +39,7 @@ pub(super) fn client() -> Result<Client> {
     let builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .user_agent("navo/0.3.0")
+        .user_agent(concat!("navo/", env!("CARGO_PKG_VERSION")))
         .retry(reqwest::retry::never());
     let builder = match loopback_proxy {
         Some(proxy_url) => builder.proxy(reqwest::Proxy::custom(move |url| {
@@ -248,8 +248,11 @@ pub(super) async fn send(
     let request = builder.body(payload);
     match timeout_at(deadline, request.send()).await {
         Ok(Ok(response)) => Ok(response),
-        Ok(Err(err)) => Err(anyhow!("Network error: {}", err.without_url())),
-        Err(_) => bail!("Provider request timed out"),
+        Ok(Err(err)) => Err(transient_network_error(format!(
+            "Network error: {}",
+            err.without_url()
+        ))),
+        Err(_) => Err(transient_network_error("Provider request timed out")),
     }
 }
 
@@ -266,13 +269,20 @@ pub(super) fn status_error(status: StatusCode) -> anyhow::Error {
             "Endpoint or model not found (HTTP {code}); check the Base URL, protocol and model ID"
         ),
         429 => format!("Rate limited (HTTP {code}); the provider refused the request due to rate limits"),
+        408 | 425 => format!("Provider request timed out (HTTP {code})"),
         400 | 405 | 415 | 422 => format!(
             "Provider rejected the request (HTTP {code}); the protocol may be incompatible with this endpoint"
         ),
         500..=599 => format!("Provider server error (HTTP {code})"),
         _ => format!("Provider request failed (HTTP {code})"),
     };
-    anyhow!(message)
+    // Transient availability failures may be retried in project-scope API
+    // calls; credential, validation and redirect errors never are.
+    if matches!(code, 408 | 425 | 429) || (500..=599).contains(&code) {
+        transient_network_error(message)
+    } else {
+        anyhow!(message)
+    }
 }
 
 /// Read a complete response body with a size cap and per-read timeout.
@@ -283,12 +293,12 @@ pub(super) async fn read_bounded(response: &mut Response, deadline: Instant) -> 
             Ok(Ok(Some(chunk))) => chunk,
             Ok(Ok(None)) => break,
             Ok(Err(err)) => {
-                return Err(anyhow!(
+                return Err(transient_network_error(format!(
                     "Network error while reading the provider response: {}",
                     err.without_url()
-                ))
+                )))
             }
-            Err(_) => bail!("Provider response timed out"),
+            Err(_) => return Err(transient_network_error("Provider response timed out")),
         };
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
             bail!("Provider response exceeded the maximum size");
@@ -325,16 +335,20 @@ where
                 return Ok(());
             }
             Ok(Err(err)) => {
-                return Err(anyhow!(
+                return Err(transient_network_error(format!(
                     "Provider stream interrupted: {}",
                     err.without_url()
-                ))
+                )))
             }
             Err(_) => {
                 if saw_bytes {
-                    bail!("Provider stream timed out while waiting for data");
+                    return Err(transient_network_error(
+                        "Provider stream timed out while waiting for data",
+                    ));
                 }
-                bail!("Provider request timed out before response data arrived");
+                return Err(transient_network_error(
+                    "Provider request timed out before response data arrived",
+                ));
             }
         };
         if !chunk.is_empty() {

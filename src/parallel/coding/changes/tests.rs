@@ -718,3 +718,51 @@ fn safe_source_path_rejects_hidden_dependency_and_automation_paths() {
     assert!(is_safe_source_path("src/lib.rs"));
     assert!(is_safe_source_path("tests/new_feature_test.rs"));
 }
+
+#[test]
+fn apply_repair_edits_current_candidate_and_rejects_noop_create_and_stale_patch() {
+    let candidate = tempfile::tempdir().unwrap();
+    fs::create_dir_all(candidate.path().join("src")).unwrap();
+    fs::write(
+        candidate.path().join("src").join("a.js"),
+        "export const a = 1;\n",
+    )
+    .unwrap();
+    let files = api_patch::approve(candidate.path(), &["src/a.js".to_owned()]).unwrap();
+    let valid =
+        r#"{"summary":"Fix value","edits":[{"path":"src/a.js","before":"a = 1","after":"a = 2"}]}"#;
+    let (summary, changed) = apply_repair(candidate.path(), &files, valid).unwrap();
+    assert_eq!(summary, "Fix value");
+    assert_eq!(changed, vec!["src/a.js"]);
+    assert_eq!(
+        fs::read_to_string(candidate.path().join("src").join("a.js")).unwrap(),
+        "export const a = 2;\n"
+    );
+
+    // The stale approved digest from before the repair rejects the next patch.
+    let stale =
+        r#"{"summary":"Again","edits":[{"path":"src/a.js","before":"a = 2","after":"a = 3"}]}"#;
+    assert!(apply_repair(candidate.path(), &files, stale).is_err());
+    assert_eq!(
+        fs::read_to_string(candidate.path().join("src").join("a.js")).unwrap(),
+        "export const a = 2;\n"
+    );
+
+    let fresh = api_patch::approve(candidate.path(), &["src/a.js".to_owned()]).unwrap();
+    let noop =
+        r#"{"summary":"Nothing","edits":[{"path":"src/a.js","before":"a = 2","after":"a = 2"}]}"#;
+    let err = apply_repair(candidate.path(), &fresh, noop)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("did not change"), "{err}");
+    let create = r#"{"summary":"New","edits":[{"path":"src/a.js","before":"a = 2","after":"a = 3"}],"creates":[{"path":"src/b.js","content":"export const b = 1;\n"}]}"#;
+    let err = apply_repair(candidate.path(), &fresh, create)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("only edit existing"), "{err}");
+    assert_eq!(
+        fs::read_to_string(candidate.path().join("src").join("a.js")).unwrap(),
+        "export const a = 2;\n"
+    );
+    assert!(!candidate.path().join("src").join("b.js").exists());
+}

@@ -469,6 +469,7 @@ mod tests {
             contents,
             final_changed: changed.into_iter().map(str::to_string).collect(),
             conflicts_resolved: Vec::new(),
+            contributors: std::collections::BTreeMap::new(),
         }
     }
 

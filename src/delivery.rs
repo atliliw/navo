@@ -250,8 +250,13 @@ fn validate_parallel_coding(
     if plan.check_only {
         bail!("Parallel coding requires a verified delivery");
     }
-    if plan.repairs != 0 {
-        bail!("Parallel coding does not support repair attempts");
+    if plan.repairs > 3 {
+        bail!("Parallel coding allows at most 3 repair attempts");
+    }
+    // Automatic repair uses project-scope patch attribution. The legacy manual
+    // approved-file mode keeps its original zero-repair behavior.
+    if plan.repairs != 0 && !hub.project_scope {
+        bail!("Parallel coding without project_scope requires delivery repairs to be 0");
     }
     if hub.peer_review || hub.reviewer_agent.is_some() {
         bail!("Parallel coding does not use a reviewer");
@@ -782,6 +787,8 @@ async fn execute(
     let mut feedback = String::new();
     let mut previous = String::new();
     let mut failures = FailureTracker::default();
+    let mut parallel_attribution: Option<crate::parallel::coding::ProjectAttribution> = None;
+    let mut last_failed: Option<Check> = None;
     for attempt in 1..=plan.repairs + 1 {
         run.attempt = attempt;
         let phase = if attempt == 1 {
@@ -814,22 +821,60 @@ async fn execute(
             )
         };
         let answer = if let Some(coding) = coding.as_ref() {
-            // Parallel coding drives its own plan, worker and merge turns and
-            // returns a summary without emitting Finished; delivery still runs
-            // the real verification and records the accepted result.
-            let files = run.hub.api_files.clone();
-            let sink = run.sink.clone();
-            let summary = crate::parallel::coding::implement(
-                run.hub,
-                task,
-                &coding.lead,
-                &coding.workers,
-                &files,
-                sink,
-            )
-            .await?;
-            run.note(&format!("## Parallel coding\n\n{summary}"))?;
-            summary
+            if attempt == 1 {
+                // Parallel coding drives its own plan, worker and merge turns
+                // and returns a summary without emitting Finished; delivery
+                // still runs the real verification and records the accepted
+                // result. The merged attribution drives later repairs.
+                let files = run.hub.api_files.clone();
+                let sink = run.sink.clone();
+                let outcome = crate::parallel::coding::implement(
+                    run.hub,
+                    task,
+                    &coding.lead,
+                    &coding.workers,
+                    &files,
+                    sink,
+                )
+                .await?;
+                run.note(&format!("## Parallel coding\n\n{}", outcome.summary))?;
+                parallel_attribution = Some(outcome.attribution);
+                outcome.summary
+            } else {
+                // Later attempts repair the existing candidate in place with one
+                // selected member or the lead instead of rerunning the whole
+                // team. Only repairable failures reach this branch.
+                if !run.hub.project_scope {
+                    bail!("Parallel coding repair requires project_scope");
+                }
+                let attribution = parallel_attribution.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("Parallel coding attribution is unavailable for repair")
+                })?;
+                let failed = last_failed
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Parallel repair requires a failed check"))?;
+                let outcome = crate::parallel::coding::repair::repair(
+                    run.hub,
+                    task,
+                    &coding.lead,
+                    &coding.workers,
+                    attribution,
+                    failed,
+                    attempt - 1,
+                    run.sink.clone(),
+                )
+                .await?;
+                let edited = if outcome.edited_paths.is_empty() {
+                    "none".to_string()
+                } else {
+                    outcome.edited_paths.join(", ")
+                };
+                run.note(&format!(
+                    "## Parallel repair · round {} · {} ({})\n\nEdited: {}\n\n{}",
+                    outcome.round, outcome.agent_id, outcome.reason, edited, outcome.summary
+                ))?;
+                outcome.summary
+            }
         } else if attempt == 1 {
             match run.first_prompt.take() {
                 Some(first) => {
@@ -920,6 +965,9 @@ async fn execute(
             (run.sink)(Event::Finished { output: answer });
             return Ok(());
         }
+        if !report.passed {
+            last_failed = Some(report.clone());
+        }
         let signature = if !report.passed {
             let scope = if let Some(c) = report.original.as_ref().filter(|c| c.replay) {
                 format!("The submitted suite passed, but replay with the original test files failed. Fix the implementation and preserve the original tests. Changed test files: {:?}", c.paths)
@@ -950,9 +998,27 @@ async fn execute(
         }
         previous = answer;
         if attempt > plan.repairs {
+            if coding.is_some() && run.hub.project_scope && plan.repairs > 0 {
+                bail!(
+                    "Parallel repair limit reached after {} repair round(s): {}",
+                    plan.repairs,
+                    feedback.lines().next().unwrap_or("check failed")
+                );
+            }
             bail!(
                 "Acceptance failed after {attempt} attempt(s): {}",
                 feedback.lines().next().unwrap_or("check failed")
+            );
+        }
+        if coding.is_some()
+            && run.hub.project_scope
+            && !crate::parallel::coding::repair::is_repairable_failure(&report)
+        {
+            // Environment, runner preparation and removed-original-test
+            // failures stop instead of spending a repair model call.
+            bail!(
+                "Parallel repair stopped: verification failure is not repairable: {}",
+                report.problem.as_deref().unwrap_or("check failed")
             );
         }
     }
@@ -1529,6 +1595,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("repair"), "{error:#}");
+        // Project scope allows automatic repair attempts within the existing cap.
+        hub.api_files.clear();
+        hub.project_scope = true;
+        assert!(validate_parallel_coding(
+            &hub,
+            Plan { repairs: 1, ..plan },
+            Some(&cli_coding(true, true))
+        )
+        .is_ok());
+        let error = validate_parallel_coding(
+            &hub,
+            Plan { repairs: 4, ..plan },
+            Some(&cli_coding(true, true)),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("3 repair"), "{error:#}");
+        hub.project_scope = false;
+        hub.api_files.push(api_patch::ApprovedFile {
+            path: "app.js".into(),
+            sha256: "abc".into(),
+            content: "x".into(),
+        });
         hub.peer_review = true;
         let error =
             validate_parallel_coding(&hub, plan, Some(&cli_coding(true, true))).unwrap_err();

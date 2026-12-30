@@ -1138,6 +1138,21 @@ async fn project_merge_combines_sparse_edits_and_new_files_then_applies_final() 
     assert_eq!(merged.bases[2].path, "tests/new.test.js");
     assert!(merged.bases[2].sha256.is_empty());
     assert!(merged.bases[2].content.is_empty());
+    assert_eq!(
+        merged.contributors.get("src/a.js").map(Vec::as_slice),
+        Some(&["w1".to_string()][..])
+    );
+    assert_eq!(
+        merged.contributors.get("src/b.js").map(Vec::as_slice),
+        Some(&["w2".to_string()][..])
+    );
+    assert_eq!(
+        merged
+            .contributors
+            .get("tests/new.test.js")
+            .map(Vec::as_slice),
+        Some(&["w2".to_string()][..])
+    );
 
     super::changes::apply_final(dir.path(), &merged.bases, &merged.contents).unwrap();
     assert_eq!(

@@ -39,6 +39,7 @@ mod discover;
 mod integration;
 mod patch;
 mod prompts;
+pub(crate) mod repair;
 
 /// Event phase for deterministic per-file merges.
 const PHASE_MERGE: &str = "merge";
@@ -147,13 +148,44 @@ struct ProjectMerge {
     final_changed: Vec<String>,
     /// Human-readable conflict resolution notes for synthesis.
     conflicts_resolved: Vec<String>,
+    /// Participant ids that actually produced patches for each changed path.
+    contributors: BTreeMap<String, Vec<String>>,
+}
+
+/// Files changed by a parallel coding run and the participant ids that
+/// actually produced patches for each path.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ProjectAttribution {
+    /// Every path changed or created by the merged team.
+    pub paths: Vec<String>,
+    /// Path to ordered, deduplicated contributor profile ids.
+    pub contributors: BTreeMap<String, Vec<String>>,
+    /// Next unused turn number after the initial implementation work.
+    pub next_turn: usize,
+}
+
+/// Result of one parallel coding implementation run.
+pub(crate) struct ImplementOutcome {
+    /// Lead summary validated by the coding flow.
+    pub summary: String,
+    /// Merged paths and patch authorship for later automatic repair.
+    pub attribution: ProjectAttribution,
+}
+
+/// Record one participant as a patch contributor for `path`.
+fn record_contributor(contributors: &mut BTreeMap<String, Vec<String>>, path: &str, id: &str) {
+    let entry = contributors.entry(path.to_owned()).or_default();
+    if !entry.iter().any(|existing| existing == id) {
+        entry.push(id.to_owned());
+    }
 }
 
 /// Run one parallel coding turn against the candidate workspace in `hub`.
 ///
 /// `files` are the digest-pinned approved files for every participant (CLI and
-/// API). Returns the lead's plain-text change summary without emitting
-/// `Finished`; delivery handles verification and completion.
+/// API). Returns the lead's plain-text change summary together with merged
+/// path attribution without emitting `Finished`; delivery handles verification
+/// and completion.
 pub(crate) async fn implement(
     hub: &HubConfig,
     task: &str,
@@ -161,7 +193,7 @@ pub(crate) async fn implement(
     workers: &[Profile],
     files: &[ApprovedFile],
     sink: EventSink,
-) -> Result<String> {
+) -> Result<ImplementOutcome> {
     // Spawned workers emit through the same serialized sink as the lead.
     let sink = super::serialize_sink(sink);
     validate_coding_inputs(hub, task, lead, workers, files)?;
@@ -309,6 +341,9 @@ pub(crate) async fn implement(
         let budget = parent_budget.clone();
         let meter = meter.clone();
         let files = files.to_vec();
+        // Spawned tasks lose task-local state; carry the recovery context so
+        // worker exploration and edit calls can pause and resume in-session.
+        let recovery = crate::app::current_recovery_scope();
 
         set.spawn(async move {
             let scope_id = worker.id.clone();
@@ -384,7 +419,7 @@ pub(crate) async fn implement(
                 budget,
                 scope_id,
                 PHASE_WORKER.to_string(),
-                rescoped,
+                crate::app::with_recovery_scope(recovery, rescoped),
             )
             .await
         });
@@ -608,13 +643,22 @@ pub(crate) async fn implement(
             let reviewed = if let Some(merged) = project_merge.as_mut() {
                 integration::apply_review(merged, &output).map(|outcome| {
                     let trace = integration::trace_summary(&lead.id, &outcome);
-                    (outcome.summary, trace)
+                    let edited = outcome.edited_paths.clone();
+                    (outcome.summary, trace, edited)
                 })
             } else {
-                prompts::validate_summary(&output).map(|summary| (summary.clone(), summary))
+                prompts::validate_summary(&output)
+                    .map(|summary| (summary.clone(), summary, Vec::new()))
             };
             match reviewed {
-                Ok((summary, trace)) => {
+                Ok((summary, trace, edited_paths)) => {
+                    if let Some(merged) = project_merge.as_mut() {
+                        for path in &edited_paths {
+                            // Integration review edits are real lead patches, so
+                            // record lead authorship for later attribution.
+                            record_contributor(&mut merged.contributors, path, &lead.id);
+                        }
+                    }
                     emit_turn_finished(&sink, synthesis_turn, &lead.id, &trace, duration);
                     emit_parallel(
                         &sink,
@@ -671,7 +715,33 @@ pub(crate) async fn implement(
         api_patch::apply(candidate.as_path(), files, &answer)
             .context("Cannot apply merged parallel changes to the candidate workspace")?;
     }
-    Ok(summary)
+    let attribution = if let Some(merged) = project_merge.as_ref() {
+        ProjectAttribution {
+            paths: merged.final_changed.clone(),
+            contributors: merged.contributors.clone(),
+            next_turn,
+        }
+    } else {
+        // Manual approved-file runs keep contributor records from the worker
+        // patches that actually changed each final path.
+        let mut contributors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for path in &final_changed {
+            for (index, worker) in workers.iter().enumerate() {
+                if ordered[index].changed.iter().any(|changed| changed == path) {
+                    record_contributor(&mut contributors, path, &worker.id);
+                }
+            }
+        }
+        ProjectAttribution {
+            paths: final_changed.clone(),
+            contributors,
+            next_turn,
+        }
+    };
+    Ok(ImplementOutcome {
+        summary,
+        attribution,
+    })
 }
 
 /// Invoke one agent, enabling the extended Anthropic output ceiling only when
@@ -990,6 +1060,7 @@ async fn merge_project(
     let mut contents: Vec<String> = Vec::new();
     let mut final_changed: Vec<String> = Vec::new();
     let mut conflicts_resolved: Vec<String> = Vec::new();
+    let mut contributors: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (path, base) in union {
         let is_new = base.sha256.is_empty();
@@ -1034,6 +1105,7 @@ async fn merge_project(
                 Ok(Some(content)) => {
                     current = Some(content);
                     contributed = true;
+                    record_contributor(&mut contributors, &path, &worker.id);
                     emit_parallel(sink, PHASE_MERGE, STATE_COMPLETED, lead, &event_task, turn);
                 }
                 Ok(None) => {
@@ -1065,6 +1137,8 @@ async fn merge_project(
                     };
                     current = Some(resolved);
                     contributed = true;
+                    record_contributor(&mut contributors, &path, &worker.id);
+                    record_contributor(&mut contributors, &path, &lead.id);
                     conflicts_resolved.push(format!(
                         "Resolved conflict in {} from worker {} ({})",
                         path, worker.id, done.label
@@ -1093,6 +1167,7 @@ async fn merge_project(
         contents,
         final_changed,
         conflicts_resolved,
+        contributors,
     })
 }
 

@@ -171,7 +171,7 @@ function beginPlanHandoff(handoff) {
 function planInputsLocked() {
   const running = typeof busy !== 'undefined' && busy;
   const session = typeof current !== 'undefined' ? current : null;
-  return !!running || (typeof active === 'function' && active(session));
+  return !!running || (typeof active === 'function' && !!active(session));
 }
 
 function planLocalCheck() {
@@ -580,19 +580,18 @@ function renderPlan() {
   // hide the mirror in the preflight panel to avoid duplicate controls.
   const limitsBox = el('planLimits');
   if (limitsBox) limitsBox.hidden = coding;
-  // Parallel coding always runs isolated with no repair attempts.
+  // Parallel coding always runs isolated. Its repair limit stays editable in
+  // the shared 0-3 range instead of being forced to zero.
   const isolate = el('isolate');
   if (coding && isolate) isolate.checked = true;
   const repairs = el('repairs');
-  if (repairs) {
-    if (coding) {
-      repairs.value = '0';
-      repairs.disabled = true;
-      repairs.dataset.parallelCodingLocked = '1';
-    } else if (repairs.dataset.parallelCodingLocked === '1') {
-      repairs.disabled = locked;
-      repairs.dataset.parallelCodingLocked = '0';
-    }
+  if (repairs && coding) {
+    if (!/^[0-3]$/.test(String(repairs.value ?? '').trim())) repairs.value = '0';
+    repairs.disabled = locked;
+    if (repairs.dataset) repairs.dataset.parallelCodingLocked = '0';
+  } else if (repairs && repairs.dataset?.parallelCodingLocked === '1') {
+    repairs.disabled = locked;
+    repairs.dataset.parallelCodingLocked = '0';
   }
   syncParallelBudget({ locked });
   if (!suite || !workspace) {

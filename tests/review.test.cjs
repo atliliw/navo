@@ -19,7 +19,16 @@ const {
   deliveryOutcome,
   handoffModel,
   handoffConfirmKey,
+  usageModel,
+  usageReasonKey,
+  usageReasonKeys,
 } = require('../web/review.js');
+const {
+  usageCallStopReasonKey,
+  usageCallReasonKey,
+  usageTokensUnknown,
+  usageReportedTokensText,
+} = require('../web/usage.js');
 const { verificationSummary } = require('../web/checks.js');
 
 const profiles = [
@@ -536,6 +545,148 @@ test('handoff preserves the task, original tests, remaining budget and provider 
   const same = handoffModel(run, profiles[0], profiles);
   assert.equal(same.switchesProvider, false);
   assert.doesNotMatch(handoffConfirmKey(same), /another provider/);
+});
+
+test('usage model separates reported calls from failed retries and unknown missing usage', () => {
+  const model = usageModel({
+    total_tokens: 350,
+    prompt_bytes: 120,
+    calls: [
+      { call_id: 'a', phase: 'implement', input_tokens: 100, output_tokens: 40, prompt_bytes: 80 },
+      { call_id: 'b', phase: 'implement', input_tokens: 160, output_tokens: 50, prompt_bytes: 40 },
+      // Duplicate call IDs from handoff views are counted once.
+      { call_id: 'b', phase: 'implement', input_tokens: 160, output_tokens: 50, prompt_bytes: 40 },
+      { call_id: 'c', phase: 'repair', missing_usage: true, usage_reason: 'transport_error' },
+      { call_id: 'd', phase: 'repair', missing_usage: true, usage_reason: 'request_failed' },
+      { call_id: 'f', phase: 'review', missing_usage: true, usage_reason: 'provider_omitted' },
+      { call_id: 'g', phase: 'review', missing_usage: true },
+      { call_id: 'h', phase: 'review', missing_usage: true, usage_reason: 'unexpected_reason' },
+    ],
+  });
+  assert.equal(model.calls.length, 7);
+  assert.equal(model.total_tokens, 350);
+  assert.equal(model.prompt_bytes, 120);
+  assert.equal(model.missing_usage, 5);
+  assert.equal(model.failed_without_usage, 2);
+  assert.equal(model.successful_without_usage, 1);
+  assert.equal(model.interrupted_without_usage, 0);
+  assert.equal(model.unknown_missing_usage, 2);
+  assert.deepEqual(model.reason_counts, {
+    transport_error: 1,
+    request_failed: 1,
+    provider_omitted: 1,
+    interrupted: 0,
+    unknown: 2,
+  });
+  assert.equal(model.complete, false);
+  assert.equal(model.reported_calls, 2);
+  const implement = model.phases.find((phase) => phase.phase === 'implement');
+  assert.equal(implement.calls, 2);
+  assert.equal(implement.reported_tokens, 350);
+  assert.equal(implement.missing_usage, 0);
+  const repair = model.phases.find((phase) => phase.phase === 'repair');
+  assert.equal(repair.failed_without_usage, 2);
+  const review = model.phases.find((phase) => phase.phase === 'review');
+  assert.equal(review.successful_without_usage, 1);
+  assert.equal(review.unknown_missing_usage, 2);
+});
+
+test('usage model counts interrupted calls and labels per-call reasons once', () => {
+  const model = usageModel({
+    total_tokens: 0,
+    calls: [
+      { call_id: 'i1', phase: 'implement', missing_usage: true, usage_reason: 'interrupted' },
+      { call_id: 'i2', phase: 'test', missing_usage: true, usage_reason: 'interrupted' },
+      { call_id: 'i3', phase: 'test', input_tokens: 20, output_tokens: 5 },
+    ],
+  });
+  assert.equal(model.interrupted_without_usage, 2);
+  assert.equal(model.reason_counts.interrupted, 2);
+  assert.equal(model.total_tokens, 0);
+  assert.equal(model.total_tokens_known, false);
+  assert.equal(model.complete, false);
+  assert.equal(usageReasonKey('interrupted'), 'Interrupted before usage was reported');
+  assert.equal(Object.keys(usageReasonKeys).length, 4);
+  assert.equal(
+    usageCallReasonKey({ usage_reason: 'transport_error' }),
+    'Network error before a reply; usage not reported',
+  );
+  assert.equal(usageCallReasonKey({ usage_reason: 'request_failed' }), 'Request failed; usage not reported');
+  assert.equal(
+    usageCallReasonKey({ usage_reason: 'provider_omitted' }),
+    'Reply completed without usage stats',
+  );
+  assert.equal(usageCallReasonKey({ usage_reason: 'interrupted' }), 'Interrupted before usage was reported');
+  assert.equal(usageCallReasonKey({ usage_reason: 'unexpected_reason' }), '');
+  assert.equal(usageCallStopReasonKey({ stop_reason: 'missing_usage' }), 'Usage unknown');
+});
+
+test('usage model distinguishes explicit zero totals from omitted and legacy records', () => {
+  const zero = usageModel({
+    total_tokens: 0,
+    prompt_bytes: 0,
+    calls: [
+      { call_id: 'z1', phase: 'implement', input_tokens: 0, output_tokens: 0, prompt_bytes: 0 },
+    ],
+  });
+  assert.equal(zero.total_tokens, 0);
+  assert.equal(zero.total_tokens_explicit, true);
+  assert.equal(zero.total_tokens_known, true);
+  assert.equal(zero.has_reported_usage, true);
+  assert.equal(zero.reported_calls, 1);
+  assert.equal(zero.missing_usage, 0);
+  assert.equal(zero.complete, true);
+  assert.equal(usageReportedTokensText(zero), '0');
+  assert.equal(usageTokensUnknown(zero), false);
+
+  const callZero = usageModel({
+    calls: [{ call_id: 'z2', phase: 'implement', input_tokens: 0, output_tokens: 0 }],
+  });
+  assert.equal(callZero.total_tokens, 0);
+  assert.equal(callZero.total_tokens_explicit, false);
+  assert.equal(callZero.total_tokens_known, true);
+  assert.equal(usageReportedTokensText(callZero), '0');
+  assert.equal(usageTokensUnknown(callZero), false);
+
+  const omittedTotal = usageModel({
+    total_tokens: null,
+    prompt_bytes: null,
+    calls: [
+      { call_id: 'm1', phase: 'review', missing_usage: true, usage_reason: 'provider_omitted' },
+    ],
+  });
+  assert.equal(omittedTotal.total_tokens_explicit, false);
+  assert.equal(omittedTotal.total_tokens_known, false);
+  assert.equal(omittedTotal.prompt_bytes, 0);
+  assert.equal(omittedTotal.missing_usage, 1);
+  assert.equal(omittedTotal.successful_without_usage, 1);
+  assert.equal(omittedTotal.complete, false);
+  assert.equal(usageReportedTokensText(omittedTotal), 'Unknown');
+  assert.equal(usageTokensUnknown(omittedTotal), true);
+
+  const omittedEmpty = usageModel({ total_tokens: null, calls: [] });
+  assert.equal(omittedEmpty.total_tokens_explicit, false);
+  assert.equal(omittedEmpty.total_tokens_known, false);
+  assert.equal(usageReportedTokensText(omittedEmpty), 'Unknown');
+
+  const omittedCall = usageModel({ calls: [{ call_id: 'm2', phase: 'reply' }] });
+  assert.equal(omittedCall.reported_calls, 0);
+  assert.equal(omittedCall.total_tokens_known, false);
+  assert.equal(omittedCall.complete, false);
+  assert.equal(usageReportedTokensText(omittedCall), 'Unknown');
+
+  const legacy = usageModel({ legacy: true, total_tokens: 900, calls: [] });
+  assert.equal(legacy.legacy, true);
+  assert.equal(legacy.total_tokens_explicit, true);
+  assert.equal(legacy.total_tokens_known, false);
+  assert.equal(legacy.complete, false);
+  assert.equal(usageReportedTokensText(legacy), '900');
+
+  const legacyZero = usageModel({ legacy: true, total_tokens: 0, calls: [] });
+  assert.equal(legacyZero.total_tokens_explicit, true);
+  assert.equal(legacyZero.total_tokens_known, false);
+  assert.equal(usageReportedTokensText(legacyZero), 'Unknown');
+  assert.equal(usageTokensUnknown(legacyZero), true);
 });
 
 test('summary keeps isolate and budget facts without private logs or paths', () => {

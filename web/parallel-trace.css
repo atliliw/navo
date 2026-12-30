@@ -367,20 +367,23 @@
 }
 .parallelWorkersGroup,
 .parallelMergeGroup,
-.parallelConflictGroup {
+.parallelConflictGroup,
+.parallelRepairGroup {
   display: flex;
   flex-direction: column;
   gap: 0;
   min-width: 0;
 }
 .parallelMergeGroup,
-.parallelConflictGroup {
+.parallelConflictGroup,
+.parallelRepairGroup {
   position: relative;
   margin-top: 2px;
   padding-top: 2px;
 }
 .parallelMergeGroup::before,
-.parallelConflictGroup::before {
+.parallelConflictGroup::before,
+.parallelRepairGroup::before {
   content: '';
   position: absolute;
   inset: 0 0 auto 0;
@@ -457,6 +460,10 @@
 .parallelLaneDetails[data-phase='conflict'] .parallelRail::before,
 .parallelLaneDetails[data-phase='conflict'] .parallelRail::after {
   background: #b9872e;
+}
+.parallelLaneDetails[data-phase='repair'] .parallelRail::before,
+.parallelLaneDetails[data-phase='repair'] .parallelRail::after {
+  background: #b06a9a;
 }
 .parallelLaneDetails[data-state='running'] .parallelRail::before,
 .parallelLaneDetails[data-state='running'] .parallelRail::after {
@@ -546,6 +553,11 @@
   border-color: #e5b5674d;
   background: #b9872e1f;
 }
+.parallelPhaseChip[data-phase='repair'] {
+  color: #f0b5dc;
+  border-color: #d486bd4d;
+  background: #a94f8e1f;
+}
 .parallelWorktree,
 .parallelFile {
   overflow: hidden;
@@ -568,6 +580,37 @@
 .parallelFile {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-weight: 550;
+}
+.parallelRound,
+.parallelReason,
+.parallelRecheck,
+.parallelRepairStage {
+  overflow: hidden;
+  max-width: 170px;
+  padding: 1px 6px;
+  border: 1px solid #d486bd3d;
+  border-radius: 999px;
+  background: #a94f8e17;
+  color: #efb9dd;
+  font-size: 9px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.parallelReason {
+  border-color: #ffffff14;
+  background: #ffffff08;
+  color: #c4cfe5;
+}
+.parallelRecheck[data-verified='true'] {
+  border-color: #58d3a845;
+  background: #2f9d7a1f;
+  color: #8de5c4;
+}
+.parallelRecheck[data-verified='false'] {
+  border-color: #ff7f9252;
+  background: #d9536a1f;
+  color: #ffb3be;
 }
 .parallelState {
   display: inline-flex;
@@ -687,7 +730,10 @@
 .parallelDetail {
   padding: 2px 0 10px 28px;
 }
-.parallelError {
+.parallelError,
+.parallelFailure,
+.parallelVerification,
+.parallelStopReason {
   margin-bottom: 6px;
   padding: 6px 8px;
   border: 1px solid #ff7f9252;
@@ -698,6 +744,16 @@
   line-height: 1.45;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+.parallelVerification {
+  border-color: #ffffff18;
+  background: #ffffff08;
+  color: #c4cfe5;
+}
+.parallelStopReason {
+  border-color: #e5b5674d;
+  background: #b9872e1f;
+  color: #f3d08b;
 }
 .parallelOutput {
   max-height: 280px;
@@ -785,7 +841,8 @@
   border-right: 1px dashed #ffffff1c;
 }
 .parallelStripMerges,
-.parallelStripConflicts {
+.parallelStripConflicts,
+.parallelStripRepairs {
   gap: 3px;
 }
 .parallelStripMerges {
@@ -795,6 +852,10 @@
 .parallelStripConflicts {
   border-left-color: #e5b56745;
   border-right-color: #e5b56745;
+}
+.parallelStripRepairs {
+  border-left-color: #d486bd45;
+  border-right-color: #d486bd45;
 }
 .parallelStripExplore {
   gap: 3px;
@@ -855,8 +916,13 @@
   border-radius: 7px;
   border-color: #e5b56745;
 }
+.parallelStripChip[data-phase='repair'] {
+  border-radius: 7px;
+  border-color: #d486bd45;
+}
 .parallelStripChip[data-phase='merge'] .parallelStripName,
-.parallelStripChip[data-phase='conflict'] .parallelStripName {
+.parallelStripChip[data-phase='conflict'] .parallelStripName,
+.parallelStripChip[data-phase='repair'] .parallelStripName {
   max-width: 170px;
   font-size: 10px;
   font-weight: 550;

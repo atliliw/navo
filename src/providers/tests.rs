@@ -11,7 +11,10 @@ use tokio::sync::{mpsc, oneshot};
 use super::sse::SseEvent;
 use super::*;
 use crate::connections::Connection;
-use crate::runtime::budget::{Budget, RunLimits};
+use crate::runtime::budget::{
+    Budget, RunLimits, USAGE_REASON_INTERRUPTED, USAGE_REASON_PROVIDER_OMITTED,
+    USAGE_REASON_REQUEST_FAILED, USAGE_REASON_TRANSPORT_ERROR,
+};
 use crate::runtime::{METER, PROGRESS};
 
 const SECRET: &str = "sentinel-secret-key";
@@ -1041,6 +1044,10 @@ async fn missing_usage_and_incomplete_streams_are_reported() {
     assert_eq!(report.missing_usage, 1);
     assert_eq!(report.reported_tokens, 0);
     assert!(report.ledger[0].missing_usage);
+    assert_eq!(
+        report.ledger[0].usage_reason.as_deref(),
+        Some(USAGE_REASON_PROVIDER_OMITTED)
+    );
 
     let (base, _captured) = spawn_server(Reply::sse(vec![
         b"data: {\"choices\":[{\"delta\":{\"content\":\"cut\"}}]}\n\n".to_vec(),
@@ -1059,6 +1066,163 @@ async fn missing_usage_and_incomplete_streams_are_reported() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("before completion"), "{error}");
+}
+
+#[tokio::test]
+async fn transient_failure_followed_by_successful_retry_preserves_attempt_details() {
+    let (failed_base, _failed_captured) = spawn_server(Reply::status(500)).await;
+    let failed_conn = connection(&failed_base, "openai_chat", "bearer", false);
+    let (ok_base, _ok_captured) = spawn_server(Reply::json(
+        200,
+        json!({
+            "choices": [{"message": {"content": "retry ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 6}
+        }),
+    ))
+    .await;
+    let ok_conn = connection(&ok_base, "openai_chat", "bearer", false);
+    let budget = Budget::new(RunLimits::default(), None).unwrap();
+    let text = budget
+        .scope(async {
+            let error = request(
+                &failed_conn,
+                Some(SECRET),
+                "model-a",
+                "",
+                "Hi",
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            assert!(is_transient_network_error(&error), "{error:#}");
+            request(
+                &ok_conn,
+                Some(SECRET),
+                "model-a",
+                "",
+                "Hi",
+                Duration::from_secs(5),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(text, "retry ok");
+    let report = budget.report();
+    assert_eq!(report.calls, 2);
+    assert_eq!(report.reported_tokens, 10);
+    assert_eq!(report.missing_usage, 1);
+    let failed = &report.ledger[0];
+    assert!(failed.missing_usage);
+    assert_eq!(
+        failed.usage_reason.as_deref(),
+        Some(USAGE_REASON_TRANSPORT_ERROR)
+    );
+    assert_eq!((failed.input_tokens, failed.output_tokens), (0, 0));
+    let succeeded = &report.ledger[1];
+    assert!(!succeeded.missing_usage);
+    assert!(succeeded.usage_reason.is_none());
+    assert_eq!((succeeded.input_tokens, succeeded.output_tokens), (4, 6));
+}
+
+#[tokio::test]
+async fn request_failed_without_usage_is_not_mistaken_for_provider_omission() {
+    let (base, _captured) = spawn_server(Reply::status(400)).await;
+    let conn = connection(&base, "openai_chat", "bearer", false);
+    let budget = Budget::new(RunLimits::default(), None).unwrap();
+    let result = budget
+        .scope(request(
+            &conn,
+            Some(SECRET),
+            "model-a",
+            "",
+            "Hi",
+            Duration::from_secs(5),
+        ))
+        .await;
+    assert!(result.is_err());
+    let report = budget.report();
+    assert_eq!(report.calls, 1);
+    assert_eq!(report.missing_usage, 1);
+    let call = &report.ledger[0];
+    assert!(call.missing_usage);
+    assert_eq!(
+        call.usage_reason.as_deref(),
+        Some(USAGE_REASON_REQUEST_FAILED)
+    );
+}
+
+#[tokio::test]
+async fn explicit_zero_usage_is_reported_and_not_missing() {
+    let (base, _captured) = spawn_server(Reply::json(
+        200,
+        json!({
+            "choices": [{"message": {"content": "zero"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0}
+        }),
+    ))
+    .await;
+    let conn = connection(&base, "openai_chat", "bearer", false);
+    let budget = Budget::new(RunLimits::default(), None).unwrap();
+    let text = budget
+        .scope(request(
+            &conn,
+            Some(SECRET),
+            "model-a",
+            "",
+            "Hi",
+            Duration::from_secs(5),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(text, "zero");
+    let report = budget.report();
+    assert_eq!(report.calls, 1);
+    assert_eq!(report.reported_tokens, 0);
+    assert_eq!(report.missing_usage, 0);
+    let call = &report.ledger[0];
+    assert!(!call.missing_usage);
+    assert!(call.usage_reason.is_none());
+    assert_eq!((call.input_tokens, call.output_tokens), (0, 0));
+}
+
+#[tokio::test]
+async fn cancelled_in_flight_api_attempt_is_recorded_as_interrupted() {
+    let mut slow = Reply::json(
+        200,
+        json!({
+            "choices": [{"message": {"content": "late"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+        }),
+    );
+    slow.delay_before = Duration::from_millis(400);
+    let (base, _captured) = spawn_server(slow).await;
+    let conn = connection(&base, "openai_chat", "bearer", false);
+    let budget = Budget::new(RunLimits::default(), None).unwrap();
+    budget
+        .scope(async {
+            let call = request(
+                &conn,
+                Some(SECRET),
+                "model-a",
+                "",
+                "Hi",
+                Duration::from_secs(5),
+            );
+            let timed = tokio::time::timeout(Duration::from_millis(20), call).await;
+            assert!(timed.is_err());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let report = budget.report();
+    assert_eq!(report.calls, 1);
+    assert_eq!(report.reported_tokens, 0);
+    assert_eq!(report.missing_usage, 1);
+    let call = &report.ledger[0];
+    assert!(call.missing_usage);
+    assert_eq!(call.usage_reason.as_deref(), Some(USAGE_REASON_INTERRUPTED));
+    assert_eq!((call.input_tokens, call.output_tokens), (0, 0));
 }
 
 fn protocol_stream_chunks(protocol: &str, first: &str, second: &str) -> Vec<Vec<u8>> {

@@ -6,8 +6,28 @@
 // clock for still-running work; nothing is invented.
 (function () {
   // Phase order drives the visual sequence after the initial fan-out.
-  const PHASES = ['plan', 'worker', 'merge', 'conflict', 'synthesis'];
+  // Repair lanes run after verification fails and follow synthesis.
+  const PHASES = ['plan', 'worker', 'merge', 'conflict', 'synthesis', 'repair'];
   const SIDES = ['queued', 'running', 'completed', 'failed'];
+  // Structured repair choice reasons map to readable labels while unknown
+  // human-readable reasons stay verbatim.
+  const REPAIR_REASON_KEYS = {
+    unique_owner: 'Unique file owner',
+    unique: 'Unique file owner',
+    owner: 'Unique file owner',
+    single_owner: 'Unique file owner',
+    one_owner: 'Unique file owner',
+    cross_module: 'Cross-module change',
+    crossmodule: 'Cross-module change',
+    ownership_unknown: 'Ownership unclear',
+    unknown_ownership: 'Ownership unclear',
+    ambiguous: 'Ownership unclear',
+    lead_fallback: 'Lead fallback',
+    lead: 'Lead fallback',
+    main: 'Lead fallback',
+    main_agent: 'Lead fallback',
+    fallback: 'Lead fallback',
+  };
   const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
   const STATUS_KEYS = {
     queued: 'Queued',
@@ -101,9 +121,126 @@
     if (phase === 'conflict')
       return typeof t === 'function' ? t('Conflict') || 'Conflict' : 'Conflict';
     if (phase === 'explore') return typeof t === 'function' ? t('Explore') || 'Explore' : 'Explore';
+    if (phase === 'repair') return typeof t === 'function' ? t('Repair') || 'Repair' : 'Repair';
     if (phase === 'synthesis')
       return typeof t === 'function' ? t('Synthesis') || 'Synthesis' : 'Synthesis';
     return detailOf(phase);
+  }
+
+  function repairReasonLabel(value) {
+    const raw = detailOf(value);
+    if (!raw) return '';
+    const key = lower(raw)
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    const label = REPAIR_REASON_KEYS[key];
+    if (!label) return raw;
+    return translate(label, label);
+  }
+
+  function repairRoundOf(raw) {
+    for (const key of [
+      'round',
+      'attempt',
+      'repair_round',
+      'repairRound',
+      'iteration',
+      'repair_index',
+      'index',
+    ]) {
+      const number = numberOf(raw[key]);
+      if (number !== null && number >= 1) return Math.trunc(number);
+    }
+    const task = detailOf(raw.task);
+    const match = /\b(?:round|attempt)\s*#?\s*(\d+)\b/i.exec(task);
+    if (match) {
+      const number = Number(match[1]);
+      if (Number.isFinite(number) && number >= 1) return number;
+    }
+    return null;
+  }
+
+  function repairReasonOf(raw) {
+    for (const key of [
+      'reason',
+      'choice_reason',
+      'selection_reason',
+      'repair_reason',
+      'ownership_reason',
+      'ownership',
+      'owner_reason',
+      'choice',
+      'why',
+    ]) {
+      const value = detailOf(raw[key]);
+      if (value) return value;
+    }
+    return '';
+  }
+
+  function repairFailureOf(raw) {
+    for (const key of [
+      'failure',
+      'failure_text',
+      'failure_summary',
+      'failure_reason',
+      'failed_check',
+      'problem',
+      'diagnostic',
+    ]) {
+      const value = detailOf(raw[key]);
+      if (value) return value;
+    }
+    return '';
+  }
+
+  function recheckMetaOf(raw) {
+    for (const key of [
+      'verified',
+      'rechecked',
+      'retest_passed',
+      'verification_passed',
+      'retested',
+      'passed',
+      'recheck',
+      'retest',
+      'verification',
+    ]) {
+      if (!Object.hasOwn(raw, key) || raw[key] === undefined || raw[key] === null) continue;
+      const value = raw[key];
+      if (typeof value === 'boolean') return { verified: value, verification: '' };
+      if (typeof value === 'object') {
+        const passed = typeof value.passed === 'boolean' ? value.passed : null;
+        const summary = detailOf(
+          value.summary || value.message || value.text || value.status || value.detail || '',
+        );
+        if (passed !== null || summary) return { verified: passed, verification: summary };
+        continue;
+      }
+      const text = detailOf(value);
+      const norm = text.toLowerCase();
+      if (['passed', 'pass', 'ok', 'true', 'success', 'completed', 'green'].includes(norm))
+        return { verified: true, verification: '' };
+      if (['failed', 'fail', 'false', 'error', 'rejected', 'red'].includes(norm))
+        return { verified: false, verification: '' };
+      if (text) return { verified: null, verification: text };
+    }
+    return null;
+  }
+
+  function stopReasonLabel(code) {
+    const raw = detailOf(code);
+    if (!raw) return '';
+    try {
+      if (typeof stopReasonKey === 'function') {
+        const key = stopReasonKey(raw);
+        const label = translate(key, key);
+        if (label && label !== raw) return label;
+      }
+    } catch {
+      // Older bundles may not expose stop reason helpers.
+    }
+    return raw;
   }
 
   // Parse a compact exploration progress task. Only action metadata is kept,
@@ -371,10 +508,17 @@
         agent = leadFallback;
       }
       const turn = numberOf(raw.turn);
-      // Merge and conflict steps repeat the lead agent, so the phase step's
+      const repairRound = phase === 'repair' ? repairRoundOf(raw) : null;
+      // Merge, conflict and repair steps repeat an agent, so the phase step's
       // unique turn is part of the grouping key. Older read-only records keep
       // one entry per phase and agent because their turns stay constant.
-      const key = phase + '|' + agent + '|' + (turn === null ? '' : String(turn));
+      const key =
+        phase +
+        '|' +
+        agent +
+        '|' +
+        (turn === null ? '' : String(turn)) +
+        (phase === 'repair' && turn === null && repairRound !== null ? '|' + repairRound : '');
       let entry = byKey.get(key);
       if (!entry) {
         entry = {
@@ -387,7 +531,16 @@
           taskSummary: '',
           worktree: '',
           file: '',
+          files: [],
           turn: null,
+          round: null,
+          reason: '',
+          reasonLabel: '',
+          failure: '',
+          verified: null,
+          verification: '',
+          stopReason: '',
+          stage: '',
           error: '',
           queuedAtMs: null,
           startedAtMs: null,
@@ -410,11 +563,36 @@
       if (task) entry.task = task;
       const worktree = detailOf(raw.worktree);
       if (worktree) entry.worktree = worktree;
+      const fileList = Array.isArray(raw.files)
+        ? raw.files.map(detailOf).filter(Boolean)
+        : detailOf(raw.file)
+          ? [detailOf(raw.file)]
+          : [];
+      if (fileList.length) entry.files = fileList;
       const rawFiles = Array.isArray(raw.files)
         ? raw.files.map(detailOf).filter(Boolean).join(', ')
         : '';
       const file = detailOf(raw.file) || rawFiles;
       if (file) entry.file = file;
+      if (phase === 'repair') {
+        if (repairRound !== null) entry.round = repairRound;
+        const reason = repairReasonOf(raw);
+        if (reason) {
+          entry.reason = reason;
+          entry.reasonLabel = repairReasonLabel(reason);
+        }
+        const failure = repairFailureOf(raw);
+        if (failure) entry.failure = failure;
+        const stopReason = detailOf(raw.stop_reason ?? raw.stopReason ?? '');
+        if (stopReason) entry.stopReason = stopReason;
+        const stage = detailOf(raw.stage ?? raw.kind ?? raw.step ?? '');
+        if (stage) entry.stage = stage;
+        const recheck = recheckMetaOf(raw);
+        if (recheck) {
+          if (recheck.verified !== null) entry.verified = recheck.verified;
+          if (recheck.verification) entry.verification = recheck.verification;
+        }
+      }
       if (turn !== null && entry.turn === null) entry.turn = turn;
       if (detailOf(raw.error)) entry.error = detailOf(raw.error);
       if (state === 'queued') {
@@ -603,11 +781,20 @@
     const merges = entries.filter((entry) => entry.phase === 'merge').sort(byTurnThenOrder);
     const conflicts = entries.filter((entry) => entry.phase === 'conflict').sort(byTurnThenOrder);
     const syntheses = entries.filter((entry) => entry.phase === 'synthesis').sort(byTurnThenOrder);
+    const repairs = entries
+      .filter((entry) => entry.phase === 'repair')
+      .sort(
+        (left, right) =>
+          (left.round === null ? Number.MAX_SAFE_INTEGER : left.round) -
+            (right.round === null ? Number.MAX_SAFE_INTEGER : right.round) ||
+          byTurnThenOrder(left, right),
+      );
     const plan = plans[0] || null;
     const synthesis = syntheses[0] || null;
     // Ordered automatic merges follow the worker fan-out, lead conflict
-    // resolution runs after the merges, and synthesis closes the run.
-    const ordered = [...plans, ...workers, ...merges, ...conflicts, ...syntheses];
+    // resolution runs after the merges, synthesis summarizes the first pass,
+    // and bounded repair rounds follow failed verification.
+    const ordered = [...plans, ...workers, ...merges, ...conflicts, ...syntheses, ...repairs];
     const overlap = computeOverlap(workers, now);
     const counts = {
       total: ordered.length,
@@ -628,6 +815,9 @@
     if (recordError && !errors.some((item) => item.text === recordError)) {
       errors.push({ agent: '', name: '', text: recordError });
     }
+    const budgetStop = detailOf(record.budget?.stop_reason);
+    const eventStop = [...repairs].reverse().find((entry) => entry.stopReason)?.stopReason || '';
+    const stopReason = budgetStop || eventStop;
     return {
       isParallel: true,
       recordId: detailOf(record.id),
@@ -643,7 +833,10 @@
       workers,
       merges,
       conflicts,
+      repairs,
       synthesis,
+      stopReason,
+      stopReasonLabel: stopReasonLabel(stopReason),
       explorations,
       entries: ordered,
       timeline: { startMs: timelineStart, endMs: timelineEnd, spanMs },
@@ -757,6 +950,7 @@
       workers: typeof t === 'function' ? t('Workers') || 'Workers' : 'Workers',
       merges: typeof t === 'function' ? t('Merges') || 'Merges' : 'Merges',
       conflicts: typeof t === 'function' ? t('Conflicts') || 'Conflicts' : 'Conflicts',
+      repairs: typeof t === 'function' ? t('Repairs') || 'Repairs' : 'Repairs',
       exploration: typeof t === 'function' ? t('Exploration') || 'Exploration' : 'Exploration',
       exploreHistory:
         typeof t === 'function'
@@ -826,6 +1020,11 @@
       const key = conflictCount === 1 ? '{n} conflict' : '{n} conflicts';
       stats.push(formatLabel(key, { n: conflictCount }, key));
     }
+    const repairCount = model.repairs.length;
+    if (repairCount) {
+      const key = repairCount === 1 ? '{n} repair' : '{n} repairs';
+      stats.push(formatLabel(key, { n: repairCount }, key));
+    }
     return stats;
   }
 
@@ -838,6 +1037,13 @@
       if (entry.taskSummary) return entry.taskSummary;
       const base = entry.file || entry.task || entry.name || entry.id;
       return base.length > 28 ? base.slice(0, 27) + '…' : base;
+    }
+    if (entry.phase === 'repair') {
+      const round =
+        entry.round !== null
+          ? ' · ' + formatLabel('Round {n}', { n: entry.round }, 'Round {n}')
+          : '';
+      return (entry.name || entry.id) + round;
     }
     return entry.name || entry.id;
   }
@@ -935,6 +1141,22 @@
     if (entry.phase === 'merge' || entry.phase === 'conflict') {
       if (entry.taskSummary || entry.task) parts.push(entry.taskSummary || entry.task);
     }
+    if (entry.phase === 'repair') {
+      if (entry.round !== null)
+        parts.push(formatLabel('Round {n}', { n: entry.round }, 'Round {n}'));
+      if (entry.reasonLabel || entry.reason) parts.push(entry.reasonLabel || entry.reason);
+      if (entry.verified === true) parts.push(translate('Recheck passed', 'Recheck passed'));
+      else if (entry.verified === false) parts.push(translate('Recheck failed', 'Recheck failed'));
+      if (entry.failure) parts.push(translate('Failure', 'Failure') + ': ' + entry.failure);
+      if (entry.stopReason)
+        parts.push(
+          formatLabel(
+            'Stop reason: {reason}',
+            { reason: stopReasonLabel(entry.stopReason) },
+            'Stop reason: {reason}',
+          ),
+        );
+    }
     if (entry.elapsed) parts.push(entry.elapsed);
     const overlapLabel = overlapBadgeText(entry);
     if (overlapLabel) parts.push(overlapLabel);
@@ -975,6 +1197,34 @@
       const file = el('span', 'parallelFile', entry.file, top);
       file.title = entry.file;
     }
+    if (entry.phase === 'repair') {
+      if (entry.round !== null) {
+        const round = el(
+          'span',
+          'parallelRound',
+          formatLabel('Round {n}', { n: entry.round }, 'Round {n}'),
+          top,
+        );
+        round.title = formatLabel('Round {n}', { n: entry.round }, 'Round {n}');
+      }
+      if (entry.reasonLabel || entry.reason) {
+        const reason = el('span', 'parallelReason', entry.reasonLabel || entry.reason, top);
+        reason.title = translate('Selection reason', 'Selection reason') + ': ' + entry.reason;
+      }
+      if (entry.verified === true) {
+        const recheck = el('span', 'parallelRecheck', translate('Recheck passed', 'Recheck passed'), top);
+        recheck.dataset.verified = 'true';
+      } else if (entry.verified === false) {
+        const recheck = el(
+          'span',
+          'parallelRecheck',
+          translate('Recheck failed', 'Recheck failed'),
+          top,
+        );
+        recheck.dataset.verified = 'false';
+      }
+      if (entry.stage) el('span', 'parallelRepairStage', entry.stage, top);
+    }
     const state = el('span', 'parallelState', '', top);
     state.dataset.state = entry.state;
     el('i', 'parallelStateDot', '', state);
@@ -1001,6 +1251,34 @@
     bar.style.width = entry.widthPct.toFixed(2) + '%';
     bar.title = laneTitle(entry);
     const detail = el('div', 'parallelDetail', '', details);
+    if (entry.phase === 'repair') {
+      if (entry.failure) {
+        const failure = el(
+          'div',
+          'parallelFailure',
+          translate('Failure', 'Failure') + ': ' + entry.failure,
+          detail,
+        );
+        failure.title = entry.failure;
+      }
+      if (entry.verification) {
+        const verification = el('div', 'parallelVerification', entry.verification, detail);
+        verification.title = entry.verification;
+      }
+      if (entry.stopReason) {
+        const stop = el(
+          'div',
+          'parallelStopReason',
+          formatLabel(
+            'Stop reason: {reason}',
+            { reason: stopReasonLabel(entry.stopReason) },
+            'Stop reason: {reason}',
+          ),
+          detail,
+        );
+        stop.title = entry.stopReason;
+      }
+    }
     if (entry.error && entry.error !== entry.detail) {
       const error = el('div', 'parallelError', entry.error, detail);
       error.title = entry.error;
@@ -1046,6 +1324,19 @@
       elapsed.dataset.parallelElapsed = 'true';
       elapsed.title = labels.elapsed + ': ' + model.elapsed;
     }
+    if (model.stopReason) {
+      const stop = el(
+        'span',
+        'parallelStopReason',
+        formatLabel(
+          'Stop reason: {reason}',
+          { reason: model.stopReasonLabel || model.stopReason },
+          'Stop reason: {reason}',
+        ),
+        sub,
+      );
+      stop.title = model.stopReason;
+    }
     const stats = el('div', 'parallelStats', '', head);
     for (const item of summaryStats(model)) el('span', 'parallelStat', item, stats);
   }
@@ -1086,6 +1377,11 @@
       for (const conflict of model.conflicts) conflicts.append(buildLaneRow(conflict, conflicts));
     }
     if (model.synthesis) buildLaneRow(model.synthesis, body);
+    if (model.repairs.length) {
+      const repairs = el('div', 'parallelRepairGroup', '', body);
+      repairs.dataset.phase = 'repair';
+      for (const repair of model.repairs) repairs.append(buildLaneRow(repair, repairs));
+    }
     return fragment;
   }
 
@@ -1136,6 +1432,8 @@
       model.ticking,
       model.elapsedMs,
       model.elapsed,
+      model.stopReason,
+      model.stopReasonLabel,
       model.timeline,
       model.overlap.maxConcurrent,
       model.overlap.overlappingWorkers,
@@ -1153,7 +1451,16 @@
         entry.taskSummary,
         entry.worktree,
         entry.file,
+        entry.files,
         entry.turn,
+        entry.round,
+        entry.reason,
+        entry.reasonLabel,
+        entry.failure,
+        entry.verified,
+        entry.verification,
+        entry.stopReason,
+        entry.stage,
         entry.detail,
         entry.error,
         entry.startedAtMs,
@@ -1418,6 +1725,10 @@
     }
     if ((tail || model.workers.length) && model.synthesis) appendSep('⋈');
     if (model.synthesis) appendChip(model.synthesis);
+    if (model.repairs.length) {
+      if (model.synthesis || tail || model.workers.length || explorations.length) appendSep('↻');
+      appendGroup(model.repairs, 'repair', labels.repairs, 'parallelStripRepairs');
+    }
     if (model.elapsed) {
       const elapsed = el('span', 'parallelStripElapsed', model.elapsed, inner);
       elapsed.dataset.parallelStripElapsed = '';
@@ -1456,9 +1767,19 @@
     }
   }
 
+  // Delivery reports reuse the same repair derivation from stored events.
+  function parallelRepairEntries(record) {
+    if (!record || typeof record !== 'object') return [];
+    const source = Array.isArray(record.events) ? record : null;
+    if (!source) return [];
+    const model = buildParallelTrace({ record: source, now: Date.now() });
+    return model ? model.repairs : [];
+  }
+
   if (typeof globalThis !== 'undefined') {
     globalThis.parallelTraceIsParallel = isParallelRecord;
     globalThis.buildParallelTrace = buildParallelTrace;
+    globalThis.parallelTraceRepairEntries = parallelRepairEntries;
     globalThis.parallelTraceMount = parallelTraceMount;
     globalThis.parallelTraceSync = parallelTraceSync;
     globalThis.parallelTraceRender = parallelTraceRender;
@@ -1469,6 +1790,7 @@
     module.exports = {
       buildParallelTrace,
       parallelTraceIsParallel: isParallelRecord,
+      parallelTraceRepairEntries: parallelRepairEntries,
       parallelTraceFormatDuration: formatDuration,
       parallelTraceMount,
       parallelTraceSync,

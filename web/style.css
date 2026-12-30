@@ -757,3 +757,45 @@ body.fold #rail {
   color: var(--muted);
   font-size: 11px;
 }
+.recoveries {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0;
+}
+.recoveryTitle {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.recovery {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.recoveryText {
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.recoveryPicker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.recoveryRetry,
+.recoverySubmit {
+  justify-self: start;
+}
+.recoveryRetry:disabled,
+.recoverySubmit:disabled,
+.recoveryProfile:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
