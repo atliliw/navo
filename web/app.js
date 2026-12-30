@@ -112,6 +112,7 @@ async function api(path, body, method) {
   if (!r.ok) {
     const error = Error(t(data.error || r.statusText));
     error.status = r.status;
+    error.data = data;
     throw error;
   }
   return data;
@@ -234,6 +235,7 @@ function translate() {
 // Navigation and submission advance this token before waiting on the server.
 // An earlier poll or open must never replace a newer selection or its draft.
 let epoch = 0;
+let steerNoticeState = null;
 const drafts = new Map();
 // The queued response has no events yet and SessionRecord does not persist
 // parallel_ids. Remember submitted workers by record id until history is
@@ -466,6 +468,9 @@ async function openSession(requested, { record = null, background = false, folde
     if (id) sessionStorage.setItem('navo.thread', conversation(id)[0]?.id || id);
     else sessionStorage.removeItem('navo.thread');
     saveDraft();
+    // Any navigation dismisses the transient steering notice; subsequent
+    // renders show persisted steer events from the selected run instead.
+    steerNoticeState = null;
     selected = id;
     current = next;
     liveParent = null;
@@ -682,10 +687,95 @@ function submit() {
   return submitRun();
 }
 
+function showSteerNotice(id, status, data = {}, baseline = null) {
+  // A stale request must never publish its state over the visible run.
+  if (current?.id !== id) return;
+  steerNoticeState = { id, status, data, baseline };
+  const box = el('steerNotice');
+  if (!box) return;
+  box.hidden = false;
+  box.className = 'steerNotice ' + status;
+  box.textContent =
+    typeof steerStatusText === 'function'
+      ? steerStatusText(status, data)
+      : status === 'sending'
+        ? t('Sending to Navo…')
+        : status === 'delivered'
+          ? t('Delivered to the running turn')
+          : status === 'rejected'
+            ? t('Rejected by the Codex runner')
+            : status === 'unknown'
+              ? t('Delivery unknown · the runner did not confirm')
+              : t('Accepted by Navo · waiting for runner confirmation');
+}
+
+async function steerRun(record, text) {
+  const ticket = ++epoch;
+  const runId = record.id;
+  // Remember the submitted draft and how many events were already visible so
+  // a late response only clears this exact draft and ignores older outcomes.
+  const sent = {
+    key: draftKey(),
+    text: task.value,
+    references: references.map((ref) => ({ id: ref.id, part: ref.part })),
+  };
+  const baseline = Array.isArray(record.events) ? record.events.length : 0;
+  busy = true;
+  render();
+  // The host has not acknowledged the POST yet; wait for its response or a
+  // persisted steer event before reporting acceptance or runner confirmation.
+  showSteerNotice(runId, 'sending', {}, baseline);
+  try {
+    const result = await api('sessions/' + runId + '/steer', { text });
+    // Navigation or another epoch makes this response stale for the composer.
+    if (ticket !== epoch || current?.id !== runId) return;
+    const status = result && typeof result.status === 'string' ? result.status : 'unknown';
+    const sameDraft =
+      draftKey() === sent.key &&
+      task.value === sent.text &&
+      references.length === sent.references.length &&
+      references.every(
+        (ref, index) =>
+          ref &&
+          ref.id === sent.references[index].id &&
+          ref.part === sent.references[index].part,
+      );
+    if ((status === 'delivered' || status === 'unknown') && sameDraft) {
+      task.value = '';
+      references = [];
+      renderReferences();
+      if (typeof resetApiFiles === 'function') resetApiFiles();
+      if (typeof renderPlan === 'function') renderPlan();
+    }
+    showSteerNotice(runId, status, result || {});
+    if (status === 'delivered') warn(t('Codex confirmed delivery to the running turn.'));
+    else if (status === 'unknown')
+      warn(t('Navo could not confirm whether the running turn received the instruction.'));
+  } catch (e) {
+    // Ignore failures that arrived after the user navigated away.
+    if (ticket === epoch && current?.id === runId) {
+      showSteerNotice(runId, 'rejected', { error: e.message });
+      warn(e);
+    }
+  } finally {
+    busy = false;
+    render();
+  }
+}
+
 async function submitRun(checkSuite = null, parent = null, options = {}) {
   if (busy || !config) return;
   const text = checkSuite ? runners[checkSuite] : task.value.trim();
   if (!text) {
+    task.focus();
+    return;
+  }
+  if (!checkSuite && active(current)) {
+    if (current.steerable === true) {
+      await steerRun(current, text);
+      return;
+    }
+    warn(t('This run cannot accept mid-turn instructions'));
     task.focus();
     return;
   }

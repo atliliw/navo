@@ -142,6 +142,10 @@ pub struct SessionRecord {
     /// Client idempotency key for a confirmed handoff, persisted with the child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Whether this session was created with the opt-in Codex app-server
+    /// single-agent chat runner and can accept same-turn steering while active.
+    #[serde(default)]
+    pub steerable: bool,
 }
 
 fn default_lead_agent() -> String {
@@ -171,6 +175,9 @@ pub struct SessionSummary {
     pub candidate_id: String,
     /// Session id.
     pub id: String,
+    /// Whether the active turn can accept same-turn steering.
+    #[serde(default)]
+    pub steerable: bool,
     /// Original task.
     pub task: String,
     /// Current status.
@@ -271,6 +278,8 @@ pub struct SessionStore {
     lane: tokio::sync::Semaphore,
     stops: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     budgets: Mutex<HashMap<String, Arc<Budget>>>,
+    /// Active Codex app-server turn handles keyed by session id.
+    steers: Mutex<HashMap<String, crate::codex::SteerHandle>>,
     handoffs: Mutex<handoffs::HandoffStore>,
     sessions: Mutex<History>,
 }
@@ -327,6 +336,7 @@ impl SessionStore {
             lane: tokio::sync::Semaphore::new(1),
             stops: Mutex::new(HashMap::new()),
             budgets: Mutex::new(HashMap::new()),
+            steers: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(handoffs::HandoffStore::default()),
             sessions: Mutex::new(History::restore(sessions)),
         })
@@ -470,6 +480,7 @@ impl SessionStore {
                     }),
                     workspace: record.workspace.clone(),
                     id: record.id.clone(),
+                    steerable: record.steerable,
                     task: record.task.clone(),
                     status: record.status.clone(),
                     created_at_ms: record.created_at_ms,
@@ -965,6 +976,7 @@ pub fn build_router(mut state: DesktopState) -> Router {
             get(project_policy::get).put(project_policy::put),
         )
         .route("/api/sessions/{id}/cancel", post(cancel_session))
+        .route("/api/sessions/{id}/steer", post(steer_session))
         .route("/api/sessions/{id}/changes", get(workspaces::changes))
         .route("/api/sessions/{id}/apply", post(workspaces::apply))
         .route("/api/sessions/{id}/undo", post(workspaces::undo))
@@ -995,8 +1007,160 @@ async fn cancel_session(
         .unwrap()
         .remove(&id)
         .ok_or_else(|| ApiError(StatusCode::CONFLICT, "Task is no longer active".into()))?;
+    // Close the steering handle immediately so a concurrent steer cannot bind
+    // to a turn that is already being cancelled.
+    if let Some(handle) = state
+        .sessions
+        .steers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+    {
+        handle.close();
+    }
     let _ = tx.send(());
     Ok(StatusCode::ACCEPTED)
+}
+
+/// Request body for a same-turn steering instruction. `task` and `message`
+/// are compatibility aliases for clients that reuse another payload name.
+#[derive(Debug, Deserialize)]
+struct SteerBody {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+async fn steer_session(
+    State(state): State<DesktopState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<SteerBody>,
+) -> Result<Response, ApiError> {
+    let raw = body.text.or(body.task).or(body.message);
+    let text = raw.unwrap_or_default().trim().to_string();
+    if text.is_empty() {
+        return Err(ApiError::bad_request("Steering message must not be empty"));
+    }
+    if text.chars().count() > MAX_SESSION_TASK_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "Steering message exceeds {MAX_SESSION_TASK_CHARS} characters"
+        )));
+    }
+    let session = state
+        .sessions
+        .get(&id)
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    let handle = state
+        .sessions
+        .steers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned();
+    let Some(handle) = handle else {
+        if matches!(
+            session.status,
+            SessionStatus::Running | SessionStatus::Queued
+        ) {
+            return Err(ApiError::conflict(
+                "This active run does not support same-turn steering",
+            ));
+        }
+        return Err(ApiError::conflict("Session is not running"));
+    };
+    let (thread_id, turn_id) = handle
+        .wait_binding(crate::codex::STEER_BINDING_TIMEOUT)
+        .await
+        .map_err(ApiError::conflict)?;
+    state.sessions.apply_event(
+        &id,
+        CollaborationEvent::Steer {
+            text: text.clone(),
+            status: "accepted".into(),
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            error: None,
+        },
+    );
+    let outcome = handle.steer(text.clone()).await;
+    match outcome {
+        crate::codex::SteerOutcome::Delivered {
+            turn_id: delivered_turn,
+        } => {
+            state.sessions.apply_event(
+                &id,
+                CollaborationEvent::Steer {
+                    text,
+                    status: "delivered".into(),
+                    thread_id: thread_id.clone(),
+                    turn_id: delivered_turn.clone(),
+                    error: None,
+                },
+            );
+            Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "status": "delivered",
+                    "accepted": true,
+                    "confirmed": true,
+                    "thread_id": thread_id,
+                    "turn_id": delivered_turn,
+                })),
+            )
+                .into_response())
+        }
+        crate::codex::SteerOutcome::Unknown { reason } => {
+            state.sessions.apply_event(
+                &id,
+                CollaborationEvent::Steer {
+                    text,
+                    status: "unknown".into(),
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    error: Some(reason.clone()),
+                },
+            );
+            Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "status": "unknown",
+                    "accepted": true,
+                    "confirmed": false,
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                    "message": reason,
+                })),
+            )
+                .into_response())
+        }
+        crate::codex::SteerOutcome::Rejected { reason } => {
+            state.sessions.apply_event(
+                &id,
+                CollaborationEvent::Steer {
+                    text,
+                    status: "rejected".into(),
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    error: Some(reason.clone()),
+                },
+            );
+            Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": reason,
+                    "status": "rejected",
+                    "accepted": true,
+                    "confirmed": false,
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                })),
+            )
+                .into_response())
+        }
+    }
 }
 
 async fn shutdown(State(state): State<DesktopState>) -> Result<Json<serde_json::Value>, ApiError> {
@@ -1503,6 +1667,15 @@ async fn create_session(
         .as_ref()
         .map_or_else(|| "navo".to_owned(), |a| a.lead.runtime_id().to_owned());
     let peer_review = assignment.as_ref().is_some_and(|a| a.reviewer.is_some());
+    // Opt-in app-server chat is only for a solo Codex chat with no delivery
+    // plan, parallel workers, peer review or isolated candidate. Every other
+    // path keeps the existing runner and rejects same-turn steering.
+    let codex_app_chat = state.hub.codex_app_server
+        && !check_only
+        && plan.is_none()
+        && !parallel_requested
+        && !peer_review
+        && lead_agent == "codex";
     let implementer_id = assignment
         .as_ref()
         .map(|a| a.lead.id.clone())
@@ -1611,6 +1784,7 @@ async fn create_session(
         candidate_id: String::new(),
         implementer_id,
         idempotency_key: None,
+        steerable: codex_app_chat,
     };
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
     let wait_for = state.sessions.append(&mut record, stop)?;
@@ -1726,6 +1900,17 @@ async fn create_session(
                 }
             };
             let _permit = sessions.lane.acquire().await.unwrap();
+            let (steer_handle, mut steer_rx) = if codex_app_chat {
+                let (handle, receiver) = crate::codex::SteerHandle::channel();
+                sessions
+                    .steers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(session_id.clone(), handle.clone());
+                (Some(handle), Some(receiver))
+            } else {
+                (None, None)
+            };
             if let Some(r) = sessions.lock().get_mut(&session_id) {
                 r.status = SessionStatus::Running;
             }
@@ -1900,6 +2085,30 @@ async fn create_session(
                         sink,
                     ))
                     .await
+                } else if codex_app_chat {
+                    let (program, app_args) = execution_hub.codex_app_server_command();
+                    let config = crate::config::AgentCliConfig {
+                        program,
+                        args: execution_hub.codex.args.clone(),
+                    };
+                    let handle = steer_handle
+                        .clone()
+                        .ok_or_else(|| anyhow!("Codex steering handle missing"))?;
+                    let receiver = steer_rx
+                        .take()
+                        .ok_or_else(|| anyhow!("Codex steering receiver missing"))?;
+                    Box::pin(crate::codex::run_chat_turn(crate::codex::ChatTurnRequest {
+                        config,
+                        app_args,
+                        workspace: execution_hub.workspace.clone(),
+                        timeout: execution_hub.turn_timeout,
+                        role: execution_hub.roles.get("codex").cloned(),
+                        prompt: prompt.clone(),
+                        observer: sink.clone(),
+                        steer: handle,
+                        steer_rx: receiver,
+                    }))
+                    .await
                 } else {
                     Box::pin(run_task_observed(&execution_hub, &prompt, sink))
                         .await
@@ -1951,6 +2160,14 @@ async fn create_session(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session_id);
+        if let Some(handle) = sessions
+            .steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id)
+        {
+            handle.close();
+        }
         let report = if report_budget {
             active_budget.as_ref().map(|budget| budget.report())
         } else {

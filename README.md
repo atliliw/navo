@@ -160,6 +160,8 @@ codex exec --json --skip-git-repo-check --sandbox workspace-write --color never 
 
 Override programs with `--claude-bin` or `--codex-bin`. Repeat `--claude-arg` or `--codex-arg` to replace the corresponding argument list.
 
+For solo Codex chat, opt in to the local Codex app-server stdio runner with `--codex-app-server` or `NAVO_CODEX_APP_SERVER=1`. It starts `codex app-server` with `approvalPolicy: "never"` and `sandbox: "workspace-write"`, binds the running turn to its `threadId` and `turnId`, and sends `POST /api/sessions/{id}/steer` messages through `turn/steer` with the expected turn id. The session records `accepted` before waiting for the runner's `delivered`, `rejected` or `unknown` confirmation. Active runs that do not support steering reject follow-ups instead of queueing a second run; completed chat follow-ups still start a new turn. Peer review, verification and parallel tasks keep the existing runners and timeout/cancellation behavior.
+
 ## Optional A2A service
 
 Start the A2A 1.0.1 JSON-RPC service and submit a task from another terminal.

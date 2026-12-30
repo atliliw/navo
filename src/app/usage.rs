@@ -122,6 +122,7 @@ mod tests {
             candidate_id: "candidate".into(),
             implementer_id: "lead".into(),
             idempotency_key: None,
+            steerable: false,
         }
     }
 

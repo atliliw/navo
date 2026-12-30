@@ -99,6 +99,17 @@ impl AgentCliConfig {
     }
 }
 
+/// Treat a small set of conventional truthy environment values as enabled.
+fn env_enabled(name: &str) -> bool {
+    let Some(value) = std::env::var_os(name) else {
+        return false;
+    };
+    matches!(
+        value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
 /// Top-level hub configuration.
 #[derive(Debug, Clone)]
 pub struct HubConfig {
@@ -139,6 +150,15 @@ pub struct HubConfig {
     pub project_scope: bool,
     /// Pinned connection revisions validated for this run, keyed by connection id.
     pub connection_revisions: HashMap<String, u64>,
+    /// Opt in to the Codex app-server stdio runner for single-agent Codex chat.
+    ///
+    /// The legacy `codex exec` path stays the default for peer review,
+    /// verification, diagnosis and parallel runs.
+    pub codex_app_server: bool,
+    /// Executable used for `codex app-server`. When absent, `codex.program` is used.
+    pub codex_app_server_program: Option<String>,
+    /// Arguments passed to the app-server executable. Defaults to `app-server`.
+    pub codex_app_server_args: Vec<String>,
 }
 
 impl HubConfig {
@@ -171,6 +191,23 @@ impl HubConfig {
             api_files: Vec::new(),
             project_scope: false,
             connection_revisions: HashMap::new(),
+            codex_app_server: env_enabled("NAVO_CODEX_APP_SERVER"),
+            codex_app_server_program: None,
+            codex_app_server_args: vec!["app-server".into()],
         }
+    }
+
+    /// Resolve the app-server program and arguments for an opt-in chat turn.
+    pub fn codex_app_server_command(&self) -> (String, Vec<String>) {
+        let program = self
+            .codex_app_server_program
+            .clone()
+            .unwrap_or_else(|| self.codex.program.clone());
+        let args = if self.codex_app_server_args.is_empty() {
+            vec!["app-server".into()]
+        } else {
+            self.codex_app_server_args.clone()
+        };
+        (program, args)
     }
 }

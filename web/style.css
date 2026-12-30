@@ -711,3 +711,49 @@ body.fold #rail {
     transition: none !important;
   }
 }
+.steerNotice {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.steerNotice.delivered,
+.steerStatus.delivered {
+  color: #8fe3b0;
+}
+.steerNotice.rejected,
+.steerStatus.rejected {
+  color: #ff9a9a;
+}
+.steerNotice.unknown,
+.steerStatus.unknown {
+  color: #ffd38a;
+}
+.steerEvents {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0;
+}
+.steerEvent {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.steerText {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.steerStatuses {
+  margin-top: 4px;
+  display: grid;
+  gap: 2px;
+}
+.steerStatus {
+  color: var(--muted);
+  font-size: 11px;
+}

@@ -2162,15 +2162,26 @@ test('parallel coding submit and follow-up send the shared budget and keep it', 
   assert.match(getNode('parallelBudgetSummary').textContent, /Reported tokens: 25000/);
   assert.equal(sandbox.isParallelCodingActive(), true);
 
-  // Follow-up retains and resends the same budget.
+  // An active run that cannot be steered rejects the message without posting
+  // a second session and keeps the user's draft in the composer.
   getNode('task').value = 'Now update the tests.';
   setFetchRecord(record('parallel-budget-2'));
+  await workbench.submitRun();
+  assert.equal(sessionPosts().length, 1);
+  assert.equal(calls.confirmMessages.length, 1);
+  assert.equal(getNode('task').value, 'Now update the tests.');
+  assert.match(getNode('toast').textContent, /cannot accept mid-turn instructions/);
+
+  // Once the earlier run completes, an ordinary follow-up retains and
+  // resends the same budget.
+  workbench.setState({ current: { ...record('parallel-budget-1'), status: 'completed' } });
   await workbench.submitRun();
   assert.equal(sessionPosts().length, 2);
   assert.deepEqual(JSON.parse(sessionPosts()[1].init.body).limits, first.limits);
   assert.equal(getNode('parallelBudgetCalls').value, '12');
 
   // Empty fields mean unset: no limits object is sent and the summary says so.
+  workbench.setState({ current: { ...record('parallel-budget-2'), status: 'completed' } });
   for (const id of ['parallelBudgetSeconds', 'parallelBudgetCalls', 'parallelBudgetTokens']) {
     getNode(id).value = '';
     getNode(id).dispatchEvent({ type: 'input' });
@@ -2185,6 +2196,7 @@ test('parallel coding submit and follow-up send the shared budget and keep it', 
   assert.equal(getNode('parallelBudgetSummary').textContent, 'No limits set');
 
   // Invalid values block the request before anything is sent.
+  workbench.setState({ current: { ...record('parallel-budget-3'), status: 'completed' } });
   getNode('parallelBudgetCalls').value = '0';
   getNode('parallelBudgetCalls').dispatchEvent({ type: 'input' });
   getNode('task').value = 'Bad budget.';

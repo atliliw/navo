@@ -564,6 +564,7 @@ mod tests {
             candidate_id: String::new(),
             implementer_id: "claude".into(),
             idempotency_key: None,
+            steerable: false,
         }
     }
 

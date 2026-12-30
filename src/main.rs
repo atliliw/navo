@@ -72,6 +72,15 @@ struct AgentOverrides {
     /// Use deterministic mock agents (no model calls; for demos/tests).
     #[arg(long)]
     mock: bool,
+    /// Opt in to the Codex app-server stdio runner for single-agent Codex chat.
+    #[arg(long)]
+    codex_app_server: bool,
+    /// Optional executable override for the Codex app-server runner.
+    #[arg(long)]
+    codex_app_server_program: Option<String>,
+    /// Replace the Codex app-server argument list (repeatable).
+    #[arg(long = "codex-app-server-arg", num_args = 1)]
+    codex_app_server_arg: Vec<String>,
 }
 
 #[derive(Parser)]
@@ -181,6 +190,15 @@ fn build_hub(overrides: AgentOverrides) -> Result<HubConfig> {
     config.peer_review = !overrides.no_peer_review;
     config.max_rounds = overrides.max_rounds.max(1);
     config.turn_timeout = Duration::from_secs(overrides.turn_timeout_secs.max(1));
+    if overrides.codex_app_server {
+        config.codex_app_server = true;
+    }
+    if let Some(program) = overrides.codex_app_server_program {
+        config.codex_app_server_program = Some(program);
+    }
+    if !overrides.codex_app_server_arg.is_empty() {
+        config.codex_app_server_args = overrides.codex_app_server_arg;
+    }
     if overrides.mock {
         let exe = std::env::current_exe()
             .context("cannot resolve current executable for --mock")?

@@ -86,6 +86,18 @@ pub enum CollaborationEvent {
         at_ms: u64,
         turn: usize,
     },
+    /// Status of one same-turn steering instruction accepted for an active
+    /// Codex app-server turn. `status` is `accepted`, `delivered`, `rejected`
+    /// or `unknown`; `delivered` requires runner confirmation for the same
+    /// `thread_id` and `turn_id`.
+    Steer {
+        text: String,
+        status: String,
+        thread_id: String,
+        turn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// Run completed with a final answer.
     Finished {
         /// Final answer text.

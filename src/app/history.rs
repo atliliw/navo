@@ -126,8 +126,8 @@ impl History {
     }
 
     /// Resolve even a stale selection to the latest turn in constant time.
-    /// The caller waits only for an unfinished predecessor. An explicit retry
-    /// after a failure is allowed to proceed immediately.
+    /// An active predecessor rejects the new turn instead of queueing it; an
+    /// explicit retry after a failure is allowed to proceed immediately.
     ///
     /// Handoff children (records with an explicit purpose) are stricter: their
     /// preview is bound to one exact parent, so a stale parent must be rejected
@@ -138,7 +138,9 @@ impl History {
         &mut self,
         record: &mut SessionRecord,
     ) -> Result<Option<String>, ApiError> {
-        let mut wait_for = None;
+        // Active runs no longer queue follow-up sessions. A steerable Codex
+        // turn receives same-turn instructions through /steer instead; every
+        // other active run rejects the follow-up until it finishes.
         let thread = if let Some(id) = &record.parent_id {
             let thread = *self
                 .thread_of
@@ -159,7 +161,9 @@ impl History {
                 latest.status,
                 SessionStatus::Running | SessionStatus::Queued
             ) {
-                wait_for = Some(latest.id.clone());
+                return Err(ApiError::conflict(
+                    "Previous task is still running. Wait for it to finish, stop it, or steer the running Codex turn when supported.",
+                ));
             }
             thread
         } else {
@@ -167,7 +171,7 @@ impl History {
         };
         self.link(record, thread);
         self.records.insert(record.id.clone(), record.clone());
-        Ok(wait_for)
+        Ok(None)
     }
 
     /// A normal chat turn or a change of agent does not reset the criteria.
@@ -393,6 +397,23 @@ mod tests {
         let mut follow_up = turn("follow-up", Some("repair"), "ws");
         history.append(&mut follow_up).unwrap();
         assert_eq!(follow_up.parent_id.as_deref(), Some("repair"));
+    }
+
+    #[test]
+    fn active_parent_rejects_follow_up_without_changing_thread() {
+        let mut history = History::default();
+        history.append(&mut turn("first", None, "ws")).unwrap();
+        let mut running = turn("running", Some("first"), "ws");
+        running.status = SessionStatus::Running;
+        history.append(&mut running).unwrap();
+        let mut rejected = turn("rejected", Some("running"), "ws");
+        let error = history.append(&mut rejected).unwrap_err();
+        assert_eq!(error.0, axum::http::StatusCode::CONFLICT);
+        assert!(history.get("rejected").is_none());
+        assert_eq!(
+            history.get("running").unwrap().status,
+            SessionStatus::Running
+        );
     }
 
     #[test]

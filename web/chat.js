@@ -42,8 +42,67 @@ function renderLive(parent, text) {
   }
   flush();
 }
+const STEER_STATUS_LABELS = {
+  sending: 'Sending',
+  accepted: 'Accepted',
+  delivered: 'Delivered',
+  rejected: 'Rejected',
+  unknown: 'Unknown',
+};
+function steerStatusText(status, data) {
+  if (status === 'sending') return t('Sending to Navo…');
+  if (status === 'accepted') return t('Accepted by Navo · waiting for runner confirmation');
+  if (status === 'delivered') return t('Delivered to the running turn');
+  if (status === 'rejected')
+    return data && data.error ? 'Rejected · ' + data.error : t('Rejected by the Codex runner');
+  if (status === 'unknown') return t('Delivery unknown · the runner did not confirm');
+  return t('Unknown');
+}
+
+function syncSteerNotice(r, running) {
+  const notice = el('steerNotice');
+  if (!notice) return;
+  if (!running) {
+    notice.hidden = true;
+    return;
+  }
+  const state =
+    typeof steerNoticeState !== 'undefined' && steerNoticeState?.id === r.id
+      ? steerNoticeState
+      : null;
+  const events = Array.isArray(r.events) ? r.events : [];
+  // While a new steer is sending, ignore steer events that existed before the
+  // request so an older outcome cannot replace the sending state.
+  const baseline = state?.status === 'sending' ? state.baseline : null;
+  let latest = null;
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (!event || event.type !== 'steer') continue;
+    if (baseline !== null && baseline !== undefined && index < baseline) break;
+    latest = event;
+    break;
+  }
+  const eventConfirmed = latest && latest.status !== 'accepted';
+  const stateConfirmed =
+    state && state.status !== 'accepted' && state.status !== 'sending';
+  if (latest && (eventConfirmed || !stateConfirmed)) {
+    notice.hidden = false;
+    notice.className = 'steerNotice ' + latest.status;
+    notice.textContent = steerStatusText(latest.status, { error: latest.error });
+    return;
+  }
+  if (state) {
+    notice.hidden = false;
+    notice.className = 'steerNotice ' + state.status;
+    notice.textContent = steerStatusText(state.status, state.data);
+    return;
+  }
+  notice.hidden = true;
+}
+
 function updateComposer(r, turns) {
   const running = active(r),
+    steerable = running && r?.steerable === true,
     follow = r && r.workspace === config?.workspace;
   $('main').classList.toggle('active', !!r);
   if (el('hero').hidden !== !!r) el('hero').hidden = !!r;
@@ -54,7 +113,11 @@ function updateComposer(r, turns) {
   el('stop').disabled = busy;
   el('stop').title = t('Stop task');
   el('stop').setAttribute('aria-label', el('stop').title);
-  el('send').title = running ? t('Queue follow-up') : t('Send');
+  el('send').title = running
+    ? steerable
+      ? t('Steer this run')
+      : t('This run cannot accept mid-turn instructions')
+    : t('Send');
   el('send').setAttribute('aria-label', el('send').title);
   const planProblem = typeof planIssue === 'function' ? planIssue() : '';
   el('send').disabled = busy || !config || !!teamIssue() || !!planProblem;
@@ -63,17 +126,48 @@ function updateComposer(r, turns) {
   checkNotice();
   lockSelectors();
   task.placeholder = running
-    ? t('Queue a follow-up…')
+    ? steerable
+      ? t('Add instructions to this running turn…')
+      : t('Wait for this run to finish or stop it')
     : follow
       ? t('Continue this conversation…')
       : t('Describe a task, paste code or an error…');
   el('hint').textContent = running
-    ? t('Enter to queue · Shift + Enter for a new line')
+    ? steerable
+      ? t('Enter to steer · Shift + Enter for a new line')
+      : t('Follow-ups are available after this run finishes')
     : follow
       ? t('Recent context included · Enter to send')
       : t('Enter to send   ·   Shift + Enter for a new line');
+  syncSteerNotice(r, running);
   el('transcript').hidden = !r?.transcript_path;
   if (r?.transcript_path) el('transcript').href = '/api/sessions/' + r.id + '/transcript';
+}
+
+function renderSteerEvents(r, parent) {
+  const entries = [];
+  for (const event of r.events || []) {
+    if (!event || event.type !== 'steer') continue;
+    const last = entries.at(-1);
+    if (last && last.text === event.text) last.events.push(event);
+    else entries.push({ text: event.text, events: [event] });
+  }
+  if (!entries.length) return;
+  const group = node('div', '', 'steerEvents', parent);
+  for (const entry of entries) {
+    const row = node('div', '', 'steerEvent', group);
+    node('div', entry.text, 'steerText', row);
+    const statuses = node('div', '', 'steerStatuses', row);
+    for (const event of entry.events) {
+      const label = t(STEER_STATUS_LABELS[event.status] || 'Unknown');
+      node(
+        'div',
+        label + (event.error ? ' · ' + event.error : ''),
+        'steerStatus ' + event.status,
+        statuses,
+      );
+    }
+  }
 }
 
 function renderHistoryTurn(turn) {
@@ -222,6 +316,7 @@ function renderLatestTurn(r) {
   const roleIcon = roleProfile?.engine || (Object.hasOwn(icons, r.lead_agent) ? r.lead_agent : '');
   node('div', r.task, 'question content', article);
   showSources(r, article);
+  renderSteerEvents(r, article);
   // Parallel runs use a fork/join chart with their own expandable outputs;
   // sequential runs keep the existing compact topology and timeline.
   let runningAgent = null;

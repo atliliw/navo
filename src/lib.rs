@@ -8,6 +8,7 @@
 
 pub mod agent;
 pub mod app;
+pub mod codex;
 pub mod config;
 pub mod connections;
 pub mod delivery;

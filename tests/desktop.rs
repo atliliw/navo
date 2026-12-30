@@ -459,18 +459,35 @@ async fn cancellation_releases_workspace_and_preserves_history() {
     let id = first["id"].as_str().unwrap();
     wait_for_status(&c, &base, id, &["running"]).await;
 
-    // Keep the execution lane occupied while we enqueue both an independent
-    // task and replies to each task. Cancelling one thread must spare the other.
-    let blocked = create(json!({"task":"must not run","parent_id":id,"peer_review":false})).await;
+    // Keep the execution lane occupied while we enqueue an independent task.
+    // Follow-ups to the active unsupported run must reject rather than queue,
+    // and same-turn steering must also reject for a non-steerable run.
+    let blocked = c
+        .post(api.as_str())
+        .json(&json!({"task":"must not run","parent_id":id,"peer_review":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    let steer = c
+        .post(format!("{api}/{id}/steer"))
+        .json(&json!({"text":"change course"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(steer.status(), StatusCode::CONFLICT);
     let next =
         create(json!({"task":"history-marker","lead_agent":"codex","peer_review":false})).await;
     let second = next["id"].as_str().unwrap();
     wait_for_status(&c, &base, second, &["queued"]).await;
-    let follow = create(
-        json!({"task":"followup","parent_id":second,"lead_agent":"codex","peer_review":false}),
-    )
-    .await;
-    wait_for_status(&c, &base, follow["id"].as_str().unwrap(), &["queued"]).await;
+    // A queued parent is active too and rejects follow-ups until it completes.
+    let early = c
+        .post(api.as_str())
+        .json(&json!({"task":"early","parent_id":second,"lead_agent":"codex","peer_review":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(early.status(), StatusCode::CONFLICT);
     assert_eq!(
         c.post(format!("{api}/{id}/cancel"))
             .send()
@@ -481,7 +498,10 @@ async fn cancellation_releases_workspace_and_preserves_history() {
     );
     wait_for_status(&c, &base, id, &["cancelled"]).await;
     wait_for_status(&c, &base, second, &["completed"]).await;
-    wait_for_status(&c, &base, blocked["id"].as_str().unwrap(), &["failed"]).await;
+    let follow = create(
+        json!({"task":"followup","parent_id":second,"lead_agent":"codex","peer_review":false}),
+    )
+    .await;
     let rows: Value = c.get(&api).send().await.unwrap().json().await.unwrap();
     let summary = rows
         .as_array()
@@ -1227,15 +1247,13 @@ async fn restores_sibling_replies_and_serializes_stale_windows() {
             }),
         )
     };
-    // Both windows still display the same old turn. Whichever arrives first
-    // must become the parent of the other, including after a fresh reload.
-    let (a, b) = tokio::join!(send("window-1"), send("window-2"));
-    let (earlier, later) = if a["parent_id"] == "third" {
-        (a, b)
-    } else {
-        (b, a)
-    };
+    // Both windows still display the same old turn. A stale window resolves to
+    // the current tail once the previous follow-up has completed, including
+    // after a fresh reload.
+    let earlier = send("window-1").await;
     assert_eq!(earlier["parent_id"], "third");
+    wait_session(&c, &base, earlier["id"].as_str().unwrap()).await;
+    let later = send("window-2").await;
     assert_eq!(later["parent_id"], earlier["id"]);
     let result = wait_session(&c, &base, later["id"].as_str().unwrap()).await;
     assert_eq!(result["status"], "completed");
@@ -2282,30 +2300,30 @@ async fn concurrent_replies_form_one_persistent_chain() {
     let base = spawn_desktop(&workspace, &data).await;
     let client = Client::new();
     let root = create_session(&client, &base, json!({"task":"root","peer_review":false})).await;
-    let root_id = root["id"].as_str().unwrap();
-    let mut jobs = tokio::task::JoinSet::new();
-    for n in 0..REPLIES {
-        let client = client.clone();
-        let base = base.clone();
-        let body = json!({"task":format!("request {n}"), "parent_id":root_id,"peer_review":false});
-        jobs.spawn(async move { create_session(&client, &base, body).await });
-    }
+    let root_id = root["id"].as_str().unwrap().to_owned();
+    wait_session(&client, &base, &root_id).await;
+    // Completed chat follow-ups continue to form one persistent chain. Active
+    // unsupported parents reject instead of queueing a second run.
+    let mut latest = root_id.clone();
     let mut replies = std::collections::HashMap::new();
-    while let Some(response) = jobs.join_next().await {
-        let row = response.unwrap();
+    for n in 0..REPLIES {
+        let row = create_session(
+            &client,
+            &base,
+            json!({"task":format!("request {n}"), "parent_id":latest,"peer_review":false}),
+        )
+        .await;
         let parent = row["parent_id"].as_str().unwrap().to_owned();
         let child = row["id"].as_str().unwrap().to_owned();
+        assert_eq!(parent, latest);
         assert_eq!(
-            replies.insert(parent, child),
+            replies.insert(parent, child.clone()),
             None,
             "two replies shared a parent"
         );
+        wait_session(&client, &base, &child).await;
+        latest = child;
     }
-    let mut latest = root_id;
-    for _ in 0..REPLIES {
-        latest = replies.get(latest).expect("disconnected conversation");
-    }
-    wait_session(&client, &base, latest).await;
     let stored = SessionStore::load(data.to_path_buf());
     let rows = stored.list();
     assert_eq!(rows.len(), REPLIES + 1);

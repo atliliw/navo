@@ -1511,6 +1511,7 @@ pub(super) async fn confirm(
         candidate_id: stored.candidate_id.clone(),
         implementer_id: stored.implementer_id.clone(),
         idempotency_key: Some(idempotency_key.to_owned()),
+        steerable: false,
     };
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let wait_for = state.sessions.append(&mut record, stop)?;

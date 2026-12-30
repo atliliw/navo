@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 
 function read(...parts) {
   return fs.readFileSync(path.join(__dirname, '..', ...parts), 'utf8');
@@ -393,6 +394,348 @@ test('locale additions keep values ASCII-escaped and keys unique', () => {
     return false;
   });
   assert.deepEqual(duplicates, []);
+});
+
+test('composer wires same-turn Codex steering and shows runner confirmation states', () => {
+  const html = read('web', 'index.html');
+  assert.match(html, /id="steerNotice"/);
+  const app = read('web', 'app.js');
+  const chat = read('web', 'chat.js');
+  assert.match(app, /'\/steer'/);
+  assert.match(app, /active\(current\)/);
+  assert.match(app, /current\.steerable === true/);
+  assert.match(chat, /r\?\.steerable === true/);
+  assert.match(chat, /event\.type !== 'steer'/);
+  for (const key of [
+    'Steer this run',
+    'This run cannot accept mid-turn instructions',
+    'Sending to Navo…',
+    'Accepted by Navo · waiting for runner confirmation',
+    'Delivered to the running turn',
+    'Rejected by the Codex runner',
+    'Delivery unknown · the runner did not confirm',
+    'Sending',
+    'Accepted',
+    'Delivered',
+    'Rejected',
+    'Unknown',
+  ])
+    assert.equal(typeof zhCN[key], 'string', key);
+});
+
+class SteerFakeElement {
+  constructor(id, tag = 'div') {
+    this.id = id;
+    this.tagName = tag.toUpperCase();
+    this.className = '';
+    this.attributes = new Map();
+    this.children = [];
+    this.textContent = '';
+    this.innerHTML = '';
+    this.title = '';
+    this.value = '';
+    this.type = '';
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.readOnly = false;
+    this.onclick = null;
+    this.onchange = null;
+    this.oninput = null;
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+  }
+
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+
+  addEventListener() {}
+
+  append() {}
+
+  appendChild() {}
+
+  replaceChildren() {}
+}
+
+// Load the real app.js and chat.js with a minimal DOM so steering state
+// transitions and stale-response guards exercise production code.
+function createSteerHarness() {
+  const nodes = new Map();
+  const getNode = (id) => {
+    if (!nodes.has(id)) nodes.set(id, new SteerFakeElement(id));
+    return nodes.get(id);
+  };
+  const storage = () => {
+    const values = new Map();
+    return {
+      getItem: (key) => (values.has(key) ? values.get(key) : null),
+      setItem: (key, value) => values.set(key, String(value)),
+      removeItem: (key) => values.delete(key),
+    };
+  };
+  const document = {
+    readyState: 'complete',
+    documentElement: new SteerFakeElement('html', 'html'),
+    body: new SteerFakeElement('body', 'body'),
+    addEventListener() {},
+    createElement: (tag) => new SteerFakeElement('', tag),
+    querySelector: (selector) =>
+      selector === 'article' ? getNode('article') : getNode(selector.replace(/^[.#]/, '')),
+    querySelectorAll: () => [],
+    getElementById: getNode,
+  };
+  const requests = [];
+  const pending = [];
+  const sandbox = {
+    document,
+    console,
+    localStorage: storage(),
+    sessionStorage: storage(),
+    navigator: { language: 'en-US' },
+    innerWidth: 1280,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    zhCN: {},
+    references: [],
+    renderReferences: () => {},
+    checkNotice: () => {},
+    sidebar: () => {},
+    __draftKey: '',
+    draftKey: () => sandbox.__draftKey,
+    fetch: (url, init) => {
+      requests.push({ url, init });
+      let resolve;
+      let reject;
+      const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      pending.push({ promise, resolve, reject });
+      return promise;
+    },
+  };
+  const context = vm.createContext(sandbox);
+  vm.runInContext(read('web', 'app.js'), context, { filename: 'web/app.js' });
+  vm.runInContext(read('web', 'chat.js'), context, { filename: 'web/chat.js' });
+  vm.runInContext(
+    `globalThis.render = () => {};
+     globalThis.__steer = {
+       run: (record, text) => steerRun(record, text),
+       syncNotice: (record, running) => syncSteerNotice(record, running),
+       snapshot: () => ({
+         epoch,
+         busy,
+         selected,
+         currentId: current?.id || '',
+         notice: steerNoticeState,
+         task: task.value,
+         references: references.map((ref) => ({ ...ref })),
+       }),
+       reset: (next) => {
+         current = next.current;
+         selected = next.selected;
+         task.value = next.task;
+         references = next.references;
+         steerNoticeState = null;
+       },
+       setTask: (value) => {
+         task.value = value;
+       },
+       setReferences: (value) => {
+         references = value;
+       },
+       navigate: (next) => {
+         ++epoch;
+         selected = next.id;
+         current = { id: next.id, status: 'running', steerable: true, events: [] };
+         globalThis.__draftKey = next.id;
+         task.value = next.draft;
+         references = next.references;
+         steerNoticeState = null;
+         const box = el('steerNotice');
+         box.hidden = true;
+         box.textContent = '';
+         box.className = 'steerNotice';
+       },
+     };`,
+    context,
+  );
+  const callSteer = (record, text) => sandbox.__steer.run(record, text);
+  return {
+    sandbox,
+    requests,
+    pending,
+    getNode,
+    state: () => sandbox.__steer.snapshot(),
+    setup({ record, task = '', references = [] }) {
+      sandbox.__draftKey = record.id;
+      sandbox.__steer.reset({ current: record, selected: record.id, task, references });
+      const box = getNode('steerNotice');
+      box.hidden = true;
+      box.textContent = '';
+      box.className = 'steerNotice';
+      const toast = getNode('toast');
+      toast.hidden = true;
+      toast.textContent = '';
+    },
+    steer: callSteer,
+    syncNotice: (record, running) => sandbox.__steer.syncNotice(record, running),
+    navigate(next) {
+      sandbox.__draftKey = next.id;
+      sandbox.__steer.navigate(next);
+    },
+    setTask: (value) => sandbox.__steer.setTask(value),
+    setReferences: (value) => sandbox.__steer.setReferences(value),
+  };
+}
+
+function fakeResponse(status, body) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    statusText: status === 200 ? 'OK' : 'Conflict',
+    json: async () => body,
+  };
+}
+
+test('steer stays in sending state until host acknowledgment and clears its draft', async () => {
+  const harness = createSteerHarness();
+  const { getNode, state, steer, pending, requests } = harness;
+  const record = { id: 'run-a', status: 'running', steerable: true, events: [] };
+  harness.setup({ record, task: 'Focus on tests', references: [{ id: 'm1', part: 0 }] });
+  let settled = false;
+  const request = steer(record, 'Focus on tests').then(() => {
+    settled = true;
+  });
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].url, /\/sessions\/run-a\/steer$/);
+  assert.equal(settled, false);
+  const during = state();
+  assert.equal(during.busy, true);
+  assert.equal(during.notice.status, 'sending');
+  assert.equal(during.notice.id, 'run-a');
+  const box = getNode('steerNotice');
+  assert.equal(box.hidden, false);
+  assert.equal(box.className, 'steerNotice sending');
+  assert.equal(box.textContent, 'Sending to Navo…');
+
+  pending[0].resolve(fakeResponse(200, { status: 'delivered' }));
+  await request;
+  const done = state();
+  assert.equal(done.busy, false);
+  assert.equal(done.notice.status, 'delivered');
+  assert.equal(done.task, '');
+  assert.equal(done.references.length, 0);
+  assert.equal(box.className, 'steerNotice delivered');
+  assert.equal(box.textContent, 'Delivered to the running turn');
+  assert.equal(getNode('toast').hidden, false);
+  assert.equal(getNode('toast').textContent, 'Codex confirmed delivery to the running turn.');
+});
+
+test('steer response after navigation leaves the new session and notice untouched', async () => {
+  const harness = createSteerHarness();
+  const { getNode, state, steer, pending, navigate } = harness;
+  const record = { id: 'run-a', status: 'running', steerable: true, events: [] };
+  harness.setup({ record, task: 'Old draft', references: [{ id: 'r1', part: 0 }] });
+  const first = steer(record, 'Old draft');
+  assert.equal(state().notice.status, 'sending');
+  navigate({ id: 'run-b', draft: 'Fresh session draft', references: [{ id: 'keep', part: 0 }] });
+  const box = getNode('steerNotice');
+  const toast = getNode('toast');
+  toast.hidden = true;
+  toast.textContent = '';
+  pending[0].resolve(fakeResponse(200, { status: 'delivered' }));
+  await first;
+  const after = state();
+  assert.equal(after.busy, false);
+  assert.equal(after.selected, 'run-b');
+  assert.equal(after.currentId, 'run-b');
+  assert.equal(after.notice, null);
+  assert.equal(after.task, 'Fresh session draft');
+  assert.deepEqual(JSON.parse(JSON.stringify(after.references)), [{ id: 'keep', part: 0 }]);
+  assert.equal(box.hidden, true);
+  assert.equal(box.textContent, '');
+  assert.equal(toast.hidden, true);
+  assert.equal(toast.textContent, '');
+
+  const second = steer(
+    { id: 'run-b', status: 'running', steerable: true, events: [] },
+    'Another steer',
+  );
+  assert.equal(state().notice.status, 'sending');
+  navigate({ id: 'run-c', draft: 'Third draft', references: [] });
+  toast.hidden = true;
+  toast.textContent = '';
+  pending[1].resolve(fakeResponse(409, { error: 'stale steer', status: 'rejected' }));
+  await second;
+  const rejected = state();
+  assert.equal(rejected.busy, false);
+  assert.equal(rejected.currentId, 'run-c');
+  assert.equal(rejected.task, 'Third draft');
+  assert.equal(rejected.notice, null);
+  assert.equal(box.hidden, true);
+  assert.equal(toast.hidden, true);
+});
+
+test('steer completion preserves newer drafts and references in the same session', async () => {
+  const harness = createSteerHarness();
+  const { state, steer, pending, setTask, setReferences } = harness;
+  const record = { id: 'run-a', status: 'running', steerable: true, events: [] };
+  harness.setup({ record, task: 'Follow up', references: [{ id: 'a', part: 0 }] });
+  const first = steer(record, 'Follow up');
+  setTask('Follow up edited');
+  pending[0].resolve(fakeResponse(200, { status: 'delivered' }));
+  await first;
+  const after = state();
+  assert.equal(after.notice.status, 'delivered');
+  assert.equal(after.task, 'Follow up edited');
+  assert.deepEqual(JSON.parse(JSON.stringify(after.references)), [{ id: 'a', part: 0 }]);
+  assert.equal(after.busy, false);
+
+  harness.setup({ record, task: 'Same text', references: [] });
+  const second = steer(record, 'Same text');
+  setReferences([{ id: 'new', part: 1 }]);
+  pending[1].resolve(fakeResponse(200, { status: 'unknown' }));
+  await second;
+  const unknown = state();
+  assert.equal(unknown.notice.status, 'unknown');
+  assert.equal(unknown.task, 'Same text');
+  assert.deepEqual(JSON.parse(JSON.stringify(unknown.references)), [{ id: 'new', part: 1 }]);
+  assert.equal(unknown.busy, false);
+});
+
+test('steer notice ignores older steer events while a new request is sending', async () => {
+  const harness = createSteerHarness();
+  const { getNode, state, steer, pending, syncNotice } = harness;
+  const record = {
+    id: 'run-a',
+    status: 'running',
+    steerable: true,
+    events: [{ type: 'steer', text: 'Earlier', status: 'delivered' }],
+  };
+  harness.setup({ record, task: 'New instruction', references: [] });
+  const request = steer(record, 'New instruction');
+  syncNotice({ ...record, events: record.events.slice() }, true);
+  const box = getNode('steerNotice');
+  assert.equal(box.className, 'steerNotice sending');
+  assert.equal(box.textContent, 'Sending to Navo…');
+
+  const accepted = {
+    ...record,
+    events: [...record.events, { type: 'steer', text: 'New instruction', status: 'accepted' }],
+  };
+  syncNotice(accepted, true);
+  assert.equal(box.className, 'steerNotice accepted');
+  assert.equal(box.textContent, 'Accepted by Navo · waiting for runner confirmation');
+
+  pending[0].resolve(fakeResponse(200, { status: 'delivered' }));
+  await request;
+  assert.equal(state().notice.status, 'delivered');
+  assert.equal(state().task, '');
 });
 
 test('large diffs render complete plain text and unverified previews block apply', () => {
