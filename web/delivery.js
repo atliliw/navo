@@ -1,5 +1,19 @@
 const runners = verificationCommands;
 const phaseName = (p) => t(deliveryPhaseKey(p));
+
+function scopedVerificationRun(r) {
+  if (!r?.delivery || r.delivery.check_only) return false;
+  const mode = r.delivery.verification_mode || r.verification_mode || '';
+  if (mode === 'targeted' || mode === 'regression') return true;
+  return !!(
+    r.delivery.verification_required ||
+    r.verification ||
+    r.verification_spec ||
+    r.plan?.verification ||
+    r.plan_review?.verification
+  );
+}
+
 function runLabel(r) {
   if (r.purpose === 'diagnose') {
     if (r.status === 'queued') return label('queued');
@@ -21,6 +35,13 @@ function runLabel(r) {
     return t(
       r.status === 'completed' ? 'Passed' : r.status === 'failed' ? 'Test failed' : 'Testing',
     );
+  // Scoped or regression verification never uses the generic Verified label.
+  if (scopedVerificationRun(r) && (r.status === 'completed' || r.status === 'failed')) {
+    const verification = verificationEvidenceModel(r);
+    if (verification && verification.outcome !== 'missing')
+      return t(verification.titleKey);
+    return t('Verification evidence pending');
+  }
   if (r.status === 'completed') return t('Verified');
   if (r.status === 'failed') return t('Not verified');
   return phaseName(phase);
@@ -32,17 +53,108 @@ function checkNotice() {
   if (typeof renderPlan === 'function') renderPlan();
   if (!suite) return;
   const project = config?.workspace ? shortName(config.workspace) + ' · ' : '';
-  el('checkNotice').textContent =
-    project +
-    runners[suite] +
-    ' · ' +
-    t('Trusted projects only. Changed test files trigger a separate run with the originals.');
+  // verification.js exposes its helpers on globalThis.Verification; there is
+  // no bare verificationModeForRequest function in the browser bundle.
+  const mode =
+    typeof planReviewCreateRequested === 'function' &&
+    planReviewCreateRequested() &&
+    typeof globalThis !== 'undefined' &&
+    globalThis.Verification &&
+    typeof globalThis.Verification.verificationModeForRequest === 'function'
+      ? globalThis.Verification.verificationModeForRequest(suite) || ''
+      : '';
+  if (mode) {
+    el('checkNotice').textContent =
+      project +
+      t('Targets are chosen in the plan') +
+      ' · ' +
+      t(
+        mode === 'regression'
+          ? 'The same regression test runs on the original commit and the candidate.'
+          : 'Only selected tests will run. The full project test suite will not run.',
+      );
+  } else {
+    el('checkNotice').textContent =
+      project +
+      runners[suite] +
+      ' · ' +
+      t('Full test suite: confirm before starting.') +
+      ' ' +
+      t('Trusted projects only. Changed test files trigger a separate run with the originals.');
+  }
   if (typeof ensurePreflight === 'function') ensurePreflight();
 }
 el('suite').onchange = checkNotice;
 
 function latestReport(r) {
   return r.events?.findLast((e) => e.type === 'delivery' && e.report)?.report;
+}
+
+// Verification evidence is read from GET changes. Keep one quiet cache so the
+// delivery card can show the scoped report without opening the dialog and
+// without refetching on every poll. Recheck updates the shared changes cache.
+const verificationEvidenceCache = new Map();
+
+function verificationEvidenceModel(run) {
+  if (!run?.id) return null;
+  const verification =
+    typeof globalThis !== 'undefined' ? globalThis.Verification : null;
+  if (!verification || typeof verification.verificationModel !== 'function') return null;
+  const fresh = typeof reviewLastChanges === 'function' ? reviewLastChanges(run.id) : null;
+  if (fresh && fresh.verificationModel) return fresh.verificationModel;
+  const candidate = run.candidate_id || '';
+  const entry = verificationEvidenceCache.get(run.id);
+  const data =
+    entry && entry.candidate === candidate && entry.model
+      ? entry.model
+      : fresh || null;
+  if (!data && !active(run)) loadVerificationEvidence(run);
+  return verification.verificationModel(data, run);
+}
+
+function loadVerificationEvidence(run) {
+  if (!run?.id || typeof api !== 'function') return null;
+  if (!run.delivery || run.delivery.check_only) return null;
+  const candidate = run.candidate_id || '';
+  const entry = verificationEvidenceCache.get(run.id);
+  if (entry && entry.candidate === candidate) return entry.promise || null;
+  if (
+    !run.verification_mode &&
+    !run.delivery.verification_mode &&
+    !run.delivery.verification_required &&
+    !run.verification &&
+    !run.verification_spec &&
+    !run.plan?.verification &&
+    !run.plan_review?.verification &&
+    !run.plan_status &&
+    run.plan_revision === undefined
+  )
+    return null;
+  const record = { candidate, status: 'loading', model: null, promise: null };
+  verificationEvidenceCache.set(run.id, record);
+  record.promise = Promise.resolve()
+    .then(() => api('sessions/' + encodeURIComponent(run.id) + '/changes'))
+    .then((data) => {
+      if (verificationEvidenceCache.get(run.id) !== record) return;
+      const model = typeof changesModel === 'function' ? changesModel(data, run) : null;
+      record.status = 'ready';
+      record.model = model;
+      record.promise = null;
+      if (typeof refreshRunAfterChange === 'function') refreshRunAfterChange(run.id);
+      else if (typeof render === 'function') render();
+    })
+    .catch(() => {
+      if (verificationEvidenceCache.get(run.id) !== record) return;
+      record.status = 'error';
+      record.promise = null;
+    });
+  return record.promise;
+}
+
+function draftVerificationFollowupFromDelivery(run, verification) {
+  const lib = typeof globalThis !== 'undefined' ? globalThis.Verification : null;
+  if (!lib || typeof lib.draftVerificationFollowup !== 'function') return false;
+  return lib.draftVerificationFollowup(run, verification);
 }
 
 function checkCounts(report) {
@@ -401,6 +513,31 @@ function evidence(r, parent, readOnly = false) {
       'baselineNote',
       box,
     );
+  const cachedEvidence = verificationEvidenceCache.get(r.id);
+  const changes =
+    (typeof reviewLastChanges === 'function' ? reviewLastChanges(r.id) : null) ||
+    (cachedEvidence &&
+    cachedEvidence.candidate === (r.candidate_id || '') &&
+    cachedEvidence.model
+      ? cachedEvidence.model
+      : null);
+  const verification = verificationEvidenceModel(r);
+  if (
+    verification &&
+    typeof globalThis !== 'undefined' &&
+    globalThis.Verification &&
+    typeof globalThis.Verification.renderReport === 'function'
+  ) {
+    globalThis.Verification.renderReport(box, verification, {
+      nameFor: (id) =>
+        typeof profile === 'function' && profile(id)?.name
+          ? profile(id).name
+          : typeof profileName === 'function'
+            ? profileName(id, r)
+            : id,
+      onDraftFollowup: (item) => draftVerificationFollowupFromDelivery(r, item),
+    });
+  }
   const report = latestReport(r);
   renderComparison(r, reports, box);
   renderBudget(r, box);
@@ -414,7 +551,6 @@ function evidence(r, parent, readOnly = false) {
     const slot = node('div', '', 'usageSlot', box);
     renderUsagePanel(r.id, slot);
   }
-  const changes = typeof reviewLastChanges === 'function' ? reviewLastChanges(r.id) : null;
   const outcome = deliveryOutcome(r, changes, { tools: config?.tools || {} });
   if (outcome.kind !== 'ordinary') {
     const callout = node('div', '', 'deliveryOutcome ' + outcome.tone, box);
@@ -465,6 +601,11 @@ function evidence(r, parent, readOnly = false) {
     r.status === 'failed' &&
     !active(r) &&
     (failedReport || !report || report.exit_code === null || !!r.budget?.stop_reason);
+  if (verification?.canDraftFollowup && !active(r)) {
+    action(actions, 'Draft follow-up test', () =>
+      draftVerificationFollowupFromDelivery(r, verification),
+    ).title = t('Creates an editable draft. Nothing is sent automatically.');
+  }
   if (canRepair && !diagnosis) {
     action(actions, 'Prepare fix', () => repairDraft(r), 'repairAction');
     if (!r.delivery.check_only) {

@@ -690,7 +690,7 @@ pub(crate) fn sanitize_request_json(raw: &Value) -> Result<Value, ApiError> {
     let Some(object) = raw.as_object() else {
         return Err(ApiError::bad_request("Invalid request body"));
     };
-    const FIELDS: [&str; 19] = [
+    const FIELDS: [&str; 21] = [
         "references",
         "task",
         "lead_agent",
@@ -710,6 +710,8 @@ pub(crate) fn sanitize_request_json(raw: &Value) -> Result<Value, ApiError> {
         "project_scope",
         "connection_revisions",
         "review_plan",
+        "verification_mode",
+        "full_suite_confirmed",
     ];
     let mut clean = serde_json::Map::new();
     for field in FIELDS {

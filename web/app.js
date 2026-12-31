@@ -817,6 +817,12 @@ function sessionRequest(text) {
           : Number(el('repairs').value) || 0;
       request.delivery = { suite, repairs };
       request.project_scope = true;
+      const verificationMode =
+        typeof globalThis !== 'undefined' &&
+        globalThis.Verification &&
+        typeof globalThis.Verification.verificationModeForRequest === 'function'
+          ? globalThis.Verification.verificationModeForRequest(suite) || ''
+          : '';
       if (typeof sessionRequestExtras === 'function') {
         Object.assign(
           request,
@@ -827,6 +833,7 @@ function sessionRequest(text) {
             limits,
             resumeCandidate: false,
             newBaseline: !!el('baselineReset')?.checked,
+            verificationMode,
           }),
         );
       } else {
@@ -880,6 +887,12 @@ function sessionRequest(text) {
         limits,
         resumeCandidate: !!handoff,
         newBaseline: !!el('baselineReset')?.checked,
+        verificationMode:
+          typeof globalThis !== 'undefined' &&
+          globalThis.Verification &&
+          typeof globalThis.Verification.verificationModeForRequest === 'function'
+            ? globalThis.Verification.verificationModeForRequest(suite) || ''
+            : '',
       }),
     );
   }
@@ -1010,6 +1023,20 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
         peer_review: false,
       };
       if (options.newBaseline) request.new_baseline = true;
+      // Local checks are ordinary full-suite runs too. Ask for explicit
+      // confirmation without blocking headless hosts that have no confirm UI.
+      const fullSuiteModel =
+        typeof fullSuiteConfirmationModel === 'function'
+          ? fullSuiteConfirmationModel(checkSuite)
+          : null;
+      if (fullSuiteModel) {
+        const fullSuiteText = format(t(fullSuiteModel.key), {
+          ...fullSuiteModel.values,
+          scope: t(fullSuiteModel.values.scope),
+        });
+        if (typeof confirm === 'function' && !confirm(fullSuiteText)) return;
+        request.full_suite_confirmed = true;
+      }
     } else {
       // Capture page, project, conversation, exact text and revision before
       // any await so edits made during preflight or response wait are kept.
@@ -1017,6 +1044,18 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
       const suite = el('suite').value;
       if (suite && typeof ensurePreflight === 'function') await ensurePreflight();
       request = sessionRequest(text);
+      const fullSuiteModel =
+        typeof needsFullSuiteConfirmation === 'function' &&
+        needsFullSuiteConfirmation(request) &&
+        typeof fullSuiteConfirmationModel === 'function'
+          ? fullSuiteConfirmationModel(request.delivery?.suite)
+          : null;
+      const fullSuiteConfirmation = fullSuiteModel
+        ? format(t(fullSuiteModel.key), {
+            ...fullSuiteModel.values,
+            scope: t(fullSuiteModel.values.scope),
+          })
+        : '';
       let handoffConfirmation = '';
       if (request.resume_candidate && pendingHandoff) {
         const target = profile(lead.value) || profile(pendingHandoff.targetId);
@@ -1075,11 +1114,17 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
         const parts = [consent.entries.map((entry) => format(entry.key, entry.values)).join('\n')];
         if (handoffConfirmation) parts.push(handoffConfirmation);
         if (filesConfirmation) parts.push(filesConfirmation);
+        if (fullSuiteConfirmation) parts.push(fullSuiteConfirmation);
         if (!confirm(parts.join('\n\n'))) return;
       } else {
         if (handoffConfirmation && !confirm(handoffConfirmation)) return;
         if (filesConfirmation && !confirm(filesConfirmation)) return;
+        if (fullSuiteConfirmation && typeof confirm === 'function' && !confirm(fullSuiteConfirmation))
+          return;
       }
+      // The flag is only sent after the explicit ordinary full-suite prompt
+      // above was accepted (or in a headless host without a confirm UI).
+      if (fullSuiteModel) request.full_suite_confirmed = true;
     }
     submittedRequest = request;
     if (!checkSuite && typeof planLimitValues === 'function') preservedLimits = planLimitValues();

@@ -13,6 +13,8 @@ use uuid::Uuid;
 use super::evidence::AcceptanceEvidence;
 use super::patch::{FileStatus, PatchRecord};
 use super::{now_ms, write_atomic, FileFingerprint, LifecycleState, RunWorkspace, WorkspaceError};
+use crate::delivery::regression::VerificationReport;
+use crate::delivery::targets::VerificationSpec;
 use crate::delivery::Suite;
 
 /// Current persisted journal schema version.
@@ -113,6 +115,15 @@ impl PendingOperation {
     }
 }
 
+/// Last completed explicit recheck for this candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecheckRecord {
+    pub revision: u32,
+    pub fingerprint: String,
+    pub idempotency_key: String,
+    pub completed_at_ms: u64,
+}
+
 /// A partially written operation that requires manual inspection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManualInspection {
@@ -159,6 +170,20 @@ pub struct WorkspaceJournal {
     pub manual_inspection: Option<ManualInspection>,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Required verification policy for this candidate, when the plan has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_spec: Option<VerificationSpec>,
+    /// Structured verification proof bound to `verification_fingerprint` and
+    /// `verification_base_commit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_base_commit: Option<String>,
+    /// Last explicit recheck idempotency record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<RecheckRecord>,
 }
 
 impl WorkspaceJournal {
@@ -359,6 +384,11 @@ mod tests {
             applied: None,
             manual_inspection: None,
             last_error: None,
+            verification_spec: None,
+            verification: None,
+            verification_fingerprint: None,
+            verification_base_commit: None,
+            recheck: None,
         }
     }
 

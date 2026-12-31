@@ -83,6 +83,170 @@
     return clean(value).toLowerCase();
   }
 
+  // --- Verification helpers ----------------------------------------------
+  // The standalone plan card works with or without verification.js loaded
+  // (limited Node test sandboxes load this file alone), so small fallbacks
+  // keep the spec editor functional while the full module owns API models.
+  function verificationLibrary() {
+    if (
+      typeof globalThis !== 'undefined' &&
+      globalThis.Verification &&
+      typeof globalThis.Verification.normalizeSpec === 'function'
+    )
+      return globalThis.Verification;
+    if (typeof module !== 'undefined' && typeof require === 'function') {
+      try {
+        return require('./verification.js');
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function fallbackNormalizeVerification(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const scope = lower(raw.scope) === 'suite' ? 'suite' : 'targeted';
+    const targets = Array.isArray(raw.targets)
+      ? raw.targets.map((item) => clean(item)).filter(Boolean)
+      : [];
+    const regressionRaw =
+      raw.regression && typeof raw.regression === 'object' ? raw.regression : null;
+    const regression = regressionRaw
+      ? {
+          case_id: clean(regressionRaw.case_id),
+          worker_id: clean(regressionRaw.worker_id),
+          expected: text(regressionRaw.expected),
+          path: clean(regressionRaw.path),
+          name: clean(regressionRaw.name),
+          new_file: regressionRaw.new_file === true,
+        }
+      : null;
+    return { scope, targets, regression, reason: text(raw.reason) };
+  }
+
+  function normalizeVerification(raw) {
+    const lib = verificationLibrary();
+    if (lib) return lib.normalizeSpec(raw);
+    return fallbackNormalizeVerification(raw);
+  }
+
+  function cloneVerification(raw) {
+    const spec = normalizeVerification(raw);
+    if (!spec) return null;
+    // Only the agreed API fields are persisted or sent; internal hints such as
+    // a detected suite stay local to the view.
+    return {
+      scope: spec.scope,
+      targets: spec.targets.slice(),
+      regression: spec.regression ? { ...spec.regression } : null,
+      reason: spec.reason,
+    };
+  }
+
+  function verificationEqual(left, right) {
+    const lib = verificationLibrary();
+    if (lib && typeof lib.specEqual === 'function') return lib.specEqual(left, right);
+    return JSON.stringify(cloneVerification(left)) === JSON.stringify(cloneVerification(right));
+  }
+
+  function verificationPatchSpec(raw) {
+    const spec = cloneVerification(raw);
+    if (!spec) return null;
+    if (spec.regression && spec.regression.path && !spec.targets.includes(spec.regression.path))
+      spec.targets = [...spec.targets, spec.regression.path];
+    return spec;
+  }
+
+  function verificationSuite(plan, record) {
+    const candidates = [
+      record?.delivery?.suite,
+      plan?.suite,
+      plan?.runner,
+      plan?.verification?.suite,
+    ];
+    for (const value of candidates) {
+      const suite = lower(value);
+      if (suite === 'node' || suite === 'cargo' || suite === 'python') return suite;
+    }
+    const spec = plan?.verification;
+    if (spec?.regression) return 'node';
+    if (Array.isArray(spec?.targets) && spec.targets.some((target) => clean(target).includes(':')))
+      return 'cargo';
+    return spec ? 'node' : '';
+  }
+
+  const FALLBACK_COMMANDS = {
+    node: 'node --test --test-reporter=tap',
+    cargo: 'cargo test --workspace --color never',
+    python: 'python -m unittest discover -v',
+  };
+
+  function fallbackNodeTargets(spec) {
+    const targets = [];
+    for (const raw of spec?.targets || []) {
+      const target = clean(raw);
+      if (target && !targets.includes(target)) targets.push(target);
+    }
+    const regressionPath = clean(spec?.regression?.path);
+    if (regressionPath && !targets.includes(regressionPath)) targets.push(regressionPath);
+    return targets;
+  }
+
+  function fallbackVerificationCommands(spec, suite) {
+    if (!spec) return [];
+    if (spec.scope === 'suite') return [FALLBACK_COMMANDS[suite] || FALLBACK_COMMANDS.node];
+    const runner = suite || (spec.regression ? 'node' : '');
+    if (runner === 'cargo') {
+      return (spec.targets || [])
+        .map((target) => {
+          const index = String(target).indexOf(':');
+          if (index <= 0) return '';
+          const packageName = String(target).slice(0, index).trim();
+          const testName = String(target).slice(index + 1).trim();
+          return packageName && testName
+            ? 'cargo test --locked -p ' + packageName + ' --test ' + testName + ' --color never'
+            : '';
+        })
+        .filter(Boolean);
+    }
+    if (runner === 'python') return [FALLBACK_COMMANDS.python];
+    const targets = fallbackNodeTargets(spec);
+    if (!targets.length) return [];
+    return [FALLBACK_COMMANDS.node + ' ' + targets.join(' ')];
+  }
+
+  function verificationCommandsFor(spec, suite) {
+    const lib = verificationLibrary();
+    if (lib && typeof lib.verificationCommands === 'function')
+      return lib.verificationCommands(spec, suite);
+    return fallbackVerificationCommands(spec, suite);
+  }
+
+  function verificationEstimateFor(spec, suite, repairs) {
+    const lib = verificationLibrary();
+    if (lib && typeof lib.verificationRunEstimate === 'function')
+      return lib.verificationRunEstimate(spec, suite, repairs);
+    const isSuite = spec?.scope === 'suite';
+    const commands = fallbackVerificationCommands(spec, suite).length;
+    const regression = !isSuite && spec?.regression ? 2 : 0;
+    const protectedReplay = 1;
+    const base = isSuite ? 1 : commands + regression;
+    const limit = Math.max(0, Math.min(3, Math.trunc(Number(repairs) || 0)));
+    const perRepair = base > 0 ? base + protectedReplay : 0;
+    return {
+      targetCommands: commands,
+      regressionRuns: regression,
+      protectedReplay,
+      optionalReplay: protectedReplay,
+      baseRuns: base,
+      maxRuns: base > 0 ? base + protectedReplay + limit * perRepair : 0,
+      repairs: limit,
+      mayCompileDependencies: suite === 'cargo',
+      missingTargets: !isSuite && base === 0,
+    };
+  }
+
   function finiteNumber(value) {
     if (value === undefined || value === null || value === '' || typeof value === 'boolean')
       return null;
@@ -166,6 +330,13 @@
     return true;
   }
 
+  function syncPlanDirty(state) {
+    state.dirty =
+      !assignmentsEqual(state.assignments, state.savedAssignments) ||
+      !verificationEqual(state.verificationDraft, state.savedVerification);
+    return state.dirty;
+  }
+
   function normalizePlan(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const revision = finiteNumber(raw.revision);
@@ -185,6 +356,7 @@
         raw.worker_files && typeof raw.worker_files === 'object' ? raw.worker_files : null,
       checks: Array.isArray(raw.checks) ? raw.checks : null,
       repairs: Array.isArray(raw.repairs) ? raw.repairs : null,
+      verification: normalizeVerification(raw.verification),
     };
   }
 
@@ -402,6 +574,8 @@
         changesTried: new Set(),
         changesToken: 0,
         changesPromise: null,
+        verificationDraft: null,
+        savedVerification: null,
         node: null,
         refs: null,
         signature: '',
@@ -429,8 +603,10 @@
   function adoptPlan(state, plan, resetDraft = true) {
     state.plan = plan;
     state.savedAssignments = cloneAssignments(plan.assignments);
+    state.savedVerification = cloneVerification(plan.verification);
     if (resetDraft) {
       state.assignments = cloneAssignments(plan.assignments);
+      state.verificationDraft = cloneVerification(plan.verification);
       state.dirty = false;
       state.editing = false;
       state.pendingRender = false;
@@ -459,6 +635,9 @@
       worker_files: incoming.worker_files || base.worker_files || null,
       checks: incoming.checks || base.checks || null,
       repairs: incoming.repairs || base.repairs || null,
+      verification: hasField('verification')
+        ? incoming.verification
+        : base.verification || null,
     });
     if (!merged) return null;
     if (!merged.status) merged.status = base.status;
@@ -565,6 +744,7 @@
           deadline_ms: incoming.deadline_ms ?? state.plan.deadline_ms,
           budget: incoming.budget ?? state.plan.budget,
           reason: incoming.reason || state.plan.reason,
+          verification: incoming.verification ?? state.plan.verification,
         };
       }
     } else {
@@ -705,6 +885,12 @@
     }
     const revision = state.plan.revision;
     const assignments = cloneAssignments(state.assignments);
+    const payload = { revision, assignments };
+    // Legacy plans without a VerificationSpec keep the original patch shape.
+    if (state.verificationDraft || state.plan.verification) {
+      const verification = verificationPatchSpec(state.verificationDraft);
+      if (verification) payload.verification = verification;
+    }
     state.saving = true;
     state.error = '';
     state.notice = '';
@@ -713,11 +899,18 @@
       if (typeof api !== 'function') throw Error('API unavailable');
       const result = await api(
         'sessions/' + encodeURIComponent(state.id) + '/plan',
-        { revision, assignments },
+        payload,
         'PATCH',
       );
       state.saving = false;
-      const merged = mergePlanResult(state, result, assignments);
+      const normalizedResult =
+        result &&
+        typeof result === 'object' &&
+        !Object.hasOwn(result, 'verification') &&
+        payload.verification
+          ? { ...result, verification: payload.verification }
+          : result;
+      const merged = mergePlanResult(state, normalizedResult, assignments);
       if (!merged) throw Error(translate('The plan response was invalid.'));
       adoptPlan(state, merged, true);
       state.notice = translate('Plan saved.');
@@ -830,6 +1023,7 @@
 
   function resetChanges(state) {
     state.assignments = cloneAssignments(state.savedAssignments);
+    state.verificationDraft = cloneVerification(state.savedVerification);
     state.dirty = false;
     state.error = '';
     state.notice = '';
@@ -1012,6 +1206,8 @@
             plan.attribution ? 1 : 0,
             plan.checks ? 1 : 0,
             plan.repairs ? 1 : 0,
+            plan.verification ? JSON.stringify(plan.verification) : null,
+            state.verificationDraft ? JSON.stringify(state.verificationDraft) : null,
           ]
         : null,
       record
@@ -1416,7 +1612,7 @@
         const update = () => {
           state.assignments[index].task = taskInput.value;
           state.assignments[index].acceptance = acceptanceInput.value;
-          state.dirty = !assignmentsEqual(state.assignments, state.savedAssignments);
+          syncPlanDirty(state);
           acceptanceFlag(flag, acceptanceInput.value);
           updateControlState(state);
         };
@@ -1456,6 +1652,10 @@
           row,
         );
       });
+    }
+    if (plan.verification) {
+      if (editable) renderVerificationEditor(state, section, plan, record, refs);
+      else renderVerificationReadonly(section, plan, record);
     }
     const conflict = state.conflict;
     if (conflict) {
@@ -1516,6 +1716,350 @@
     refs.timeLine = refs.timeLine || null;
     updateControlState(state);
     updateDynamic(state);
+  }
+
+  // --- Verification plan editor and read-only summary --------------------
+
+  function option(value, label, parent) {
+    const item = make('option', '', label, parent);
+    if (item) item.value = value;
+    return item;
+  }
+
+  function fieldLabel(label, parent) {
+    return make('span', 'planReviewFieldLabel', translate(label), parent);
+  }
+
+  function verificationPreviewModel(state, record) {
+    const spec = normalizeVerification(state.verificationDraft || state.plan?.verification);
+    if (!spec) return null;
+    const suite = verificationSuite({ ...state.plan, verification: spec }, record);
+    const repairs = Math.max(0, Math.min(3, Number(record?.delivery?.repairs) || 0));
+    return {
+      spec,
+      suite,
+      commands: verificationCommandsFor(spec, suite),
+      estimate: verificationEstimateFor(spec, suite, repairs),
+      scopeNote:
+        spec.scope === 'suite'
+          ? 'Runs the full test suite command.'
+          : spec.regression
+            ? 'Only selected test files run. The same regression test runs on the original commit and the candidate.'
+            : 'Only selected tests will run. The full project test suite will not run.',
+    };
+  }
+
+  function appendCommandLines(box, commands) {
+    for (const command of commands) make('code', 'planVerificationCommand', command, box);
+  }
+
+  function renderVerificationPreview(state, record) {
+    const box = state.refs?.verificationPreview;
+    if (!box) return;
+    const model = verificationPreviewModel(state, record);
+    if (!model) {
+      box.replaceChildren();
+      return;
+    }
+    if (typeof box.replaceChildren === 'function') box.replaceChildren();
+    else box.textContent = '';
+    const targetCount = model.estimate?.targets ?? model.spec.targets.length;
+    if (targetCount)
+      make(
+        'div',
+        'planVerificationMeta',
+        formatLabel('{n} target(s)', { n: targetCount }),
+        box,
+      );
+    if (model.commands.length) {
+      const commandBox = make('div', 'planVerificationCommands', '', box);
+      make('span', 'planReviewFieldLabel', translate('Commands'), commandBox);
+      appendCommandLines(commandBox, model.commands);
+    } else if (model.estimate?.missingTargets) {
+      make(
+        'div',
+        'planVerificationNote',
+        translate('Add at least one test target to preview commands.'),
+        box,
+      );
+    }
+    if (model.spec.regression)
+      make(
+        'div',
+        'planVerificationMeta',
+        translate('Baseline and candidate run the same test content and runner.'),
+        box,
+      );
+    make('div', 'planVerificationMeta', translate(model.scopeNote), box);
+    if (model.estimate && model.estimate.baseRuns > 0) {
+      make(
+        'div',
+        'planVerificationMeta',
+        model.estimate.repairs
+          ? formatLabel('{n} run(s) planned. Up to {max} with {repairs} repair round(s).', {
+              n: model.estimate.baseRuns,
+              max: model.estimate.maxRuns,
+              repairs: model.estimate.repairs,
+            })
+          : formatLabel('{n} run(s) planned.', { n: model.estimate.baseRuns }),
+        box,
+      );
+      make(
+        'div',
+        'planVerificationNote planVerificationOptionalNote',
+        translate('Optional replay: 1 run only if protected original tests were modified.'),
+        box,
+      );
+    }
+    if (model.estimate?.mayCompileDependencies)
+      make(
+        'div',
+        'planVerificationNote',
+        translate(
+          'Cargo may compile dependencies for this target. A single integration test is not a single-file compile.',
+        ),
+        box,
+      );
+    make(
+      'div',
+      'planVerificationNote',
+      translate('Temporary verification files are cleaned up after the run.'),
+      box,
+    );
+  }
+
+  function renderVerificationEditor(state, section, plan, record, refs) {
+    const spec = normalizeVerification(state.verificationDraft || plan.verification);
+    if (!spec) return;
+    state.verificationDraft = cloneVerification(spec);
+    const box = make('section', 'planVerification', '', section);
+    if (!box) return;
+    box.dataset.scope = spec.scope;
+    const head = make('div', 'planVerificationHead', '', box);
+    make('strong', 'planVerificationTitle', translate('Verification plan'), head);
+    make(
+      'span',
+      'planVerificationScopeBadge',
+      translate(spec.scope === 'suite' ? 'Full test suite' : 'Selected tests only'),
+      head,
+    );
+    // Scope is fixed to the reviewed plan for this version. The editor never
+    // offers a full-suite switch and keeps the badge as the single scope hint.
+    if (clean(spec.reason)) make('div', 'planVerificationReasonNote', spec.reason, box);
+
+    const targetsField = make('label', 'planReviewField', '', box);
+    fieldLabel('Test targets', targetsField);
+    const targetsInput = make('textarea', 'planVerificationTargets', '', targetsField);
+    targetsInput.rows = 2;
+    targetsInput.value = spec.targets.join('\n');
+    targetsInput.placeholder = translate('One test file or package:test per line');
+    targetsInput.setAttribute('aria-label', translate('Test targets'));
+
+    let regressionRefs = null;
+    if (spec.regression) {
+      const reg = spec.regression;
+      const regBox = make('div', 'planVerificationRegression', '', box);
+      make('strong', 'planVerificationSubTitle', translate('Regression case'), regBox);
+      // Compact two-column rows keep member/test name and path/new-file
+      // together so the regression case stays readable at narrow widths.
+      const grid = make('div', 'planVerificationGrid', '', regBox);
+      const workerField = make('label', 'planReviewField planVerificationCell', '', grid);
+      fieldLabel('Member', workerField);
+      const workerSelect = make('select', 'planVerificationWorker', '', workerField);
+      option('', translate('Choose a member'), workerSelect);
+      const seen = new Set();
+      for (const assignment of plan.assignments || []) {
+        const id = clean(assignment.agent_id);
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        option(id, profileName(id, record), workerSelect);
+      }
+      if (reg.worker_id && !seen.has(reg.worker_id)) {
+        seen.add(reg.worker_id);
+        option(reg.worker_id, profileName(reg.worker_id, record), workerSelect);
+      }
+      workerSelect.value = reg.worker_id;
+      workerSelect.setAttribute('aria-label', translate('Regression member'));
+
+      const nameField = make('label', 'planReviewField planVerificationCell', '', grid);
+      fieldLabel('Test name', nameField);
+      const nameInput = make('input', 'planVerificationCaseName', '', nameField);
+      nameInput.type = 'text';
+      nameInput.value = reg.name;
+      nameInput.placeholder = translate('Exact top-level test name');
+      nameInput.setAttribute('aria-label', translate('Regression test name'));
+
+      const pathField = make('label', 'planReviewField planVerificationCell', '', grid);
+      fieldLabel('Test file', pathField);
+      const pathInput = make('input', 'planVerificationPath', '', pathField);
+      pathInput.type = 'text';
+      pathInput.value = reg.path;
+      pathInput.placeholder = translate('Relative test file path');
+      pathInput.setAttribute('aria-label', translate('Regression test file'));
+
+      const newFileLabel = make(
+        'label',
+        'planVerificationNewFile planVerificationCell',
+        '',
+        grid,
+      );
+      const newFileInput = make('input', '', '', newFileLabel);
+      newFileInput.type = 'checkbox';
+      newFileInput.className = 'planVerificationNewFileInput';
+      newFileInput.checked = reg.new_file === true;
+      make('span', '', translate('Create a new test file'), newFileLabel);
+
+      const expectedField = make('label', 'planReviewField', '', regBox);
+      fieldLabel('Expected behavior', expectedField);
+      const expectedInput = make('textarea', 'planVerificationExpected', '', expectedField);
+      expectedInput.rows = 2;
+      expectedInput.value = reg.expected;
+      expectedInput.placeholder = translate('Describe the behavior this test proves');
+      expectedInput.setAttribute('aria-label', translate('Expected behavior'));
+
+      // Case ID stays in the draft and is preserved on save; it is an internal
+      // identifier and is hidden from the editor to reduce clutter.
+      regressionRefs = {
+        workerSelect,
+        nameInput,
+        pathInput,
+        expectedInput,
+        newFileInput,
+      };
+    }
+    const preview = make('div', 'planVerificationPreview', '', box);
+    refs.verificationPreview = preview;
+
+    const update = () => {
+      const draft = state.verificationDraft;
+      draft.targets = targetsInput.value
+        .split(/\r?\n/)
+        .map((item) => item.trim())
+        .filter(Boolean);
+      if (draft.regression && regressionRefs) {
+        draft.regression.worker_id = regressionRefs.workerSelect.value;
+        draft.regression.name = regressionRefs.nameInput.value.trim();
+        draft.regression.path = regressionRefs.pathInput.value.trim();
+        draft.regression.expected = regressionRefs.expectedInput.value;
+        draft.regression.new_file = regressionRefs.newFileInput.checked;
+      }
+      box.dataset.scope = draft.scope;
+      syncPlanDirty(state);
+      renderVerificationPreview(state, record);
+      updateControlState(state);
+    };
+    const focus = () => {
+      state.editing = true;
+    };
+    const blur = () => {
+      state.editing = false;
+      if (state.pendingRender) {
+        state.pendingRender = false;
+        renderState(state);
+      }
+    };
+    const bind = (input, eventName = 'input') => {
+      if (!input) return;
+      input.onfocus = focus;
+      input.onblur = blur;
+      if (eventName === 'change') input.onchange = update;
+      else input.oninput = update;
+    };
+    bind(targetsInput);
+    if (regressionRefs) {
+      bind(regressionRefs.workerSelect, 'change');
+      bind(regressionRefs.nameInput);
+      bind(regressionRefs.pathInput);
+      bind(regressionRefs.expectedInput);
+      bind(regressionRefs.newFileInput, 'change');
+      bind(regressionRefs.newFileInput);
+    }
+    renderVerificationPreview(state, record);
+  }
+
+  function targetBadge(box, spec) {
+    const badge = box?.querySelector?.('.planVerificationScopeBadge');
+    if (badge)
+      badge.textContent = translate(
+        spec.scope === 'suite' ? 'Full test suite' : 'Selected tests only',
+      );
+  }
+
+  function renderVerificationReadonly(section, plan, record) {
+    const spec = normalizeVerification(plan.verification);
+    if (!spec) return;
+    const box = make('section', 'planVerification is-readonly', '', section);
+    if (!box) return;
+    box.dataset.scope = spec.scope;
+    const head = make('div', 'planVerificationHead', '', box);
+    make('strong', 'planVerificationTitle', translate('Verification plan'), head);
+    make(
+      'span',
+      'planVerificationScopeBadge',
+      translate(spec.scope === 'suite' ? 'Full test suite' : 'Selected tests only'),
+      head,
+    );
+    if (spec.reason) make('div', 'planVerificationMeta', spec.reason, box);
+    if (spec.targets.length) {
+      const targetBox = make('div', 'planVerificationTargetsView', '', box);
+      make('span', 'planReviewFieldLabel', translate('Test targets'), targetBox);
+      for (const target of spec.targets) make('code', 'planVerificationTarget', target, targetBox);
+    }
+    if (spec.regression) {
+      const reg = spec.regression;
+      const regBox = make('div', 'planVerificationRegression', '', box);
+      make('strong', 'planVerificationSubTitle', translate('Regression case'), regBox);
+      const title = [reg.path, reg.name || reg.case_id].filter(Boolean).join(' · ');
+      if (title) make('code', 'planVerificationCase', title, regBox);
+      if (reg.expected) make('div', 'planVerificationMeta', reg.expected, regBox);
+      if (reg.worker_id)
+        make(
+          'div',
+          'planVerificationMeta',
+          formatLabel('Member: {name}', { name: profileName(reg.worker_id, record) }),
+          regBox,
+        );
+      if (reg.new_file)
+        make('div', 'planVerificationNote', translate('New test file'), regBox);
+    }
+    const suite = verificationSuite(plan, record);
+    const repairs = Math.max(0, Math.min(3, Number(record?.delivery?.repairs) || 0));
+    const commands = verificationCommandsFor(spec, suite);
+    if (commands.length) {
+      const commandBox = make('div', 'planVerificationCommands', '', box);
+      make('span', 'planReviewFieldLabel', translate('Commands'), commandBox);
+      appendCommandLines(commandBox, commands);
+    }
+    const estimate = verificationEstimateFor(spec, suite, repairs);
+    if (estimate && estimate.baseRuns > 0) {
+      make(
+        'div',
+        'planVerificationMeta',
+        estimate.repairs
+          ? formatLabel('{n} run(s) planned. Up to {max} with {repairs} repair round(s).', {
+              n: estimate.baseRuns,
+              max: estimate.maxRuns,
+              repairs: estimate.repairs,
+            })
+          : formatLabel('{n} run(s) planned.', { n: estimate.baseRuns }),
+        box,
+      );
+      make(
+        'div',
+        'planVerificationNote planVerificationOptionalNote',
+        translate('Optional replay: 1 run only if protected original tests were modified.'),
+        box,
+      );
+    }
+    if (estimate?.mayCompileDependencies)
+      make(
+        'div',
+        'planVerificationNote',
+        translate(
+          'Cargo may compile dependencies for this target. A single integration test is not a single-file compile.',
+        ),
+        box,
+      );
   }
 
   function updateControlState(state) {

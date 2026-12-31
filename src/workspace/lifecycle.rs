@@ -62,8 +62,18 @@ impl LifecycleState {
                 next,
                 Self::Applied | Self::NeedsRepair | Self::Blocked | Self::Discarded
             ),
-            Self::NeedsRepair => matches!(next, Self::Running | Self::Blocked | Self::Discarded),
-            Self::Blocked => matches!(next, Self::Discarded),
+            // Explicit rechecks may return a failed or blocked candidate to
+            // review through a normal recorded transition.
+            Self::NeedsRepair => {
+                matches!(
+                    next,
+                    Self::Running | Self::ReviewReady | Self::Blocked | Self::Discarded
+                )
+            }
+            Self::Blocked => matches!(
+                next,
+                Self::ReviewReady | Self::NeedsRepair | Self::Discarded
+            ),
             Self::Applied => matches!(next, Self::Reverted | Self::Blocked),
             Self::Reverted => matches!(next, Self::Discarded),
             Self::Discarded => false,

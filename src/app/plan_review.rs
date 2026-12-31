@@ -26,6 +26,7 @@ use super::plan_store::{
 };
 use super::{now_ms, ApiError, DesktopState, Excerpt, SessionStatus};
 use crate::config::HubConfig;
+use crate::delivery::targets::VerificationSpec;
 use crate::delivery::Plan;
 use crate::parallel::Assignment;
 use crate::registry::Profile;
@@ -88,6 +89,8 @@ pub(crate) struct PlanApproval {
     pub(crate) registry_revision: u64,
     pub(crate) connection_revisions: HashMap<String, u64>,
     pub(crate) references: Vec<Excerpt>,
+    /// Verification target policy approved with the plan, if any.
+    pub(crate) verification: Option<VerificationSpec>,
     /// Project execution permit acquired before the approval claim.
     pub(crate) permit: Option<OwnedSemaphorePermit>,
 }
@@ -99,6 +102,9 @@ pub(crate) struct PlanView {
     pub status: PlanStatus,
     pub revision: u32,
     pub assignments: Vec<Assignment>,
+    /// Optional verification target policy for targeted/regression plans.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,6 +122,7 @@ impl PlanView {
             status: record.status,
             revision: record.revision,
             assignments: record.assignments.clone(),
+            verification: record.verification.clone(),
             execution_id: record.execution_id.clone(),
             deadline_ms: record.deadline_ms,
             budget: record.budget.clone(),
@@ -204,17 +211,11 @@ pub(crate) fn hint_status(hint: &PlanStatusHint, session_status: &SessionStatus)
     }
 }
 
-/// Effective plan status for session detail and list responses.
-///
-/// This uses the indexed lightweight status hint and never performs Git,
-/// registry or connection discovery or clones the full plan record.
-pub(crate) fn plan_status_for_session(
-    state: &DesktopState,
-    id: &str,
-    session_status: &SessionStatus,
-) -> Option<String> {
-    let hint = state.sessions.plans.store().status_hint(id)?;
-    Some(hint_status(&hint, session_status).as_str().to_string())
+/// Lightweight plan hint for one session id. This uses the indexed lookup and
+/// never performs Git, registry or connection discovery or clones the full
+/// plan record.
+pub(crate) fn plan_hint_for_session(state: &DesktopState, id: &str) -> Option<PlanStatusHint> {
+    state.sessions.plans.store().status_hint(id)
 }
 
 /// Derive the current status of a record from deadline and environment state.
@@ -474,6 +475,181 @@ fn persist_terminal(
         .map_err(|error| PlanError::internal(format!("Cannot save plan state: {error:#}"), None))
 }
 
+/// Validate that a regression test is owned by one of the saved workers.
+fn validate_verification_member(
+    spec: &VerificationSpec,
+    workers: &[Profile],
+) -> std::result::Result<(), String> {
+    let Some(regression) = &spec.regression else {
+        return Ok(());
+    };
+    if !workers
+        .iter()
+        .any(|worker| worker.id == regression.worker_id)
+    {
+        return Err(format!(
+            "Regression worker '{}' is not a member of the saved team",
+            regression.worker_id
+        ));
+    }
+    Ok(())
+}
+
+/// Structural verification checks that do not inspect test path syntax or the
+/// filesystem. Target path safety, target shape and existence are checked by
+/// `validate_at` at approval so a saved plan with invalid paths stays editable.
+fn validate_verification_shape(
+    spec: &VerificationSpec,
+    suite: crate::delivery::Suite,
+) -> std::result::Result<(), String> {
+    use crate::delivery::Suite;
+    if spec.scope != "targeted" && spec.scope != "suite" {
+        return Err("Verification scope must be \"targeted\" or \"suite\"".into());
+    }
+    if spec.reason.chars().count() > 2_000 || spec.reason.contains('\0') {
+        return Err("Verification reason is invalid".into());
+    }
+    match suite {
+        Suite::Python => {
+            if spec.scope != "suite" {
+                return Err("Targeted verification is not supported for Python".into());
+            }
+            if !spec.targets.is_empty() {
+                return Err("Suite verification cannot list targets".into());
+            }
+            if spec.regression.is_some() {
+                return Err("Regression verification is only supported for Node".into());
+            }
+        }
+        Suite::Node => {
+            if spec.scope == "suite" {
+                if !spec.targets.is_empty() {
+                    return Err("Suite verification cannot list targets".into());
+                }
+                if spec.regression.is_some() {
+                    return Err("Regression verification requires targeted scope".into());
+                }
+            } else if spec.targets.is_empty() {
+                return Err("Targeted verification requires at least one Node test file".into());
+            } else if spec.targets.len() > 64 {
+                return Err("Too many verification targets (maximum 64)".into());
+            }
+        }
+        Suite::Cargo => {
+            if spec.scope == "suite" {
+                if !spec.targets.is_empty() {
+                    return Err("Suite verification cannot list targets".into());
+                }
+                if spec.regression.is_some() {
+                    return Err("Regression verification is not supported for Cargo".into());
+                }
+            } else {
+                if spec.regression.is_some() {
+                    return Err(
+                        "Regression verification is not supported for Cargo; use targeted verification"
+                            .into(),
+                    );
+                }
+                if spec.targets.len() != 1 {
+                    return Err(
+                        "Cargo targeted verification requires exactly one package:test target"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Syntax and policy validation shared by plan preparation and PATCH edits.
+///
+/// Target existence and project-root path safety are checked only at approval
+/// (`validate_at`) so a plan with an invalid target stays editable.
+fn validate_verification_syntax(
+    spec: &VerificationSpec,
+    suite: crate::delivery::Suite,
+    mode: Option<&str>,
+    workers: &[Profile],
+    full_suite_confirmed: bool,
+) -> std::result::Result<(), String> {
+    // Targeted and regression plans are scoped to their approved targets and
+    // may never widen to the full suite, even when the session request carried
+    // a full-suite confirmation flag for some other reason.
+    if matches!(mode, Some("targeted" | "regression")) && spec.scope == "suite" {
+        return Err("Targeted or regression verification cannot widen to the full suite".into());
+    }
+    validate_verification_shape(spec, suite)?;
+    validate_verification_member(spec, workers)?;
+    if spec.scope == "suite" && !full_suite_confirmed {
+        return Err(
+            "Full-suite verification requires explicit confirmation on the session request".into(),
+        );
+    }
+    if let Some(mode) = mode {
+        match mode {
+            "regression" => {
+                if suite != crate::delivery::Suite::Node {
+                    return Err("Regression verification requires the Node test suite".into());
+                }
+                if spec.regression.is_none() {
+                    return Err(
+                        "Regression verification requires a regression test specification".into(),
+                    );
+                }
+            }
+            "targeted" => {
+                if spec.regression.is_some() {
+                    return Err("verification.regression is only allowed in regression mode".into());
+                }
+            }
+            other => return Err(format!("Unsupported verification mode '{other}'")),
+        }
+    }
+    Ok(())
+}
+
+/// Validate that a saved plan is still authorized to run its tests at approval.
+///
+/// Scoped modes require a saved specification and can never widen to the full
+/// suite. Legacy plans without a specification run the full suite and therefore
+/// need the same explicit one-time consent as a fresh full-suite request.
+fn validate_approval_verification(record: &PlanRecord) -> std::result::Result<(), String> {
+    let workers: Vec<Profile> = record.team.iter().skip(1).cloned().collect();
+    match record.verification_mode.as_deref() {
+        Some(mode) => {
+            let Some(spec) = record.verification.as_ref() else {
+                return Err("Requested verification mode has no saved verification plan.".into());
+            };
+            validate_verification_syntax(
+                spec,
+                record.delivery.suite,
+                Some(mode),
+                &workers,
+                record.full_suite_confirmed,
+            )
+        }
+        None => {
+            if let Some(spec) = record.verification.as_ref() {
+                validate_verification_syntax(
+                    spec,
+                    record.delivery.suite,
+                    None,
+                    &workers,
+                    record.full_suite_confirmed,
+                )
+            } else if !record.full_suite_confirmed {
+                Err(
+                    "Full-suite verification requires explicit confirmation on the session request"
+                        .into(),
+                )
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 /// GET /api/sessions/{id}/plan
 pub(super) async fn get_plan(
     State(state): State<DesktopState>,
@@ -496,6 +672,9 @@ pub(super) async fn get_plan(
 pub(super) struct PatchPlanBody {
     revision: u32,
     assignments: Vec<Assignment>,
+    /// Optional edited verification targets. Omitted keeps the stored spec.
+    #[serde(default)]
+    verification: Option<VerificationSpec>,
 }
 
 /// PATCH /api/sessions/{id}/plan
@@ -530,6 +709,16 @@ pub(super) async fn patch_plan(
     let workers: Vec<Profile> = record.team.iter().skip(1).cloned().collect();
     let normalized = crate::parallel::validate_assignments(&body.assignments, &workers)
         .map_err(|message| PlanError::bad_request(message))?;
+    if let Some(spec) = &body.verification {
+        validate_verification_syntax(
+            spec,
+            record.delivery.suite,
+            record.verification_mode.as_deref(),
+            &workers,
+            record.full_suite_confirmed,
+        )
+        .map_err(PlanError::bad_request)?;
+    }
     let updated = state
         .sessions
         .plans
@@ -539,6 +728,11 @@ pub(super) async fn patch_plan(
                 bail!("Plan changed while saving");
             }
             stored.assignments = normalized.clone();
+            if let Some(spec) = body.verification.clone() {
+                stored.verification = Some(spec);
+            }
+            // Every edit, including target or criterion changes, produces a
+            // new revision so stale approvals and evidence cannot reuse it.
             stored.revision = stored.revision.saturating_add(1);
             stored.updated_at_ms = now_ms();
             Ok(())
@@ -632,6 +826,23 @@ pub(super) async fn approve_plan(
             return Err(PlanError::conflict(message, PlanView::from_record(&record)));
         }
         ApprovalDecision::Proceed => {}
+    }
+
+    // Revalidate saved verification authorization and targets right before
+    // approval. Invalid targets keep the plan awaiting review and editable,
+    // while missing consent or a missing specification never widens a run.
+    if let Err(reason) = validate_approval_verification(&record) {
+        return Err(PlanError::conflict(reason, PlanView::from_record(&record)));
+    }
+    if let Some(spec) = &record.verification {
+        if let Err(error) =
+            spec.validate_at(record.delivery.suite, Path::new(&record.workspace), true)
+        {
+            return Err(PlanError::conflict(
+                format!("Verification targets are invalid: {error:#}"),
+                PlanView::from_record(&record),
+            ));
+        }
     }
 
     // Acquire the project execution right before changing any plan state. A
@@ -732,6 +943,8 @@ pub(super) async fn approve_plan(
         "isolate": true,
         "project_scope": true,
         "review_plan": true,
+        "verification_mode": claimed.verification_mode.clone(),
+        "full_suite_confirmed": claimed.full_suite_confirmed,
         "new_baseline": claimed.new_baseline,
         "connection_revisions": claimed.connection_revisions.clone(),
         "revision": claimed.registry_revision,
@@ -748,6 +961,7 @@ pub(super) async fn approve_plan(
         registry_revision: claimed.registry_revision,
         connection_revisions: claimed.connection_revisions.clone(),
         references: claimed.references.clone(),
+        verification: claimed.verification.clone(),
         permit: Some(permit),
     };
     let created = Box::pin(super::create_session_inner(
@@ -1083,6 +1297,12 @@ pub(crate) struct PreparationInput {
     pub hub: HubConfig,
     pub sink: crate::orchestrator::EventSink,
     pub budget: Budget,
+    /// Requested verification mode (`targeted` or `regression`), if any.
+    pub verification_mode: Option<String>,
+    /// Whether the user explicitly confirmed full-suite scope.
+    pub full_suite_confirmed: bool,
+    /// Suite used to validate the planned verification targets.
+    pub suite: crate::delivery::Suite,
 }
 
 /// RAII guard removing the disposable planning snapshot worktree.
@@ -1097,10 +1317,14 @@ impl SnapshotGuard {
         project: &Path,
         project_head: &str,
         data_dir: &Path,
-        session_id: &str,
+        _session_id: &str,
     ) -> Result<Self> {
         let root = data_dir.join("workspaces").join("plan-snapshots");
-        let path = root.join(format!("{}-{}", session_id, uuid::Uuid::new_v4().simple()));
+        // Use a compact random basename instead of session id plus full UUID:
+        // Windows Git rejects long worktree paths with "$GIT_DIR too big", and
+        // a 16-hex-character suffix still keeps snapshot names unique.
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let path = root.join(format!("p{}", &suffix[..16]));
         crate::workspace::git::add_detached_worktree(project, project_head, &path)
             .map_err(|error| anyhow!("Cannot create disposable plan snapshot: {error}"))?;
         Ok(Self {
@@ -1171,22 +1395,39 @@ async fn run_preparation_inner(input: PreparationInput) -> Result<()> {
     plan_hub.workspace = snapshot.path.clone();
     plan_hub.project_scope = true;
     plan_hub.api_files.clear();
-    let assignments = crate::parallel::coding::prepare_plan(
+    let prepared = crate::parallel::coding::prepare_plan_with_verification(
         &plan_hub,
         &input.task,
         &input.lead,
         &input.workers,
         input.sink.clone(),
+        input.verification_mode.as_deref(),
     )
     .await?;
-    let normalized = crate::parallel::validate_assignments(&assignments, &input.workers)
+    let normalized = crate::parallel::validate_assignments(&prepared.assignments, &input.workers)
         .map_err(anyhow::Error::msg)?;
+    let verification = match (input.verification_mode.as_deref(), prepared.verification) {
+        (Some(mode), Some(spec)) => {
+            validate_verification_syntax(
+                &spec,
+                input.suite,
+                Some(mode),
+                &input.workers,
+                input.full_suite_confirmed,
+            )
+            .map_err(anyhow::Error::msg)?;
+            Some(spec)
+        }
+        (Some(_), None) => bail!("Lead planner did not return a verification plan"),
+        (None, _) => None,
+    };
     let report = input.budget.report();
     input.plans.store().update(&input.session_id, |record| {
         if record.status != PlanStatus::Planning {
             bail!("Plan changed while planning");
         }
         record.assignments = normalized.clone();
+        record.verification = verification.clone();
         record.revision = 1;
         record.status = PlanStatus::AwaitingReview;
         record.budget = Some(report.clone());
@@ -1212,6 +1453,8 @@ pub(crate) fn initial_plan_record(
     connection_revisions: HashMap<String, u64>,
     new_baseline: bool,
     budget: Option<BudgetReport>,
+    verification_mode: Option<String>,
+    full_suite_confirmed: bool,
 ) -> PlanRecord {
     let now = now_ms();
     PlanRecord {
@@ -1231,6 +1474,9 @@ pub(crate) fn initial_plan_record(
         budget,
         deadline_ms: None,
         new_baseline,
+        verification: None,
+        verification_mode,
+        full_suite_confirmed,
         execution_id: None,
         continuation_ids: Vec::new(),
         idempotency_key: None,
@@ -1293,6 +1539,9 @@ mod tests {
             budget,
             deadline_ms: None,
             new_baseline: false,
+            verification: None,
+            verification_mode: None,
+            full_suite_confirmed: false,
             execution_id: None,
             continuation_ids: Vec::new(),
             idempotency_key: None,
@@ -1443,5 +1692,80 @@ mod tests {
             execution_budget(&exhausted, 100),
             BudgetCheck::Invalid(_)
         ));
+    }
+
+    fn verification_spec(scope: &str, regression: bool) -> VerificationSpec {
+        VerificationSpec {
+            scope: scope.into(),
+            targets: vec!["shipping.test.js".into()],
+            regression: regression.then(|| crate::delivery::targets::RegressionSpec {
+                case_id: "shipping-100".into(),
+                worker_id: "w1".into(),
+                expected: "fee(100) is 0".into(),
+                path: "shipping.test.js".into(),
+                name: "free shipping at 100".into(),
+                new_file: false,
+            }),
+            reason: "covers the shipping fee".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scoped_modes_never_widen_to_suite_even_with_full_suite_confirmation() {
+        let workers = vec![profile("w1", "api"), profile("w2", "cli")];
+        let suite = crate::delivery::Suite::Node;
+        for (mode, spec) in [
+            ("targeted", verification_spec("suite", false)),
+            ("regression", verification_spec("suite", true)),
+        ] {
+            let error = validate_verification_syntax(&spec, suite, Some(mode), &workers, true)
+                .expect_err("suite scope must be refused for scoped modes");
+            assert!(error.contains("widen"), "{mode}: {error}");
+        }
+        assert!(validate_verification_syntax(
+            &verification_spec("targeted", false),
+            suite,
+            Some("targeted"),
+            &workers,
+            false,
+        )
+        .is_ok());
+        assert!(validate_verification_syntax(
+            &verification_spec("targeted", true),
+            suite,
+            Some("regression"),
+            &workers,
+            false,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn approval_requires_spec_for_mode_and_consent_for_legacy_full_suite() {
+        let mut plan = record(PlanStatus::AwaitingReview, 1, None);
+        // Legacy full-suite plans without recorded consent must not dispatch.
+        assert!(validate_approval_verification(&plan)
+            .unwrap_err()
+            .contains("confirmation"));
+        plan.full_suite_confirmed = true;
+        assert!(validate_approval_verification(&plan).is_ok());
+
+        // A requested scoped mode always requires its saved specification.
+        plan.verification_mode = Some("targeted".into());
+        assert!(validate_approval_verification(&plan)
+            .unwrap_err()
+            .contains("no saved verification plan"));
+        plan.verification = Some(verification_spec("targeted", false));
+        plan.full_suite_confirmed = false;
+        assert!(validate_approval_verification(&plan).is_ok());
+
+        // Regression mode still refuses a suite-scoped spec even with the flag.
+        plan.verification_mode = Some("regression".into());
+        plan.verification = Some(verification_spec("suite", true));
+        plan.full_suite_confirmed = true;
+        assert!(validate_approval_verification(&plan)
+            .unwrap_err()
+            .contains("widen"));
     }
 }

@@ -498,6 +498,7 @@ console.log('FINAL: Fixed shipping.');
             "project": project,
             "peer_review": false,
             "isolate": true,
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),
     )
@@ -521,6 +522,7 @@ console.log('FINAL: Fixed shipping.');
             "profile_id": "codex",
             "peer_review": false,
             "isolate": true,
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),
     )
@@ -562,6 +564,7 @@ console.log('FINAL: Fixed shipping.');
             "project": project,
             "peer_review": false,
             "isolate": true,
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),
     )
@@ -625,6 +628,7 @@ if (role === 'diagnose') {
             "task": "Keep shipping free at 100",
             "peer_review": false,
             "isolate": true,
+            "full_suite_confirmed": true,
             "limits": {"max_agent_calls": 4},
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),
@@ -790,6 +794,7 @@ if (role === 'diagnose') {
             "task": "Keep shipping free at 100",
             "peer_review": false,
             "isolate": true,
+            "full_suite_confirmed": true,
             "limits": {"max_agent_calls": 4},
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),
@@ -992,6 +997,7 @@ async fn diagnosis_is_read_only_and_handback_repairs_with_original_tests_apply_a
             "parent_id": drop_ref["id"],
             "peer_review": false,
             "isolate": true,
+            "full_suite_confirmed": true,
             "limits": {"max_seconds": 120, "max_agent_calls": 6},
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),
@@ -1169,8 +1175,16 @@ async fn diagnosis_is_read_only_and_handback_repairs_with_original_tests_apply_a
     );
 
     let repair_preview_id = repair_preview["preview_id"].as_str().unwrap().to_string();
-    let (status, repair_child) =
-        confirm_handoff(&client, &base, &diagnose_id, &repair_preview_id, "repair-1").await;
+    let (status, repair_child) = post_json(
+        &client,
+        format!("{base}/api/sessions/{diagnose_id}/handoffs"),
+        json!({
+            "preview_id": repair_preview_id,
+            "idempotency_key": "repair-1",
+            "full_suite_confirmed": true
+        }),
+    )
+    .await;
     assert!(status.is_success(), "{status} {repair_child}");
     let repair_id = repair_child["id"].as_str().unwrap().to_string();
     assert_eq!(repair_child["purpose"], "repair");
@@ -1337,6 +1351,7 @@ process.stdout.write(JSON.stringify({
         json!({
             "task": "Fix the fixture",
             "peer_review": false,
+            "full_suite_confirmed": true,
             "limits": {"max_agent_calls": 3},
             "delivery": {"suite": "node", "repairs": 1, "check_only": false}
         }),
@@ -1421,6 +1436,7 @@ console.log('FINAL: Candidate without usage event.');
         json!({
             "task": "Fix the fixture",
             "peer_review": false,
+            "full_suite_confirmed": true,
             "limits": {"max_agent_calls": 3, "max_reported_tokens": 100},
             "delivery": {"suite": "node", "repairs": 1, "check_only": false}
         }),
@@ -1525,6 +1541,7 @@ if (role === 'diagnose') {
             "task": "Keep shipping free at 100",
             "peer_review": false,
             "isolate": true,
+            "full_suite_confirmed": true,
             "limits": {"max_agent_calls": 1},
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),

@@ -23,6 +23,7 @@ use tokio::task::JoinSet;
 
 use crate::config::HubConfig;
 use crate::delivery::api_patch::{self, ApprovedFile};
+use crate::delivery::targets::VerificationSpec;
 use crate::orchestrator::EventSink;
 use crate::registry::Profile;
 
@@ -172,6 +173,14 @@ pub(crate) struct ImplementOutcome {
     pub attribution: ProjectAttribution,
 }
 
+/// Result of the review-planning phase.
+pub(crate) struct PreparedPlan {
+    /// Validated assignments in configured worker order.
+    pub assignments: Vec<Assignment>,
+    /// Optional verification suggestion returned with the same planner call.
+    pub verification: Option<VerificationSpec>,
+}
+
 /// Record one participant as a patch contributor for `path`.
 fn record_contributor(contributors: &mut BTreeMap<String, Vec<String>>, path: &str, id: &str) {
     let entry = contributors.entry(path.to_owned()).or_default();
@@ -222,6 +231,7 @@ async fn run_lead_selection(
 /// The caller provides a disposable snapshot of the project HEAD in
 /// `hub.workspace`. No worker is invoked, no worker worktree is created and no
 /// test baseline is acquired. Returns the validated assignments.
+#[allow(dead_code)]
 pub(crate) async fn prepare_plan(
     hub: &HubConfig,
     task: &str,
@@ -229,6 +239,26 @@ pub(crate) async fn prepare_plan(
     workers: &[Profile],
     sink: EventSink,
 ) -> Result<Vec<Assignment>> {
+    Ok(
+        prepare_plan_with_verification(hub, task, lead, workers, sink, None)
+            .await?
+            .assignments,
+    )
+}
+
+/// Run the review-planning phase, optionally requesting a verification plan.
+///
+/// When `verification_mode` is `Some("targeted")` or `Some("regression")` the
+/// planner prompt asks for a top-level verification object alongside the
+/// assignments and parses both from the same lead response.
+pub(crate) async fn prepare_plan_with_verification(
+    hub: &HubConfig,
+    task: &str,
+    lead: &Profile,
+    workers: &[Profile],
+    sink: EventSink,
+    verification_mode: Option<&str>,
+) -> Result<PreparedPlan> {
     let sink = super::serialize_sink(sink);
     if !hub.project_scope {
         bail!("review_plan requires project_scope parallel coding");
@@ -250,15 +280,26 @@ pub(crate) async fn prepare_plan(
         &sink,
     )
     .await?;
-    let planner_prompt = prompts::project_review_planner_prompt(
-        lead,
-        workers,
-        task,
-        &selected_files,
-        &lead_context,
-        index.manifest(),
-    );
-    run_plan_prompt(
+    let planner_prompt = match verification_mode {
+        Some(mode) => prompts::project_verification_planner_prompt(
+            lead,
+            workers,
+            task,
+            &selected_files,
+            &lead_context,
+            index.manifest(),
+            mode,
+        ),
+        None => prompts::project_review_planner_prompt(
+            lead,
+            workers,
+            task,
+            &selected_files,
+            &lead_context,
+            index.manifest(),
+        ),
+    };
+    let planned = run_plan_prompt(
         hub,
         lead,
         workers,
@@ -268,8 +309,13 @@ pub(crate) async fn prepare_plan(
         parent_budget,
         &sink,
         true,
+        verification_mode,
     )
-    .await
+    .await?;
+    Ok(PreparedPlan {
+        assignments: planned.assignments,
+        verification: planned.verification,
+    })
 }
 
 /// Run one parallel coding turn against the candidate workspace in `hub`.
@@ -405,8 +451,10 @@ pub(crate) async fn implement(
             parent_budget.clone(),
             &sink,
             false,
+            None,
         )
         .await?
+        .assignments
     };
 
     // Queue every worker in deterministic request order before spawning.
@@ -880,17 +928,29 @@ const PLAN_EMPTY_RESPONSE_ERROR: &str = "Lead planner returned an empty response
 const PLAN_INVALID_JSON_OBJECT_ERROR: &str = "Lead planner did not return a valid JSON object";
 const PLAN_MISSING_ASSIGNMENTS_ERROR: &str =
     "Lead planner JSON must contain an 'assignments' array";
+const PLAN_MISSING_VERIFICATION_ERROR: &str =
+    "Lead planner JSON must contain a 'verification' object";
+const PLAN_INVALID_VERIFICATION_ERROR: &str = "Lead planner 'verification' object is invalid";
+
+/// Parsed planner response; verification is present only in verification mode.
+struct PlannedPlan {
+    assignments: Vec<Assignment>,
+    verification: Option<VerificationSpec>,
+}
 
 /// Whether a planner parse failure may be retried once in project scope.
 ///
-/// Only a missing `assignments` array or a malformed/absent JSON object is
-/// retryable. Worker-id and other semantic validation failures are not.
+/// Only a missing `assignments` array, a missing or malformed verification
+/// object or a malformed/absent JSON object is retryable. Worker-id and other
+/// semantic validation failures are not.
 fn is_retryable_plan_parse_failure(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         let message = cause.to_string();
         message.starts_with(PLAN_EMPTY_RESPONSE_ERROR)
             || message.starts_with(PLAN_INVALID_JSON_OBJECT_ERROR)
             || message.starts_with(PLAN_MISSING_ASSIGNMENTS_ERROR)
+            || message.starts_with(PLAN_MISSING_VERIFICATION_ERROR)
+            || message.starts_with(PLAN_INVALID_VERIFICATION_ERROR)
     })
 }
 
@@ -917,7 +977,8 @@ async fn run_plan_prompt(
     budget: Option<crate::runtime::budget::Budget>,
     sink: &EventSink,
     review: bool,
-) -> Result<Vec<Assignment>> {
+    verification_mode: Option<&str>,
+) -> Result<PlannedPlan> {
     emit_parallel(sink, PHASE_PLAN, STATE_QUEUED, lead, task, turn);
     emit_parallel(sink, PHASE_PLAN, STATE_RUNNING, lead, task, turn);
     emit_turn_started(sink, turn, &lead.id);
@@ -934,7 +995,18 @@ async fn run_plan_prompt(
                     call_project_agent(hub, lead, attempt_prompt.clone(), hub.project_scope)
                         .await
                         .map_err(PlanPromptFailure::Call)?;
-                match planner::parse_plan(&output, workers) {
+                let parsed = match verification_mode {
+                    Some(mode) => planner::parse_plan_with_verification(&output, workers, mode)
+                        .map(|(assignments, verification)| PlannedPlan {
+                            assignments,
+                            verification: Some(verification),
+                        }),
+                    None => planner::parse_plan(&output, workers).map(|assignments| PlannedPlan {
+                        assignments,
+                        verification: None,
+                    }),
+                };
+                match parsed {
                     Ok(plan) => return Ok(plan),
                     Err(err) => {
                         let retryable =
@@ -948,10 +1020,15 @@ async fn run_plan_prompt(
                         crate::runtime::budget::can_start_call()
                             .map_err(PlanPromptFailure::Call)?;
                         retried = true;
-                        attempt_prompt = if review {
-                            prompts::project_review_planner_retry_prompt(&planner_prompt)
-                        } else {
-                            prompts::project_planner_retry_prompt(&planner_prompt)
+                        attempt_prompt = match verification_mode {
+                            Some(mode) => prompts::project_verification_planner_retry_prompt(
+                                &planner_prompt,
+                                mode,
+                            ),
+                            None if review => {
+                                prompts::project_review_planner_retry_prompt(&planner_prompt)
+                            }
+                            None => prompts::project_planner_retry_prompt(&planner_prompt),
                         };
                     }
                 }
@@ -966,7 +1043,7 @@ async fn run_plan_prompt(
                 sink,
                 turn,
                 &lead.id,
-                &prompts::plan_trace_summary(plan.len()),
+                &prompts::plan_trace_summary(plan.assignments.len()),
                 duration,
             );
             emit_parallel(sink, PHASE_PLAN, STATE_COMPLETED, lead, task, turn);

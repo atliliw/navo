@@ -477,6 +477,10 @@ function previewModel(data, now = Date.now()) {
     profile_id,
     recipient,
     purpose: data.purpose === 'repair' ? 'repair' : 'diagnose',
+    // Legacy broad repairs require one-shot explicit consent at confirm time.
+    full_suite_confirmation_required: data.full_suite_confirmation_required === true,
+    verification_scope:
+      typeof data.verification_scope === 'string' ? data.verification_scope : '',
     prompt,
     prompt_bytes,
     omissions,
@@ -497,8 +501,21 @@ function previewModel(data, now = Date.now()) {
   };
 }
 
-function handoffPayload(previewId, idempotencyKey) {
-  return { preview_id: previewId, idempotency_key: idempotencyKey };
+// Only a repair preview that explicitly requires full-suite consent can carry
+// `full_suite_confirmed`. Diagnosis previews and blocked previews never widen.
+function handoffFullSuiteRequired(preview) {
+  return (
+    !!preview &&
+    preview.purpose === 'repair' &&
+    preview.full_suite_confirmation_required === true &&
+    !preview.blocked
+  );
+}
+
+function handoffPayload(previewId, idempotencyKey, fullSuiteConfirmed = false) {
+  const payload = { preview_id: previewId, idempotency_key: idempotencyKey };
+  if (fullSuiteConfirmed === true) payload.full_suite_confirmed = true;
+  return payload;
 }
 
 function handoffConfirmLabel(preview) {
@@ -563,6 +580,7 @@ function selectHandoffRecipient(profileId) {
   if (!s || s.busy || s.loading || !profileId || s.profileId === profileId) return;
   s.profileId = profileId;
   s.confirmed = false;
+  s.fullSuiteConfirmed = false;
   s.idemKey = '';
   startHandoffForTarget(s);
 }
@@ -590,6 +608,7 @@ async function loadHandoffCandidateFiles(s) {
   s.error = '';
   s.data = null;
   s.confirmed = false;
+  s.fullSuiteConfirmed = false;
   s.idemKey = '';
   if (handoffState === s) renderHandoffDialog();
   try {
@@ -672,6 +691,7 @@ function renderHandoffApiFiles(parent, s, selectedProfile) {
       else set.delete(file.path);
       s.apiPaths = [...set];
       s.confirmed = false;
+      s.fullSuiteConfirmed = false;
       s.idemKey = '';
       loadHandoffPreview();
     };
@@ -821,7 +841,17 @@ function updateHandoffExpiry() {
       s.confirmed = false;
     }
   }
-  if (send) send.disabled = !s.confirmed || !can;
+  const suiteCheck = el('handoffFullSuiteCheck');
+  const needsFullSuite = handoffFullSuiteRequired(preview);
+  if (suiteCheck) {
+    suiteCheck.disabled = !can;
+    if (!can && suiteCheck.checked && preview.expired) {
+      suiteCheck.checked = false;
+      s.fullSuiteConfirmed = false;
+    }
+  }
+  if (send)
+    send.disabled = !s.confirmed || !can || (needsFullSuite && !s.fullSuiteConfirmed);
 }
 
 function renderHandoffDialog() {
@@ -985,6 +1015,7 @@ function renderHandoffDialog() {
       if (s.busy || s.loading) return;
       s.references = s.references.filter((_, i) => i !== index);
       s.confirmed = false;
+      s.fullSuiteConfirmed = false;
       s.idemKey = '';
       loadHandoffPreview();
     });
@@ -1019,6 +1050,30 @@ function renderHandoffDialog() {
   const confirm = handoffConfirmLabel({ recipient: recipientName });
   node('span', format(confirm.key, confirm.values), '', checkLabel);
 
+  // Legacy broad repair handoffs need a separate, explicit full-suite consent
+  // before the backend accepts confirmation. Diagnosis and blocked previews
+  // never render or send this consent.
+  if (handoffFullSuiteRequired(preview)) {
+    const suiteLabel = node('label', '', 'handoffCheck handoffFullSuiteCheck', confirmBox);
+    const suiteCheck = node('input', '', '', suiteLabel);
+    suiteCheck.type = 'checkbox';
+    suiteCheck.id = 'handoffFullSuiteCheck';
+    suiteCheck.checked = !!s.fullSuiteConfirmed;
+    suiteCheck.disabled = !preview.canConfirm || s.busy || s.loading;
+    suiteCheck.onchange = () => {
+      s.fullSuiteConfirmed = suiteCheck.checked;
+      updateHandoffExpiry();
+    };
+    node(
+      'span',
+      t(
+        'Confirm that this repair handoff will run the full test suite, including the preserved original tests.'
+      ),
+      '',
+      suiteLabel,
+    );
+  }
+
   const actions = node('div', '', 'handoffActions', body);
   const cancel = action(actions, 'Cancel', closeHandoffDialog, 'subtle');
   cancel.disabled = s.busy;
@@ -1037,7 +1092,12 @@ function renderHandoffDialog() {
   const send = action(actions, '', () => submitHandoff(), 'primary handoffSend');
   send.id = 'handoffSend';
   send.textContent = s.busy ? t('Sending…') : format('Send to {name}', { name: recipientName });
-  send.disabled = !s.confirmed || !preview.canConfirm || s.busy || s.loading;
+  send.disabled =
+    !s.confirmed ||
+    !preview.canConfirm ||
+    s.busy ||
+    s.loading ||
+    (handoffFullSuiteRequired(preview) && !s.fullSuiteConfirmed);
   if (preview.blocked) send.title = handoffBackendText(preview.blocked);
   else if (preview.expired) send.title = t('Preview expired. Refresh before confirming.');
   updateHandoffExpiry();
@@ -1063,6 +1123,7 @@ async function loadHandoffPreview() {
   s.error = '';
   s.data = null;
   s.confirmed = false;
+  s.fullSuiteConfirmed = false;
   s.idemKey = '';
   if (needsApiFiles && !s.apiPaths.length) {
     s.loading = false;
@@ -1158,6 +1219,7 @@ function openHandoffPreview(run, purpose = 'diagnose', profileId = null) {
     busy: false,
     error: '',
     confirmed: false,
+    fullSuiteConfirmed: false,
     idemKey: '',
     usage: null,
     timer: null,
@@ -1183,13 +1245,24 @@ async function submitHandoff() {
     if (preview?.expired) warn(t('Preview expired. Refresh before confirming.'));
     return;
   }
+  const needsFullSuite = handoffFullSuiteRequired(preview);
+  const fullSuiteConfirmed =
+    needsFullSuite && preview.purpose === 'repair' && !preview.blocked && s.fullSuiteConfirmed === true;
+  if (needsFullSuite && !fullSuiteConfirmed) {
+    warn(
+      t(
+        'Confirm that this repair handoff will run the full test suite, including the preserved original tests.'
+      ),
+    );
+    return;
+  }
   if (!s.idemKey) s.idemKey = handoffIdempotencyKey();
   s.busy = true;
   renderHandoffDialog();
   try {
     const record = await api(
       'sessions/' + encodeURIComponent(s.run.id) + '/handoffs',
-      handoffPayload(preview.preview_id, s.idemKey),
+      handoffPayload(preview.preview_id, s.idemKey, fullSuiteConfirmed),
     );
     if (handoffState !== s) return;
     closeHandoffDialog();
@@ -1247,6 +1320,7 @@ if (typeof module !== 'undefined')
     previewBudgetUsed,
     handoffRiskWarning,
     previewModel,
+    handoffFullSuiteRequired,
     handoffPayload,
     handoffConfirmLabel,
   };

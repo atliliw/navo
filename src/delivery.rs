@@ -5,6 +5,12 @@ mod baseline;
 pub mod context;
 pub mod diagnose;
 mod diagnostics;
+mod node_events;
+pub mod regression;
+mod scratch;
+pub mod targets;
+pub mod verification;
+use self::targets::VerificationSpec;
 use crate::agent::{run_delivery_turn, AgentTurnInput};
 use crate::config::HubConfig;
 use crate::orchestrator::{CollaborationEvent as Event, EventSink};
@@ -114,29 +120,100 @@ fn tail(s: &str, n: usize) -> &str {
     &s[s.ceil_char_boundary(s.len().saturating_sub(n))..]
 }
 
+/// How often scoped runners sample free space on the temporary and candidate
+/// volumes while a child process is running.
+const DISK_GUARD_INTERVAL: Duration = Duration::from_millis(500);
+/// Upper bound for Cargo build parallelism in scoped runs.
+const MAX_CARGO_JOBS: usize = 4;
+
+/// Bounded Cargo job count for targeted builds so verification cannot
+/// saturate every core or balloon concurrent compiler memory use.
+fn cargo_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|jobs| jobs.get())
+        .unwrap_or(1)
+        .clamp(1, MAX_CARGO_JOBS)
+}
+
+/// Clean up a scratch guard explicitly and report any failure.
+fn cleanup_scratch(scratch: Option<scratch::Scratch>) -> Option<String> {
+    let scratch = scratch?;
+    match scratch.cleanup() {
+        Ok(()) => None,
+        Err(error) => {
+            let message = format!("{error:#}");
+            eprintln!("navo: could not clean verification scratch directory: {message}");
+            Some(message)
+        }
+    }
+}
+
+fn cleanup_suffix(message: &Option<String>) -> String {
+    match message {
+        Some(message) => format!(" (cleanup failed: {message})"),
+        None => String::new(),
+    }
+}
+
+enum RunStop {
+    Timeout,
+    LowDisk,
+}
+
 async fn check(
     path: &Path,
     exe: &Path,
     suite: Suite,
     timeout: Duration,
     replay_from: Option<&Path>,
+    spec: Option<&VerificationSpec>,
 ) -> Result<Check> {
     budget::check_alive()?;
+    // Validate exact targets against the directory the runner actually uses.
+    // During replay that is the temporary copy (`path`), not only the
+    // original candidate root, so selected paths are re-checked at the real
+    // replay root before any process starts.
+    let spec_args = match spec {
+        Some(spec) => {
+            spec.validate_at(suite, path, false)?;
+            verification::ensure_free_space(path)?;
+            verification::ensure_free_space(&std::env::temp_dir())?;
+            Some(spec.args(suite)?)
+        }
+        None => None,
+    };
     let (timeout, budget_limited) = match budget::remaining() {
         Some(remaining) if remaining <= timeout => (remaining, true),
         _ => (timeout, false),
     };
     let start = Instant::now();
+    // Cargo targeted runs compile into a per-invocation owned scratch
+    // directory so shared project caches and other tasks are never touched.
+    let isolated_cargo_scratch = if spec.is_some() && suite == Suite::Cargo {
+        Some(scratch::Scratch::create(
+            path,
+            scratch::DEFAULT_MIN_FREE_BYTES,
+        )?)
+    } else {
+        None
+    };
     let mut command = tokio::process::Command::new(exe);
     command
         .current_dir(path)
-        .args(suite.command().1)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env("NO_COLOR", "1")
         .env("PYTHONIOENCODING", "utf-8");
+    match &spec_args {
+        Some(args) => {
+            command.args(args);
+        }
+        None => {
+            command.args(suite.command().1);
+        }
+    }
     if let Some(root) = replay_from {
         match suite {
             Suite::Cargo => {
@@ -145,8 +222,10 @@ async fn check(
                 command
                     .current_dir(root)
                     .arg("--manifest-path")
-                    .arg(path.join("Cargo.toml"))
-                    .env("CARGO_TARGET_DIR", path.join("target"));
+                    .arg(path.join("Cargo.toml"));
+                if isolated_cargo_scratch.is_none() {
+                    command.env("CARGO_TARGET_DIR", path.join("target"));
+                }
             }
             Suite::Node => {
                 // CommonJS can reuse installed packages without copying
@@ -156,26 +235,123 @@ async fn check(
             Suite::Python => {}
         }
     }
+    // Targeted Cargo builds stay offline, produce no debug info, and bound
+    // parallelism in addition to the fixed `--locked` arguments.
+    let targeted_cargo = suite == Suite::Cargo && spec.is_some_and(|spec| spec.scope == "targeted");
+    if targeted_cargo {
+        command
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .env("CARGO_PROFILE_TEST_DEBUG", "0")
+            .env("CARGO_BUILD_JOBS", cargo_jobs().to_string());
+    }
+    if let Some(scratch) = &isolated_cargo_scratch {
+        command
+            .env("CARGO_TARGET_DIR", scratch.path().join("target"))
+            .env("CARGO_INCREMENTAL", "0");
+    }
+    // Scoped Cargo/Node runs guard both the temporary and candidate volumes
+    // while the child is active; legacy broad runs keep their old behavior.
+    let monitor_disk = spec.is_some() && matches!(suite, Suite::Cargo | Suite::Node);
+    let disk_paths: Vec<PathBuf> = if monitor_disk {
+        let mut paths = vec![std::env::temp_dir(), path.to_path_buf()];
+        if let Some(root) = replay_from {
+            paths.push(root.to_path_buf());
+        }
+        paths
+    } else {
+        Vec::new()
+    };
     #[cfg(windows)]
     command.creation_flags(0x08000000);
-    let mut child = command.spawn().context("Cannot launch test runner")?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let cleanup = cleanup_scratch(isolated_cargo_scratch);
+            return Err(error)
+                .with_context(|| format!("Cannot launch test runner{}", cleanup_suffix(&cleanup)));
+        }
+    };
     #[cfg(windows)]
-    let _job = crate::runtime::process_tree::attach(&child)?;
+    let mut job = match crate::runtime::process_tree::attach(&child) {
+        Ok(job) => Some(job),
+        Err(error) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let cleanup = cleanup_scratch(isolated_cargo_scratch);
+            return Err(error).with_context(|| {
+                format!(
+                    "Cannot attach test runner process guard{}",
+                    cleanup_suffix(&cleanup)
+                )
+            });
+        }
+    };
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let output = match tokio::time::timeout(timeout, async {
-        tokio::try_join!(child.wait(), capture_tail(stdout), capture_tail(stderr))
-    })
-    .await
-    {
-        Ok(result) => result?,
-        Err(_) if budget_limited => {
-            budget::stop(budget::STOP_MAX_SECONDS);
-            bail!("Test runner timed out: execution time limit reached");
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut guard_interval = tokio::time::interval(DISK_GUARD_INTERVAL);
+    guard_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let outcome: std::result::Result<
+        std::io::Result<(std::process::ExitStatus, String, String)>,
+        RunStop,
+    > = {
+        let run =
+            async { tokio::try_join!(child.wait(), capture_tail(stdout), capture_tail(stderr)) };
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                result = &mut run => break Ok(result),
+                _ = tokio::time::sleep_until(deadline) => break Err(RunStop::Timeout),
+                _ = guard_interval.tick(), if monitor_disk => {
+                    let low = disk_paths.iter().any(|root| {
+                        crate::delivery::targets::free_bytes(root).is_some_and(|free| {
+                            free < crate::delivery::targets::MIN_FREE_BYTES
+                        })
+                    });
+                    if low {
+                        break Err(RunStop::LowDisk);
+                    }
+                }
+            }
         }
-        Err(_) => bail!("Test runner timed out"),
     };
-    let (status, out, err) = output;
+    // On timeout, low disk, or any error, kill the whole process tree and
+    // await the child before removing temporary files.
+    let abnormal = !matches!(&outcome, Ok(Ok(_)));
+    if abnormal {
+        #[cfg(windows)]
+        drop(job.take());
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+    // Closing the job on normal exit also terminates any leftover descendants
+    // before scratch cleanup removes their files.
+    #[cfg(windows)]
+    drop(job.take());
+    let cleanup = cleanup_scratch(isolated_cargo_scratch);
+    let (status, out, err) = match outcome {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            bail!("Test runner failed: {error}{}", cleanup_suffix(&cleanup));
+        }
+        Err(RunStop::Timeout) if budget_limited => {
+            budget::stop(budget::STOP_MAX_SECONDS);
+            bail!(
+                "Test runner timed out: execution time limit reached{}",
+                cleanup_suffix(&cleanup)
+            );
+        }
+        Err(RunStop::Timeout) => {
+            bail!("Test runner timed out{}", cleanup_suffix(&cleanup));
+        }
+        Err(RunStop::LowDisk) => {
+            bail!(
+                "Not enough free disk space to run verification tests{}",
+                cleanup_suffix(&cleanup)
+            );
+        }
+    };
     let tests = suite.count(&out, &err);
     let passed = status.success() && tests > 0;
     let problem = if !status.success() {
@@ -190,23 +366,331 @@ async fn check(
     if suite == Suite::Cargo && !status.success() && diagnostic.case.is_none() {
         diagnostic.compiler_error(&err);
     }
+    let command_label = match &spec_args {
+        Some(args) => format!("{} {}", suite.command().0, args.join(" ")),
+        None if suite == Suite::Cargo && replay_from.is_some() => {
+            format!("{} --manifest-path <replay>/Cargo.toml", suite.label())
+        }
+        None => suite.label(),
+    };
+    let mut log = format!("{}\n{}", tail(&out, 9000), tail(&err, 6000))
+        .trim()
+        .to_owned();
+    if let Some(message) = &cleanup {
+        log.push_str(&format!("\nCleanup failed: {message}"));
+    }
     Ok(Check {
         original: None,
         diagnostic,
-        command: if suite == Suite::Cargo && replay_from.is_some() {
-            format!("{} --manifest-path <replay>/Cargo.toml", suite.label())
-        } else {
-            suite.label()
-        },
+        command: command_label,
         exit_code: status.code(),
         duration_ms: start.elapsed().as_millis() as u64,
         passed,
         tests,
         problem,
-        log: format!("{}\n{}", tail(&out, 9000), tail(&err, 6000))
-            .trim()
-            .to_owned(),
+        log,
     })
+}
+
+/// Run one spec-driven check through the shared validation and runner path.
+///
+/// In-crate callers such as the regression demo use this wrapper so they exercise
+/// the same targeted command construction, timeout handling and pass counting
+/// as normal verified delivery.
+pub(crate) async fn run_targeted_check(
+    root: &Path,
+    suite: Suite,
+    timeout: Duration,
+    spec: &VerificationSpec,
+) -> Result<Check> {
+    let exe = executable(suite.command().0)?;
+    check(root, &exe, suite, timeout, None, Some(spec)).await
+}
+
+/// List original test files that differ from the captured snapshot.
+fn changed_original_tests(baseline: &Snapshot, root: &Path) -> Vec<String> {
+    let mut changed = Vec::new();
+    for (relative, original) in &baseline.files {
+        let current = std::fs::read(root.join(relative)).ok();
+        if current.as_deref() != Some(original.as_slice()) {
+            changed.push(relative.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    changed
+}
+
+/// Targeted verification only authorizes the declared test targets. Changing
+/// or deleting an original test outside that approved list must block before
+/// any replay silently widens the run.
+fn enforce_unrelated_test_changes(
+    spec: &VerificationSpec,
+    root: &Path,
+    baseline: &Snapshot,
+) -> Result<()> {
+    if spec.scope != "targeted" {
+        return Ok(());
+    }
+    for path in changed_original_tests(baseline, root) {
+        if !verification::target_covers_original_test(spec, root, &path) {
+            bail!("Original test file changed outside the approved verification targets: {path}");
+        }
+    }
+    Ok(())
+}
+
+fn check_after_status(check: &Check) -> &'static str {
+    if check.passed {
+        "passed"
+    } else if check.diagnostic.failed.unwrap_or(0) > 0 {
+        "assertion_failed"
+    } else {
+        "unknown"
+    }
+}
+
+fn targeted_report(
+    spec: &VerificationSpec,
+    check: &Check,
+    test_digest: String,
+    elapsed_ms: u64,
+) -> regression::VerificationReport {
+    let protected_passed = check.passed;
+    regression::VerificationReport {
+        spec: spec.clone(),
+        outcome: if protected_passed {
+            "target_passed".into()
+        } else {
+            "target_failed".into()
+        },
+        before: "not_run".into(),
+        after: check_after_status(check).into(),
+        detail: check
+            .problem
+            .clone()
+            .or_else(|| check.diagnostic.detail.clone())
+            .unwrap_or_else(|| {
+                if protected_passed {
+                    "Targeted verification tests passed".into()
+                } else {
+                    "Targeted verification tests failed".into()
+                }
+            }),
+        elapsed_ms,
+        test_digest,
+        protected_passed,
+        ..Default::default()
+    }
+}
+
+fn failure_report(
+    spec: &VerificationSpec,
+    detail: String,
+    test_digest: String,
+    elapsed_ms: u64,
+) -> regression::VerificationReport {
+    regression::VerificationReport {
+        spec: spec.clone(),
+        outcome: "inconclusive".into(),
+        before: "unknown".into(),
+        after: "not_run".into(),
+        detail,
+        elapsed_ms,
+        test_digest,
+        protected_passed: false,
+        ..Default::default()
+    }
+}
+
+/// Publish the final report for a verification attempt after protected checks
+/// completed. Regression reports keep the conclusion from `regression::compare`
+/// and only receive the protection result; targeted-only plans synthesize the
+/// target outcome from the protected check.
+fn finalize_verification_report(
+    spec: &VerificationSpec,
+    check: &Check,
+    baseline_digest: &str,
+    elapsed_ms: u64,
+    mut regression_report: Option<regression::VerificationReport>,
+) {
+    if let Some(report) = regression_report.as_mut() {
+        report.protected_passed = check.passed;
+        verification::set_report(report.clone());
+        return;
+    }
+    let report = targeted_report(spec, check, baseline_digest.to_owned(), elapsed_ms);
+    verification::set_report(report);
+}
+
+/// Build an original-test snapshot from the candidate's pinned Git base commit.
+///
+/// Recheck runs on the existing candidate worktree without a cached snapshot;
+/// the base commit holds the original protected test files.
+fn snapshot_from_commit(
+    project: &Path,
+    root: &Path,
+    base_commit: &str,
+    suite: Suite,
+) -> Result<Arc<Snapshot>> {
+    let listing = crate::workspace::git::run_git_os(
+        root,
+        &crate::workspace::git::string_args(&[
+            "-c",
+            "core.quotepath=false",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            base_commit,
+        ]),
+        &[],
+    )?;
+    if !listing.success {
+        bail!(
+            "Cannot list original tests at the base commit: {}",
+            listing.stderr_text()
+        );
+    }
+    let mut files = std::collections::BTreeMap::new();
+    for raw in listing.stdout.split(|byte| *byte == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(raw).trim().to_owned();
+        if path.is_empty() || !crate::workspace::patch::is_protected_test_path(&path, suite) {
+            continue;
+        }
+        let shown = crate::workspace::git::run_git_os(
+            root,
+            &crate::workspace::git::string_args(&["show", &format!("{base_commit}:{path}")]),
+            &[],
+        )?;
+        if !shown.success {
+            bail!(
+                "Cannot read original test at the base commit: {path}: {}",
+                shown.stderr_text()
+            );
+        }
+        files.insert(PathBuf::from(path), shown.stdout);
+    }
+    let identity = crate::workspace::stable_project_identity(project);
+    Ok(Arc::new(Snapshot::from_files(&identity, suite, files)))
+}
+
+/// Re-run targeted/regression verification on an existing candidate worktree.
+///
+/// Returns the verification report and the acceptance input derived from the
+/// real run so the workspace can transition the candidate through its normal
+/// evidence gates.
+pub(crate) async fn recheck_candidate(
+    root: &Path,
+    project: &Path,
+    base_commit: &str,
+    suite: Suite,
+    spec: VerificationSpec,
+    timeout: Duration,
+) -> Result<(
+    regression::VerificationReport,
+    crate::workspace::AcceptanceInput,
+)> {
+    verification::scope(spec.clone(), async move {
+        let started = Instant::now();
+        let exe = executable(suite.command().0)?;
+        let baseline = snapshot_from_commit(project, root, base_commit, suite)?;
+        let current = Box::pin(check(root, &exe, suite, timeout, None, Some(&spec))).await?;
+        let original = baseline.compare(root, suite).await?;
+        enforce_unrelated_test_changes(&spec, root, &baseline)?;
+
+        let mut report = if spec.regression.is_some() {
+            regression::compare(root, &spec, timeout).await?
+        } else {
+            regression::VerificationReport {
+                spec: spec.clone(),
+                ..Default::default()
+            }
+        };
+
+        let mut current_passed = current.passed;
+        let mut original_tests_passed = None;
+        let mut replay_required = original.changed > 0 || original.removed > 0;
+        let mut protected_passed = current.passed;
+        let mut detail = current
+            .problem
+            .clone()
+            .or_else(|| current.diagnostic.detail.clone());
+        if current.passed && original.changed > 0 {
+            let copy = baseline.prepare(root).await?;
+            let mut replay = Box::pin(check(
+                copy.path(),
+                &exe,
+                suite,
+                timeout,
+                Some(root),
+                Some(&spec),
+            ))
+            .await?;
+            if !replay.passed && replay.diagnostic.failed.unwrap_or(0) == 0 {
+                replay.problem = Some("Original tests could not run in the temporary copy".into());
+            }
+            if replay.passed && (original.removed > 0 || replay.tests > current.tests) {
+                replay.passed = false;
+                replay.problem = Some(
+                    "Original test files or passing cases are missing from the submitted suite"
+                        .into(),
+                );
+            }
+            protected_passed = replay.passed;
+            original_tests_passed = Some(replay.passed);
+            if !replay.passed {
+                current_passed = false;
+                detail = replay.problem.clone();
+            }
+        } else if original.changed > 0 || original.removed > 0 {
+            protected_passed = false;
+            original_tests_passed = Some(false);
+            replay_required = true;
+        }
+        if spec.regression.is_some() {
+            report.protected_passed = protected_passed && current_passed;
+            if report.test_digest.is_empty() {
+                report.test_digest = baseline.digest.clone();
+            }
+        } else {
+            let passed = protected_passed && current_passed;
+            report.spec = spec.clone();
+            report.outcome = if passed {
+                "target_passed".into()
+            } else {
+                "target_failed".into()
+            };
+            report.before = "not_run".into();
+            report.after = if passed {
+                "passed".into()
+            } else if current.diagnostic.failed.unwrap_or(0) > 0 {
+                "assertion_failed".into()
+            } else {
+                "unknown".into()
+            };
+            report.detail = detail.clone().unwrap_or_else(|| {
+                if passed {
+                    "Targeted verification tests passed".into()
+                } else {
+                    "Targeted verification tests failed".into()
+                }
+            });
+            report.elapsed_ms = started.elapsed().as_millis() as u64;
+            report.test_digest = baseline.digest.clone();
+            report.protected_passed = passed;
+        }
+        verification::set_report(report.clone());
+        let input = crate::workspace::AcceptanceInput {
+            current_tests_passed: current_passed && protected_passed,
+            original_tests_passed,
+            original_replay_required: replay_required,
+            original_test_digest: Some(baseline.digest.clone()),
+        };
+        Ok((report, input))
+    })
+    .await
 }
 
 /// Role suffix appended by the delivery layer to a normal agent turn.
@@ -512,7 +996,13 @@ impl Run<'_> {
             budget::remaining(),
         );
         let root = &self.hub.workspace;
-        let mut current = match Box::pin(check(root, exe, suite, limit, None)).await {
+        let spec = verification::current_spec();
+        if spec.is_some() {
+            verification::clear_report();
+        }
+        let started = Instant::now();
+        let mut current = match Box::pin(check(root, exe, suite, limit, None, spec.as_ref())).await
+        {
             Ok(r) => r,
             Err(e) => return self.blocked(suite, e, None),
         };
@@ -522,28 +1012,112 @@ impl Run<'_> {
         };
         current.original = Some(original.clone());
         self.stage("tested", Some(current.clone()))?;
+        if let Some(spec) = &spec {
+            if let Err(error) = enforce_unrelated_test_changes(spec, root, baseline) {
+                let report = failure_report(
+                    spec,
+                    format!("{error:#}"),
+                    baseline.digest.clone(),
+                    started.elapsed().as_millis() as u64,
+                );
+                verification::set_report(report);
+                return self.blocked(suite, error, Some(original));
+            }
+        }
+        // Regression comparison runs the same test on the base commit and the
+        // candidate. Its baseline assertion failure is comparison data, not a
+        // repairable candidate failure.
+        let mut regression_report: Option<regression::VerificationReport> = None;
+        if let Some(spec) = &spec {
+            if spec.regression.is_some() {
+                match regression::compare(root, spec, limit).await {
+                    Ok(mut report) => {
+                        report.protected_passed = false;
+                        verification::set_report(report.clone());
+                        if matches!(
+                            report.outcome.as_str(),
+                            "regressed" | "inconclusive" | "unknown"
+                        ) {
+                            let message = verification::proof_gap(spec, Some(&report))
+                                .map(|gap| gap.message().to_owned())
+                                .unwrap_or_else(|| "Regression verification failed".into());
+                            return self.blocked(suite, anyhow::anyhow!(message), Some(original));
+                        }
+                        regression_report = Some(report);
+                    }
+                    Err(error) => {
+                        let detail = format!("Regression verification could not run: {error:#}");
+                        let report = failure_report(
+                            spec,
+                            detail.clone(),
+                            baseline.digest.clone(),
+                            started.elapsed().as_millis() as u64,
+                        );
+                        verification::set_report(report);
+                        return self.blocked(suite, anyhow::anyhow!(detail), Some(original));
+                    }
+                }
+            }
+        }
         // New test files are welcome. Only an edit or deletion of an
         // original file needs an additional runner invocation.
         if !current.passed || original.changed == 0 {
+            if let Some(spec) = &spec {
+                finalize_verification_report(
+                    spec,
+                    &current,
+                    &baseline.digest,
+                    started.elapsed().as_millis() as u64,
+                    regression_report,
+                );
+            }
             return Ok(current);
         }
         self.stage("replay", None)?;
         original.replay = true;
         let result = Box::pin(async {
             let copy = Box::pin(baseline.prepare(root)).await?;
-            Box::pin(check(copy.path(), exe, suite, limit, Some(root))).await
+            Box::pin(check(
+                copy.path(),
+                exe,
+                suite,
+                limit,
+                Some(root),
+                spec.as_ref(),
+            ))
+            .await
         })
         .await;
         let mut replay = match result {
             Ok(report) => report,
-            Err(e) => return self.blocked(suite, e, Some(original)),
+            Err(e) => {
+                if let Some(spec) = &spec {
+                    let report = failure_report(
+                        spec,
+                        format!("{e:#}"),
+                        baseline.digest.clone(),
+                        started.elapsed().as_millis() as u64,
+                    );
+                    verification::set_report(report);
+                }
+                return self.blocked(suite, e, Some(original));
+            }
         };
         replay.original = Some(original.clone());
         // Without a failing case there is no evidence of a regression.
         // Do not spend the repair budget fixing a broken replay environment.
         if !replay.passed && replay.diagnostic.failed.unwrap_or(0) == 0 {
             replay.problem = Some("Original tests could not run in the temporary copy".into());
-            self.stage("blocked", Some(replay))?;
+            self.stage("blocked", Some(replay.clone()))?;
+            if let Some(spec) = &spec {
+                let report = failure_report(
+                    spec,
+                    replay.problem.clone().unwrap_or_default(),
+                    baseline.digest.clone(),
+                    started.elapsed().as_millis() as u64,
+                );
+                verification::set_report(report);
+            }
             bail!("Original tests could not run in the temporary copy");
         }
         if replay.passed && (original.removed > 0 || replay.tests > current.tests) {
@@ -553,6 +1127,15 @@ impl Run<'_> {
             );
         }
         self.stage("replayed", Some(replay.clone()))?;
+        if let Some(spec) = &spec {
+            finalize_verification_report(
+                spec,
+                &replay,
+                &baseline.digest,
+                started.elapsed().as_millis() as u64,
+                regression_report,
+            );
+        }
         Ok(replay)
     }
 
@@ -562,6 +1145,16 @@ impl Run<'_> {
         error: anyhow::Error,
         original: Option<Box<Comparison>>,
     ) -> Result<T> {
+        if let Some(spec) = verification::current_spec() {
+            if verification::current_report().is_none() {
+                verification::set_report(failure_report(
+                    &spec,
+                    format!("{error:#}"),
+                    String::new(),
+                    0,
+                ));
+            }
+        }
         self.stage(
             "blocked",
             Some(Check {
@@ -1004,6 +1597,25 @@ async fn execute(
                     feedback = format!("Reviewer requested changes:\n{review}");
                 }
                 _ => bail!("Reviewer returned no unambiguous APPROVE or REVISE verdict"),
+            }
+        }
+        // Verification proof is a separate acceptance gate from the runner
+        // exit status. Unreproduced tests are never sent to automatic repair;
+        // the user must strengthen the regression test instead.
+        if let (Some(spec), Some(verification_report)) =
+            (verification::current_spec(), verification::current_report())
+        {
+            if let Some(gap) = verification::proof_gap(&spec, Some(&verification_report)) {
+                if verification_report.outcome == "not_reproduced" {
+                    bail!(
+                        "Regression test was not reproduced on the original commit: {}",
+                        gap.message()
+                    );
+                }
+                if report.passed {
+                    report.passed = false;
+                    report.problem = Some(gap.message().to_owned());
+                }
             }
         }
         if report.passed && approved {

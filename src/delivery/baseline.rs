@@ -40,7 +40,9 @@ pub struct Comparison {
 
 pub(crate) struct Snapshot {
     pub digest: String,
-    files: BTreeMap<PathBuf, Vec<u8>>,
+    /// Original test contents keyed by project-relative path. Visible to the
+    /// parent delivery module so it can build snapshots from Git commits.
+    pub(super) files: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -259,7 +261,13 @@ impl Snapshot {
         Ok(Self::from_files(identity, suite, files))
     }
 
-    fn from_files(identity: &Path, suite: Suite, files: BTreeMap<PathBuf, Vec<u8>>) -> Self {
+    /// Build a snapshot and digest from an explicit map of original test
+    /// files. Shared with delivery snapshot reconstruction from a base commit.
+    pub(super) fn from_files(
+        identity: &Path,
+        suite: Suite,
+        files: BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Self {
         let mut hash = Sha256::new();
         let mut field = |data: &[u8]| {
             hash.update((data.len() as u64).to_le_bytes());

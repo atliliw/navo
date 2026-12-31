@@ -19,6 +19,9 @@ use super::git::{self, literal_pathspec, run_git_os, string_args};
 use super::lifecycle::LifecycleState;
 use super::patch::{is_protected_test_path, PatchRecord};
 use super::WorkspaceError;
+use crate::delivery::regression::VerificationReport;
+use crate::delivery::targets::VerificationSpec;
+use crate::delivery::verification::{self, VerificationGap};
 use crate::delivery::Suite;
 
 const MAX_BASELINE_DIFF_BYTES: usize = 64 * 1024;
@@ -282,6 +285,16 @@ pub struct AcceptanceEvidence {
     pub recorded_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Whether any changed test file was modified or deleted in the base tree
+    /// and therefore requires original-test replay. New test files do not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_changes_require_replay: Option<bool>,
+    /// Required verification policy for this candidate, when the plan has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_spec: Option<VerificationSpec>,
+    /// Structured verification proof bound to this candidate fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationReport>,
 }
 
 /// Lifecycle disposition produced by evaluating acceptance evidence.
@@ -303,15 +316,38 @@ pub fn evaluate_acceptance(
     input: &AcceptanceInput,
     recorded_at_ms: u64,
 ) -> (AcceptanceEvidence, AcceptanceVerdict) {
+    evaluate_acceptance_with_verification(patch, input, recorded_at_ms, None, None)
+}
+
+/// Evaluate acceptance including an optional required verification policy and
+/// its structured proof report.
+///
+/// Legacy callers keep [`evaluate_acceptance`] unchanged. Plans with targeted
+/// or regression verification pass their approved specification here so the
+/// persisted evidence binds the proof to the candidate fingerprint and base
+/// commit alongside the existing test checks.
+pub fn evaluate_acceptance_with_verification(
+    patch: &PatchRecord,
+    input: &AcceptanceInput,
+    recorded_at_ms: u64,
+    verification_spec: Option<&VerificationSpec>,
+    verification_report: Option<&VerificationReport>,
+) -> (AcceptanceEvidence, AcceptanceVerdict) {
     let test_changes = patch.test_changes();
     let blocking_exclusions: Vec<String> = patch
         .blocking_exclusions()
         .into_iter()
         .map(|entry| entry.path.clone())
         .collect();
-    let requires_replay = input.original_replay_required || !test_changes.is_empty();
+    // New test files are welcome and were never part of the original test
+    // snapshot; only modified or deleted original test files need replay.
+    let test_changes_require_replay = patch
+        .files
+        .iter()
+        .any(|file| file.is_test && file.status != super::patch::FileStatus::Added);
+    let requires_replay = input.original_replay_required || test_changes_require_replay;
 
-    let (verdict, reason) = if !blocking_exclusions.is_empty() {
+    let (mut verdict, mut reason) = if !blocking_exclusions.is_empty() {
         (
             AcceptanceVerdict::Blocked,
             Some(format!(
@@ -343,6 +379,32 @@ pub fn evaluate_acceptance(
         (AcceptanceVerdict::Accepted, None)
     };
 
+    if let Some(spec) = verification_spec {
+        let gap = verification::proof_gap(spec, verification_report)
+            .or_else(|| patch_proof_gap(spec, patch));
+        if let Some(gap) = gap {
+            let gap_verdict = if gap.is_blocked() {
+                AcceptanceVerdict::Blocked
+            } else {
+                AcceptanceVerdict::NeedsRepair
+            };
+            // Verification can only make acceptance stricter.
+            if verdict != AcceptanceVerdict::Blocked
+                && (verdict == AcceptanceVerdict::Accepted
+                    || gap_verdict == AcceptanceVerdict::Blocked)
+            {
+                verdict = gap_verdict;
+                reason = Some(match reason {
+                    Some(existing) if existing != gap.message() => {
+                        format!("{existing}; {}", gap.message())
+                    }
+                    Some(existing) => existing,
+                    None => gap.message().to_owned(),
+                });
+            }
+        }
+    }
+
     let evidence = AcceptanceEvidence {
         candidate_fingerprint: patch.fingerprint.clone(),
         base_commit: patch.base_commit.clone(),
@@ -355,8 +417,63 @@ pub fn evaluate_acceptance(
         blocking_exclusions,
         recorded_at_ms,
         reason,
+        test_changes_require_replay: Some(test_changes_require_replay),
+        verification_spec: verification_spec.cloned(),
+        verification: verification_report.cloned(),
     };
     (evidence, verdict)
+}
+
+/// Patch-level proof restrictions: a regression proof may not consist only of
+/// test edits, the declared regression test must be new or left untouched, and
+/// targeted plans reject test changes outside their approved targets.
+pub(crate) fn patch_proof_gap(
+    spec: &VerificationSpec,
+    patch: &PatchRecord,
+) -> Option<VerificationGap> {
+    if let Some(regression) = &spec.regression {
+        if !patch.files.is_empty() && patch.files.iter().all(|file| file.is_test) {
+            return Some(VerificationGap::Blocked(
+                "Verification proof requires a change outside test files".to_owned(),
+            ));
+        }
+        if regression.new_file {
+            match patch.file(&regression.path) {
+                Some(file)
+                    if file.status == super::patch::FileStatus::Added
+                        && verification::normalize_path(&file.path)
+                            == verification::normalize_path(&regression.path) =>
+                {
+                    if !file.is_test {
+                        return Some(VerificationGap::Blocked(
+                            "The declared new regression test is not a test file".to_owned(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Some(VerificationGap::Blocked(
+                        "The declared new regression test file is missing from the candidate"
+                            .to_owned(),
+                    ));
+                }
+            }
+        } else if patch.file(&regression.path).is_some() {
+            return Some(VerificationGap::Blocked(
+                "An existing regression test file must not be modified for proof".to_owned(),
+            ));
+        }
+    }
+    if spec.scope == "targeted" {
+        for file in patch.files.iter().filter(|file| file.is_test) {
+            if !verification::targets_allow_path(spec, &file.path) {
+                return Some(VerificationGap::Blocked(format!(
+                    "Unrelated test change is not allowed by targeted verification: {}",
+                    file.path
+                )));
+            }
+        }
+    }
+    None
 }
 
 /// Reasons a candidate cannot currently be applied, for the review payload.
@@ -407,12 +524,22 @@ pub fn apply_blocking_reasons(
     {
         reasons.push("Acceptance evidence is stale for the current candidate".to_owned());
     }
-    let requires_replay = evidence.original_replay_required || !evidence.test_changes.is_empty();
+    let requires_replay = evidence.original_replay_required
+        || evidence
+            .test_changes_require_replay
+            .unwrap_or(!evidence.test_changes.is_empty());
     if requires_replay && evidence.original_tests_passed != Some(true) {
         reasons.push("Original tests have not passed for this candidate".to_owned());
     }
     if !evidence.current_tests_passed {
         reasons.push("Current tests have not passed for this candidate".to_owned());
+    }
+    if let Some(spec) = &evidence.verification_spec {
+        if let Some(gap) = verification::proof_gap(spec, evidence.verification.as_ref())
+            .or_else(|| patch_proof_gap(spec, patch))
+        {
+            reasons.push(gap.message().to_owned());
+        }
     }
     let mut deduped = Vec::new();
     for reason in reasons {
@@ -685,6 +812,121 @@ mod tests {
     fn empty_candidate_requires_repair() {
         let patch = patch_record(vec![], vec![]);
         let (_, verdict) = evaluate_acceptance(&patch, &passed(), 99);
+        assert_eq!(verdict, AcceptanceVerdict::NeedsRepair);
+    }
+
+    fn verification_spec() -> VerificationSpec {
+        VerificationSpec {
+            scope: "targeted".into(),
+            targets: vec!["test/shop.test.js".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn added_test_file_does_not_require_original_replay() {
+        let patch = PatchRecord {
+            fingerprint: "fp-1".into(),
+            base_commit: "a".repeat(40),
+            patch_path: PathBuf::from("candidate.patch"),
+            patch_sha256: "sha".into(),
+            reverse_patch_path: PathBuf::from("reverse.patch"),
+            reverse_patch_sha256: "rsha".into(),
+            patch_bytes: 10,
+            generated_at_ms: 1,
+            files: vec![
+                super::super::patch::PatchFile {
+                    path: "app.js".into(),
+                    status: FileStatus::Modified,
+                    is_test: false,
+                    additions: 1,
+                    deletions: 1,
+                    diff: String::new(),
+                    diff_truncated: false,
+                    content_fingerprint: FileFingerprint::from_bytes(b"x"),
+                },
+                super::super::patch::PatchFile {
+                    path: "test/shop.test.js".into(),
+                    status: FileStatus::Added,
+                    is_test: true,
+                    additions: 1,
+                    deletions: 0,
+                    diff: String::new(),
+                    diff_truncated: false,
+                    content_fingerprint: FileFingerprint::from_bytes(b"y"),
+                },
+            ],
+            excluded: vec![],
+        };
+        let input = AcceptanceInput {
+            current_tests_passed: true,
+            original_tests_passed: None,
+            original_replay_required: false,
+            original_test_digest: Some("digest".into()),
+        };
+        let (evidence, verdict) = evaluate_acceptance_with_verification(
+            &patch,
+            &input,
+            99,
+            Some(&verification_spec()),
+            None,
+        );
+        // Missing verification proof blocks, but the added test itself no
+        // longer asks for a replay that the delivery flow never performs.
+        assert_eq!(evidence.test_changes_require_replay, Some(false));
+        assert!(!evidence.original_replay_required);
+        assert_eq!(verdict, AcceptanceVerdict::Blocked);
+        assert!(evidence
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("verification")));
+    }
+
+    #[test]
+    fn required_verification_proof_must_match_spec_and_protect_candidate() {
+        let patch = patch_record(vec!["app.js"], vec![]);
+        let spec = verification_spec();
+        let fixed = crate::delivery::regression::VerificationReport {
+            spec: spec.clone(),
+            outcome: "target_passed".into(),
+            before: "not_run".into(),
+            after: "passed".into(),
+            detail: "ok".into(),
+            test_digest: "digest".into(),
+            protected_passed: true,
+            ..Default::default()
+        };
+        let (evidence, verdict) =
+            evaluate_acceptance_with_verification(&patch, &passed(), 99, Some(&spec), Some(&fixed));
+        assert_eq!(verdict, AcceptanceVerdict::Accepted);
+        assert!(evidence_allows_apply(
+            LifecycleState::ReviewReady,
+            &patch,
+            Some(&evidence),
+            "fp-1"
+        )
+        .is_ok());
+
+        let mut wrong_spec = fixed.clone();
+        wrong_spec.spec.reason = "changed".into();
+        let (_, verdict) = evaluate_acceptance_with_verification(
+            &patch,
+            &passed(),
+            99,
+            Some(&spec),
+            Some(&wrong_spec),
+        );
+        assert_eq!(verdict, AcceptanceVerdict::Blocked);
+
+        let mut unprotected = fixed;
+        unprotected.protected_passed = false;
+        let (_, verdict) = evaluate_acceptance_with_verification(
+            &patch,
+            &passed(),
+            99,
+            Some(&spec),
+            Some(&unprotected),
+        );
         assert_eq!(verdict, AcceptanceVerdict::NeedsRepair);
     }
 }

@@ -20,7 +20,9 @@ mod plan_review;
 mod plan_store;
 mod project_policy;
 mod recall;
+mod recheck;
 pub(crate) mod recovery;
+mod regression_demo;
 mod usage;
 mod workspaces;
 pub use recall::{Excerpt, Selection};
@@ -36,8 +38,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
-use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -218,6 +221,13 @@ pub struct SessionSummary {
     /// Effective reviewed-plan status for this session or its linked plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_status: Option<String>,
+    /// Requested verification mode for a plan-backed session. Omitted for
+    /// legacy sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_mode: Option<String>,
+    /// Current plan revision used by the recheck UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_revision: Option<u32>,
     pub workspace: String,
 }
 
@@ -812,6 +822,8 @@ impl SessionStore {
                     workspace: record.workspace.clone(),
                     id: record.id.clone(),
                     plan_status: None,
+                    verification_mode: None,
+                    plan_revision: None,
                     steerable: record.steerable,
                     task: record.task.clone(),
                     status: record.status.clone(),
@@ -994,6 +1006,15 @@ pub struct CreateSessionRequest {
     /// reviewed plan and wait for explicit approval before dispatching workers.
     #[serde(default)]
     pub review_plan: bool,
+    /// Optional reviewed verification mode: `targeted` (Node/Cargo) or
+    /// `regression` (Node only). Absent keeps legacy full-suite behavior.
+    #[serde(default)]
+    pub verification_mode: Option<String>,
+    /// Explicit one-time confirmation that an ordinary request may run the
+    /// project's full test suite. Targeted and regression plans never widen to
+    /// the full suite without this confirmation.
+    #[serde(default)]
+    pub full_suite_confirmed: bool,
 }
 
 /// Maximum number of parallel worker profiles allowed in one chat.
@@ -1023,6 +1044,46 @@ fn validate_parallel_worker_ids(ids: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Normalize an optional requested verification mode.
+///
+/// Only `targeted` and `regression` are recognized; any other value is a
+/// request error rather than a silent fallback to legacy full-suite mode.
+fn parse_verification_mode(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mode = raw.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "targeted" | "regression" => Ok(Some(mode)),
+        _ => Err("verification_mode must be 'targeted' or 'regression'".into()),
+    }
+}
+
+/// Whether an execution request would run the legacy full test suite without
+/// explicit one-time consent.
+///
+/// Targeted/regression requests and targeted specifications stay scoped, while
+/// legacy plans (and suite-scoped specs) need the confirmation flag. Recovery
+/// continuations and approved-plan dispatches pass through the same check so a
+/// missing legacy authorization can never widen into a full-suite run.
+fn requires_full_suite_consent(
+    has_delivery_plan: bool,
+    verification_mode: Option<&str>,
+    verification_scope: Option<&str>,
+    full_suite_confirmed: bool,
+) -> bool {
+    if !has_delivery_plan || full_suite_confirmed {
+        return false;
+    }
+    if verification_scope == Some("suite") {
+        return true;
+    }
+    if matches!(verification_mode, Some("targeted" | "regression")) {
+        return false;
+    }
+    !matches!(verification_scope, Some("targeted"))
 }
 
 /// Reject request options that cannot be combined with parallel runs.
@@ -1081,6 +1142,35 @@ fn validate_parallel_options(
         }
         if has_api_files {
             return Err("review_plan cannot include api_files".into());
+        }
+    }
+    if let Some(mode) = parse_verification_mode(request.verification_mode.as_deref())? {
+        let automatic_coding = request.review_plan
+            && request.delivery.is_some_and(|plan| !plan.check_only)
+            && request.project_scope
+            && request.isolate
+            && !has_api_files;
+        if !automatic_coding {
+            return Err(
+                "verification_mode requires reviewed automatic isolated project_scope parallel coding"
+                    .into(),
+            );
+        }
+        let suite = request.delivery.map(|plan| plan.suite);
+        match (mode.as_str(), suite) {
+            ("regression", Some(crate::delivery::Suite::Node)) => {}
+            ("regression", _) => {
+                return Err(
+                    "Regression verification is only available for the Node test suite".into(),
+                )
+            }
+            ("targeted", Some(crate::delivery::Suite::Node))
+            | ("targeted", Some(crate::delivery::Suite::Cargo)) => {}
+            _ => {
+                return Err(
+                    "Targeted verification supports only the Node and Cargo test suites".into(),
+                )
+            }
         }
     }
     match request.delivery {
@@ -1308,6 +1398,103 @@ fn handoff_prior_budget(
     }
 }
 
+fn demo_single_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ApiError> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(ApiError::bad_request(format!("Duplicate {name} header")));
+    }
+    match first {
+        Some(value) => value
+            .to_str()
+            .map(Some)
+            .map_err(|_| ApiError::bad_request(format!("Invalid {name} header"))),
+        None => Ok(None),
+    }
+}
+
+/// Validate a browser Origin header against the loopback Host authority.
+fn validate_demo_origin(raw: &str, host: &str, host_port: u16) -> Result<(), ApiError> {
+    let forbidden = |message: &str| ApiError(StatusCode::FORBIDDEN, message.into());
+    let separator = raw
+        .find("://")
+        .ok_or_else(|| forbidden("Invalid Origin header"))?;
+    if !raw[..separator].eq_ignore_ascii_case("http") {
+        return Err(forbidden("Origin must use http://"));
+    }
+    let rest = &raw[separator + 3..];
+    if rest.is_empty() || rest.bytes().any(|byte| matches!(byte, b'/' | b'?' | b'#')) {
+        return Err(forbidden("Invalid Origin header"));
+    }
+    let (origin_host, origin_port) = crate::connections::parse_loopback_authority(rest)
+        .map_err(|_| forbidden("Invalid Origin header"))?;
+    if origin_host != host || origin_port.unwrap_or(80) != host_port {
+        return Err(forbidden("Origin does not match this page"));
+    }
+    Ok(())
+}
+
+/// Apply the same loopback, Origin, Sec-Fetch-Site and JSON body checks used
+/// by the connection management endpoints to the regression demo route.
+fn check_demo_request(method: &Method, headers: &HeaderMap) -> Result<(), ApiError> {
+    let host_raw = demo_single_header(headers, "host")?
+        .ok_or_else(|| ApiError::bad_request("Missing Host header"))?;
+    let (host, port) =
+        crate::connections::parse_loopback_authority(host_raw).map_err(|message| {
+            ApiError(
+                StatusCode::FORBIDDEN,
+                format!("Invalid Host header: {message}"),
+            )
+        })?;
+    let host_port = port.unwrap_or(80);
+    let is_read = matches!(method.as_str(), "GET" | "HEAD");
+    if let Some(origin) = demo_single_header(headers, "origin")? {
+        validate_demo_origin(origin, &host, host_port)?;
+    } else if !is_read {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Origin header is required".into(),
+        ));
+    }
+    if let Some(site) = demo_single_header(headers, "sec-fetch-site")? {
+        if site.trim().eq_ignore_ascii_case("cross-site") {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "Cross-site requests are not allowed".into(),
+            ));
+        }
+    }
+    if !is_read {
+        let content_type = demo_single_header(headers, "content-type")?.ok_or_else(|| {
+            ApiError(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json".into(),
+            )
+        })?;
+        let media = content_type.split(';').next().unwrap_or("").trim();
+        if !media.eq_ignore_ascii_case("application/json") {
+            return Err(ApiError(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn regression_demo_guard(request: Request, next: Next) -> Response {
+    match check_demo_request(request.method(), request.headers()) {
+        Ok(()) => next.run(request).await,
+        Err(error) => error.into_response(),
+    }
+}
+
+fn regression_demo_routes() -> Router<DesktopState> {
+    Router::new()
+        .route("/api/regression-demo", post(regression_demo::demo))
+        .layer(middleware::from_fn(regression_demo_guard))
+}
+
 /// Build the axum router (HTML assets + JSON API).
 pub fn build_router(mut state: DesktopState) -> Router {
     // The desktop state owns the authoritative data directory used by
@@ -1322,6 +1509,7 @@ pub fn build_router(mut state: DesktopState) -> Router {
     router
         .route("/api/config", get(get_config))
         .route("/api/example", post(example::run))
+        .merge(regression_demo_routes())
         .route("/api/api-files", post(api_files::approve))
         .route("/api/projects", get(projects))
         .route("/api/projects/pick", post(pick_project))
@@ -1344,6 +1532,7 @@ pub fn build_router(mut state: DesktopState) -> Router {
             "/api/sessions/{id}/plan/approve",
             post(plan_review::approve_plan),
         )
+        .route("/api/sessions/{id}/recheck", post(recheck::recheck))
         .route("/api/sessions/{id}/recover", post(recover_session))
         .route("/api/sessions/{id}/steer", post(steer_session))
         .route("/api/sessions/{id}/changes", get(workspaces::changes))
@@ -1938,6 +2127,8 @@ async fn list_sessions(State(state): State<DesktopState>) -> Json<Vec<SessionSum
                     .as_str()
                     .to_string(),
             );
+            item.verification_mode = hint.verification_mode.clone();
+            item.plan_revision = Some(hint.revision);
         }
     }
     Json(items)
@@ -1953,6 +2144,51 @@ async fn create_session(
     Ok((StatusCode::CREATED, Json(record)))
 }
 
+/// Maximum characters accepted for one runtime parallel assignment task.
+/// Matches the planner assignment limit so appended regression details still
+/// pass the same validation inside parallel coding.
+const RUNTIME_ASSIGNMENT_MAX_CHARS: usize = 4_000;
+
+fn clip_runtime_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else {
+        text.chars().take(max_chars).collect()
+    }
+}
+
+/// Append the approved regression case to the designated worker's runtime
+/// assignment. Only the copy passed to delivery changes; the saved plan
+/// snapshot stays exactly as approved. This keeps PATCH edits to the
+/// regression path, name and expected behavior reaching the actual worker.
+fn runtime_assignments_with_regression(
+    assignments: &[crate::parallel::Assignment],
+    verification: Option<&crate::delivery::targets::VerificationSpec>,
+) -> Vec<crate::parallel::Assignment> {
+    let mut runtime = assignments.to_vec();
+    let Some(regression) = verification.and_then(|spec| spec.regression.as_ref()) else {
+        return runtime;
+    };
+    let Some(assignment) = runtime
+        .iter_mut()
+        .find(|assignment| assignment.agent_id == regression.worker_id)
+    else {
+        return runtime;
+    };
+    let suffix = format!(
+        "\n\nApproved regression test for worker {}:\n- Test file: {}\n- Case name: {}\n- Expected behavior: {}\nCreate or update this test in the assigned work so it fails on the original code and passes once the fix is applied.",
+        regression.worker_id, regression.path, regression.name, regression.expected
+    );
+    let suffix = clip_runtime_text(&suffix, RUNTIME_ASSIGNMENT_MAX_CHARS);
+    if assignment.task.contains(&suffix) {
+        return runtime;
+    }
+    let remaining = RUNTIME_ASSIGNMENT_MAX_CHARS.saturating_sub(suffix.chars().count());
+    let prefix = clip_runtime_text(assignment.task.trim_end(), remaining);
+    assignment.task = format!("{prefix}{suffix}");
+    runtime
+}
+
 /// Approved plan context used while validating an execution session.
 struct ApprovedPlanBinding {
     plan_session_id: String,
@@ -1961,6 +2197,7 @@ struct ApprovedPlanBinding {
     budget: BudgetReport,
     project_head: String,
     workspace: String,
+    verification: Option<crate::delivery::targets::VerificationSpec>,
 }
 
 /// Shared validated session creation used by HTTP, plan approval and restart
@@ -1974,6 +2211,10 @@ async fn create_session_inner(
     let snapshot_request = recovery::sanitize_request_json(&raw_request)?;
     let mut request: CreateSessionRequest = serde_json::from_value(raw_request)
         .map_err(|err| ApiError(StatusCode::UNPROCESSABLE_ENTITY, err.to_string()))?;
+    let mut requested_verification_mode =
+        parse_verification_mode(request.verification_mode.as_deref())
+            .map_err(ApiError::bad_request)?;
+    let full_suite_confirmed = request.full_suite_confirmed;
     if let Some(cont) = &continuation {
         // Internal recovery args pin the original validated snapshot without
         // trusting new client choices. Parent linkage is applied after normal
@@ -2012,6 +2253,13 @@ async fn create_session_inner(
             "review_plan requires isolated project_scope parallel coding",
         ));
     }
+    if requested_verification_mode.is_some()
+        && !(review_plan && project_scope && request.isolate && parallel_coding)
+    {
+        return Err(ApiError::bad_request(
+            "verification_mode requires reviewed automatic isolated project_scope parallel coding",
+        ));
+    }
     if plan_approval.is_some() && !review_plan {
         return Err(ApiError::internal(
             "Approved plan execution requires review_plan",
@@ -2021,6 +2269,10 @@ async fn create_session_inner(
     // an approved plan, or resumes planning after an interrupted recovery.
     let mut prep_plan = false;
     let mut plan_binding: Option<ApprovedPlanBinding> = None;
+    // Verification mode saved on the plan that a recovery continuation resumes.
+    // A legacy recovery snapshot without a matching saved mode must never use
+    // its request mode to waive full-suite consent.
+    let mut continuation_saved_mode: Option<String> = None;
     if let Some(approval) = &plan_approval {
         plan_binding = Some(ApprovedPlanBinding {
             plan_session_id: approval.plan_session_id.clone(),
@@ -2029,6 +2281,7 @@ async fn create_session_inner(
             budget: approval.budget.clone(),
             project_head: approval.project_head.clone(),
             workspace: approval.workspace.clone(),
+            verification: approval.verification.clone(),
         });
     } else if let Some(cont) = &continuation {
         // A recovery continuation of a plan-backed session must always resolve
@@ -2040,6 +2293,7 @@ async fn create_session_inner(
                     "Plan-backed recovery requires review_plan",
                 ));
             }
+            continuation_saved_mode = record.verification_mode.clone();
             let approved_child = record.execution_id.as_deref()
                 == Some(cont.original_session_id.as_str())
                 || record
@@ -2058,6 +2312,7 @@ async fn create_session_inner(
                         budget: cont.budget.clone(),
                         project_head: record.project_head.clone(),
                         workspace: record.workspace.clone(),
+                        verification: record.verification.clone(),
                     });
                 } else {
                     return Err(ApiError::conflict(format!(
@@ -2086,6 +2341,68 @@ async fn create_session_inner(
         }
     } else if review_plan {
         prep_plan = true;
+    }
+    // A legacy recovery snapshot must not introduce a scoped verification
+    // mode that the saved plan never authorized. Dropping it here also makes
+    // the consent check below treat the run as an ordinary full suite.
+    if continuation.is_some()
+        && plan_binding.is_none()
+        && requested_verification_mode.is_some()
+        && requested_verification_mode.as_deref() != continuation_saved_mode.as_deref()
+    {
+        requested_verification_mode = None;
+    }
+    // A requested verification mode must resolve to its saved specification.
+    if let Some(binding) = &plan_binding {
+        if requested_verification_mode.is_some() && binding.verification.is_none() {
+            return Err(ApiError::conflict(
+                "Requested verification mode has no saved verification plan.",
+            ));
+        }
+        if matches!(
+            requested_verification_mode.as_deref(),
+            Some("targeted" | "regression")
+        ) && binding
+            .verification
+            .as_ref()
+            .is_some_and(|spec| spec.scope == "suite")
+        {
+            return Err(ApiError::conflict(
+                "Targeted or regression verification cannot widen to the full suite",
+            ));
+        }
+    }
+    let binding_scope = plan_binding
+        .as_ref()
+        .and_then(|binding| binding.verification.as_ref())
+        .map(|spec| spec.scope.as_str());
+    // A scoped verification mode only waives full-suite consent when it is
+    // backed by an actual targeted specification. A legacy recovery snapshot
+    // that merely names a mode cannot widen its run without explicit consent.
+    let consent_mode = requested_verification_mode
+        .as_deref()
+        .filter(|_| match &plan_binding {
+            Some(binding) => binding
+                .verification
+                .as_ref()
+                .is_some_and(|spec| spec.scope == "targeted"),
+            None if continuation.is_some() => {
+                // Planning recovery may only waive consent when the saved plan
+                // was created with the same scoped mode.
+                requested_verification_mode.as_deref() == continuation_saved_mode.as_deref()
+                    && continuation_saved_mode.is_some()
+            }
+            None => true,
+        });
+    if requires_full_suite_consent(
+        plan.is_some(),
+        consent_mode,
+        binding_scope,
+        full_suite_confirmed,
+    ) {
+        return Err(ApiError::bad_request(
+            "Full-suite test runs require explicit confirmation: set full_suite_confirmed to true",
+        ));
     }
     let parallel_ids = request.parallel_ids.take().unwrap_or_default();
     let check_only = plan.is_some_and(|p| p.check_only);
@@ -2509,6 +2826,8 @@ async fn create_session_inner(
             validated_revisions.clone(),
             new_baseline,
             initial_budget,
+            requested_verification_mode.clone(),
+            full_suite_confirmed,
         );
         if let Err(error) = state.sessions.plans.store().insert(initial) {
             return Err(ApiError::internal(format!(
@@ -2631,9 +2950,17 @@ async fn create_session_inner(
     let mut approval_permit = plan_approval
         .as_mut()
         .and_then(|approval| approval.permit.take());
-    let approved_assignments = plan_binding
+    let approved_assignments = plan_binding.as_ref().map(|binding| {
+        runtime_assignments_with_regression(&binding.assignments, binding.verification.as_ref())
+    });
+    // Approved plan verification policy is captured before spawning so the
+    // execution is scoped to the exact approved targets. It is never widened
+    // by repairs, retries or recovery.
+    let execution_verification = plan_binding
         .as_ref()
-        .map(|binding| binding.assignments.clone());
+        .and_then(|binding| binding.verification.clone());
+    let prep_suite = plan.map(|delivery| delivery.suite);
+    let prep_verification_mode = requested_verification_mode.clone();
     let execution_plan_session = if prep_plan {
         None
     } else {
@@ -2840,6 +3167,9 @@ async fn create_session_inner(
                         hub: hub.clone(),
                         sink: sink.clone(),
                         budget: (*budget).clone(),
+                        verification_mode: prep_verification_mode.clone(),
+                        full_suite_confirmed,
+                        suite: prep_suite.ok_or_else(|| anyhow!("Plan delivery missing"))?,
                     })
                     .await?;
                     return Ok(());
@@ -2914,58 +3244,70 @@ async fn create_session_inner(
                             plan.suite,
                         )
                     };
-                    let result = match (parallel_coding, parallel_lead.as_ref()) {
-                        (true, Some(lead)) => {
-                            // Parallel coding plans, isolates worker edits and
-                            // merges them inside delivery so the candidate still
-                            // passes the normal independent verification and the
-                            // existing apply/undo workflow.
-                            Box::pin(crate::delivery::deliver_parallel_coding(
-                                &execution_hub,
-                                &prompt,
-                                plan,
-                                sink,
-                                &sessions.baselines,
-                                expected.as_deref(),
-                                lead.clone(),
-                                parallel_workers.clone(),
-                                approved_assignments.clone(),
-                            ))
-                            .await
+                    // The delivery run and candidate finish share one approved
+                    // verification scope so targeted tests never widen and the
+                    // saved report binds to this exact candidate fingerprint.
+                    let deliver_and_finish = async {
+                        let result = match (parallel_coding, parallel_lead.as_ref()) {
+                            (true, Some(lead)) => {
+                                // Parallel coding plans, isolates worker edits and
+                                // merges them inside delivery so the candidate still
+                                // passes the normal independent verification and the
+                                // existing apply/undo workflow.
+                                Box::pin(crate::delivery::deliver_parallel_coding(
+                                    &execution_hub,
+                                    &prompt,
+                                    plan,
+                                    sink,
+                                    &sessions.baselines,
+                                    expected.as_deref(),
+                                    lead.clone(),
+                                    parallel_workers.clone(),
+                                    approved_assignments.clone(),
+                                ))
+                                .await
+                            }
+                            _ => {
+                                Box::pin(crate::delivery::deliver_with_baseline(
+                                    &execution_hub,
+                                    &prompt,
+                                    plan,
+                                    sink,
+                                    &sessions.baselines,
+                                    expected.as_deref(),
+                                ))
+                                .await
+                            }
+                        };
+                        if isolated {
+                            let accepted = result.is_ok();
+                            let events = sessions
+                                .get(&session_id)
+                                .map(|record| record.events)
+                                .unwrap_or_default();
+                            let input = workspaces::acceptance_input(&events);
+                            let finish_result =
+                                workspaces::finish(&data_dir, &session_id, accepted, input);
+                            candidate_handled = finish_result.is_ok();
+                            finish_result.map_err(|err| {
+                                anyhow!("Cannot record candidate changes: {err:#}")
+                            })?;
+                            if let Some(event) = deferred_finished
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                            {
+                                sessions.apply_event(&session_id, event);
+                            }
                         }
-                        _ => {
-                            Box::pin(crate::delivery::deliver_with_baseline(
-                                &execution_hub,
-                                &prompt,
-                                plan,
-                                sink,
-                                &sessions.baselines,
-                                expected.as_deref(),
-                            ))
-                            .await
-                        }
+                        result
                     };
-                    if isolated {
-                        let accepted = result.is_ok();
-                        let events = sessions
-                            .get(&session_id)
-                            .map(|record| record.events)
-                            .unwrap_or_default();
-                        let input = workspaces::acceptance_input(&events);
-                        let finish_result =
-                            workspaces::finish(&data_dir, &session_id, accepted, input);
-                        candidate_handled = finish_result.is_ok();
-                        finish_result
-                            .map_err(|err| anyhow!("Cannot record candidate changes: {err:#}"))?;
-                        if let Some(event) = deferred_finished
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take()
-                        {
-                            sessions.apply_event(&session_id, event);
+                    match execution_verification.clone() {
+                        Some(spec) => {
+                            crate::delivery::verification::scope(spec, deliver_and_finish).await
                         }
+                        None => deliver_and_finish.await,
                     }
-                    result
                 } else if let Some(lead) = parallel_lead.as_ref() {
                     // Parallel ordinary chat runs inside the same budget and
                     // cancellation scope as sequential chat. The parallel
@@ -3174,8 +3516,13 @@ async fn get_session(
             serde_json::to_value(pending).map_err(|err| ApiError::internal(err.to_string()))?,
         );
         object.insert("restart_recoverable".into(), json!(restart_recoverable));
-        if let Some(status) = plan_review::plan_status_for_session(&state, &id, &record.status) {
-            object.insert("plan_status".into(), json!(status));
+        if let Some(hint) = plan_review::plan_hint_for_session(&state, &id) {
+            let status = plan_review::hint_status(&hint, &record.status);
+            object.insert("plan_status".into(), json!(status.as_str()));
+            object.insert("plan_revision".into(), json!(hint.revision));
+            if let Some(mode) = hint.verification_mode {
+                object.insert("verification_mode".into(), json!(mode));
+            }
         }
     }
     Ok(Json(value))
@@ -3512,6 +3859,8 @@ mod tests {
             connection_revisions: None,
             parallel_ids: Some(workers.iter().map(|id| (*id).to_owned()).collect()),
             review_plan: false,
+            verification_mode: None,
+            full_suite_confirmed: false,
         }
     }
 
@@ -3738,7 +4087,50 @@ mod tests {
         .unwrap();
         assert!(!request.project_scope);
         assert!(!request.review_plan);
+        assert!(!request.full_suite_confirmed);
+        assert!(request.verification_mode.is_none());
         assert!(!HubConfig::new(".").project_scope);
+    }
+
+    #[test]
+    fn verification_mode_requires_reviewed_automatic_coding_and_supported_suites() {
+        let mut request = parallel_coding_request();
+        request.api_files = None;
+        request.project_scope = true;
+        request.review_plan = true;
+        request.verification_mode = Some("targeted".into());
+        assert!(validate_parallel_options(&request, true).is_ok());
+
+        request.verification_mode = Some("regression".into());
+        assert!(validate_parallel_options(&request, true).is_ok());
+
+        request.verification_mode = Some("unknown".into());
+        assert!(validate_parallel_options(&request, true).is_err());
+
+        // Targeted verification is Node/Cargo only.
+        request.verification_mode = Some("targeted".into());
+        request.delivery = Some(crate::delivery::Plan {
+            suite: crate::delivery::Suite::Python,
+            repairs: 0,
+            check_only: false,
+        });
+        assert!(validate_parallel_options(&request, true).is_err());
+
+        // Regression verification is Node only.
+        request.verification_mode = Some("regression".into());
+        request.delivery = Some(crate::delivery::Plan {
+            suite: crate::delivery::Suite::Cargo,
+            repairs: 0,
+            check_only: false,
+        });
+        assert!(validate_parallel_options(&request, true).is_err());
+
+        // Verification mode cannot be requested without reviewed coding.
+        let mut request = parallel_coding_request();
+        request.api_files = None;
+        request.project_scope = true;
+        request.verification_mode = Some("targeted".into());
+        assert!(validate_parallel_options(&request, true).is_err());
     }
 
     #[test]
@@ -4031,5 +4423,125 @@ mod tests {
         for id in ["legacy-alias", "missing-project", "empty-workspace"] {
             assert!(sessions.join(format!("{id}.json")).is_file());
         }
+    }
+
+    #[test]
+    fn legacy_full_suite_consent_is_required_for_fresh_approval_and_recovery() {
+        // Legacy fresh requests, approved legacy plans and legacy recovery
+        // snapshots all lack a scoped mode/spec and need recorded consent.
+        assert!(requires_full_suite_consent(true, None, None, false));
+        assert!(!requires_full_suite_consent(true, None, None, true));
+        assert!(requires_full_suite_consent(
+            true,
+            None,
+            Some("suite"),
+            false
+        ));
+        // Targeted/regression modes and targeted specs are already scoped.
+        assert!(!requires_full_suite_consent(
+            true,
+            Some("targeted"),
+            None,
+            false
+        ));
+        assert!(!requires_full_suite_consent(
+            true,
+            Some("regression"),
+            Some("targeted"),
+            false
+        ));
+        assert!(!requires_full_suite_consent(
+            true,
+            None,
+            Some("targeted"),
+            false
+        ));
+        assert!(!requires_full_suite_consent(false, None, None, false));
+    }
+
+    #[test]
+    fn runtime_regression_assignment_follows_edited_spec_without_touching_saved_plan() {
+        let saved = vec![
+            crate::parallel::Assignment {
+                agent_id: "w1".into(),
+                task: "Fix the shipping fee".into(),
+                acceptance: None,
+            },
+            crate::parallel::Assignment {
+                agent_id: "w2".into(),
+                task: "Add the regression test".into(),
+                acceptance: Some("Keep existing tests passing".into()),
+            },
+        ];
+        let spec = crate::delivery::targets::VerificationSpec {
+            scope: "targeted".into(),
+            targets: vec!["shipping.regression.test.js".into()],
+            regression: Some(crate::delivery::targets::RegressionSpec {
+                case_id: "shipping-100".into(),
+                worker_id: "w2".into(),
+                expected: "fee(100) returns 0".into(),
+                path: "shipping.regression.test.js".into(),
+                name: "free shipping at 100".into(),
+                new_file: true,
+            }),
+            reason: "reproduce the missing boundary".into(),
+            ..Default::default()
+        };
+        let runtime = runtime_assignments_with_regression(&saved, Some(&spec));
+        assert_eq!(saved[0].task, "Fix the shipping fee");
+        assert_eq!(saved[1].task, "Add the regression test");
+        assert_eq!(runtime[0].task, saved[0].task);
+        assert!(runtime[1].task.contains("shipping.regression.test.js"));
+        assert!(runtime[1].task.contains("free shipping at 100"));
+        assert!(runtime[1].task.contains("fee(100) returns 0"));
+        assert_eq!(runtime[1].acceptance, saved[1].acceptance);
+
+        // A later PATCH-edited regression specification reaches the worker's
+        // runtime copy even though the saved plan keeps its original text.
+        let mut edited = spec;
+        if let Some(regression) = edited.regression.as_mut() {
+            regression.path = "shipping.boundary.test.js".into();
+            regression.name = "boundary at 100".into();
+            regression.expected = "fee(100) is free".into();
+        }
+        let runtime = runtime_assignments_with_regression(&saved, Some(&edited));
+        assert!(runtime[1].task.contains("shipping.boundary.test.js"));
+        assert!(runtime[1].task.contains("boundary at 100"));
+        assert!(runtime[1].task.contains("fee(100) is free"));
+        assert!(!runtime[1].task.contains("free shipping at 100"));
+        assert_eq!(saved[1].task, "Add the regression test");
+    }
+
+    #[test]
+    fn regression_demo_route_requires_same_origin_json_post() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "127.0.0.1:8080".parse().unwrap());
+        headers.insert("origin", "http://127.0.0.1:8080".parse().unwrap());
+        headers.insert("content-type", "application/json".parse().unwrap());
+        assert!(check_demo_request(&Method::POST, &headers).is_ok());
+
+        let mut cross = headers.clone();
+        cross.insert("origin", "http://evil.example:8080".parse().unwrap());
+        assert_eq!(
+            check_demo_request(&Method::POST, &cross).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+
+        let mut missing = HeaderMap::new();
+        missing.insert("host", "127.0.0.1:8080".parse().unwrap());
+        missing.insert("content-type", "application/json".parse().unwrap());
+        assert_eq!(
+            check_demo_request(&Method::POST, &missing).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+
+        let mut wrong_type = headers;
+        wrong_type.insert("content-type", "text/plain".parse().unwrap());
+        assert_eq!(
+            check_demo_request(&Method::POST, &wrong_type)
+                .unwrap_err()
+                .0,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
     }
 }

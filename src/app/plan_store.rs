@@ -17,6 +17,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{Excerpt, SessionStatus};
+use crate::delivery::targets::VerificationSpec;
 use crate::delivery::Plan;
 use crate::parallel::Assignment;
 use crate::registry::Profile;
@@ -94,6 +95,17 @@ pub(crate) struct PlanRecord {
     pub deadline_ms: Option<u64>,
     #[serde(default)]
     pub new_baseline: bool,
+    /// Optional verification target policy suggested by the lead planner and
+    /// approved with the plan. None keeps legacy full-suite behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationSpec>,
+    /// Requested verification mode (`targeted` or `regression`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_mode: Option<String>,
+    /// Whether the user explicitly confirmed full-suite scope for this plan.
+    /// Required before a verification spec may widen to scope `suite`.
+    #[serde(default)]
+    pub full_suite_confirmed: bool,
     /// Session id of the unique execution dispatched for this plan.
     #[serde(default)]
     pub execution_id: Option<String>,
@@ -118,10 +130,17 @@ pub(crate) struct PlanRecord {
 }
 
 /// Lightweight plan status snapshot for frequent session list and detail polls.
-#[derive(Debug, Clone, Copy)]
+///
+/// This carries only the small fields needed to annotate session summaries and
+/// details without cloning the full plan record or touching disk.
+#[derive(Debug, Clone)]
 pub(crate) struct PlanStatusHint {
     pub status: PlanStatus,
     pub deadline_ms: Option<u64>,
+    /// Requested verification mode (`targeted` or `regression`), if any.
+    pub verification_mode: Option<String>,
+    /// Current plan revision for the recheck UI.
+    pub revision: u32,
 }
 
 /// Validate a safe identifier used as a plan filename or execution id.
@@ -469,6 +488,8 @@ impl PlanStore {
         Some(PlanStatusHint {
             status: record.status,
             deadline_ms: record.deadline_ms,
+            verification_mode: record.verification_mode.clone(),
+            revision: record.revision,
         })
     }
 
@@ -481,10 +502,12 @@ impl PlanStore {
             let hint = PlanStatusHint {
                 status: record.status,
                 deadline_ms: record.deadline_ms,
+                verification_mode: record.verification_mode.clone(),
+                revision: record.revision,
             };
-            hints.insert(record.session_id.clone(), hint);
+            hints.insert(record.session_id.clone(), hint.clone());
             for linked in PlanIndex::links_of(record) {
-                hints.insert(linked.to_string(), hint);
+                hints.insert(linked.to_string(), hint.clone());
             }
         }
         hints
@@ -566,6 +589,9 @@ mod tests {
             budget: None,
             deadline_ms: None,
             new_baseline: false,
+            verification: None,
+            verification_mode: None,
+            full_suite_confirmed: false,
             execution_id: None,
             continuation_ids: Vec::new(),
             idempotency_key: None,

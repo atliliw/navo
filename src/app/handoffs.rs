@@ -83,6 +83,9 @@ pub(super) struct PreviewResponse {
 pub(super) struct ConfirmRequest {
     pub preview_id: String,
     pub idempotency_key: String,
+    /// One-shot consent for a legacy broad repair to run the full test suite.
+    #[serde(default)]
+    pub full_suite_confirmed: bool,
 }
 
 /// In-memory preview store. Previews are deliberately not persisted so a
@@ -408,6 +411,84 @@ fn find_candidate_owner(
     Err(ApiError::bad_request(
         "Previous session has no isolated candidate changes",
     ))
+}
+
+/// Guidance returned when a reviewed verification plan blocks broad repair.
+const REVIEWED_REPAIR_BLOCK: &str = "Repair handoffs cannot run broad verification for a candidate created by a reviewed verification plan. Use the scoped recheck endpoint or create a new reviewed plan instead.";
+
+/// Verification scope that a repair handoff would currently execute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RepairScope {
+    /// Wire name shown in handoff previews.
+    label: &'static str,
+    /// Legacy broad repairs need explicit one-shot consent at confirm time.
+    full_suite_confirmation_required: bool,
+    /// Present when a reviewed verification plan fails closed.
+    blocked: Option<&'static str>,
+}
+
+/// Resolve the reviewed plan for a candidate owner, walking the isolated
+/// handoff chain so a later failed repair cannot bypass the original plan.
+fn plan_for_candidate_owner(
+    state: &DesktopState,
+    owner_id: &str,
+) -> Option<super::plan_store::PlanRecord> {
+    let mut ids = vec![owner_id.to_owned()];
+    if let Some(owner) = state.sessions.get(owner_id) {
+        for row in candidate_handoff_chain(state, &owner) {
+            if !ids.iter().any(|id| id == &row.id) {
+                ids.push(row.id);
+            }
+        }
+    }
+    ids.into_iter()
+        .find_map(|id| state.sessions.plan_for_session(&id))
+}
+
+/// Classify the verification scope a repair handoff would execute. An owner
+/// without a reviewed 0.6.0 verification plan is a legacy broad repair: it
+/// runs the full suite command and requires one-shot consent at confirm time.
+/// Any reviewed verification plan fails closed because a repair handoff cannot
+/// reliably carry its immutable scoped targets into the repair execution.
+fn repair_scope_for(state: &DesktopState, owner_id: &str) -> RepairScope {
+    let legacy = RepairScope {
+        label: "suite",
+        full_suite_confirmation_required: true,
+        blocked: None,
+    };
+    let Some(record) = plan_for_candidate_owner(state, owner_id) else {
+        return legacy;
+    };
+    if record.verification_mode.is_none() && record.verification.is_none() {
+        return legacy;
+    }
+    let label = match record.verification_mode.as_deref() {
+        Some("regression") => "regression",
+        _ => match record.verification.as_ref().map(|spec| spec.scope.as_str()) {
+            Some("suite") => "suite",
+            _ => "targeted",
+        },
+    };
+    RepairScope {
+        label,
+        full_suite_confirmation_required: false,
+        blocked: Some(REVIEWED_REPAIR_BLOCK),
+    }
+}
+
+/// Error returned when a repair handoff must not execute with its current
+/// verification scope or consent state.
+fn repair_scope_error(scope: RepairScope, full_suite_confirmed: bool) -> Option<String> {
+    if let Some(reason) = scope.blocked {
+        return Some(reason.to_owned());
+    }
+    if scope.full_suite_confirmation_required && !full_suite_confirmed {
+        return Some(
+            "Full-suite test runs require explicit confirmation: set full_suite_confirmed to true"
+                .to_owned(),
+        );
+    }
+    None
 }
 
 fn implementer_for(owner: &SessionRecord) -> String {
@@ -751,7 +832,7 @@ pub(super) async fn preview(
     State(state): State<DesktopState>,
     AxumPath(id): AxumPath<String>,
     Json(request): Json<PreviewRequest>,
-) -> Result<Json<PreviewResponse>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let purpose = Purpose::parse(&request.purpose)
         .ok_or_else(|| ApiError::bad_request("purpose must be 'diagnose' or 'repair'"))?;
     let parent = state
@@ -819,6 +900,10 @@ pub(super) async fn preview(
         .ok_or_else(|| {
             ApiError::bad_request("Previous session has no isolated candidate changes")
         })?;
+    // Diagnosis remains read-only and available. Repairs must fail closed for
+    // reviewed verification plans and require one-shot consent for legacy
+    // broad full-suite repairs.
+    let repair_scope = (purpose == Purpose::Repair).then(|| repair_scope_for(&state, &owner.id));
     let test_digest_value = test_digest(&owner.events);
     let implementer_id = implementer_for(&owner);
     let registry = {
@@ -1019,7 +1104,7 @@ pub(super) async fn preview(
     };
     let built = context::build(&evidence);
     let context_blocked = built.blocked.clone();
-    let (prompt, omissions) = if api_repair {
+    let (prompt, mut omissions) = if api_repair {
         api_repair_prompt(&built, &approved_files).map_err(ApiError::bad_request)?
     } else {
         if is_api && context_blocked.is_some() {
@@ -1029,6 +1114,21 @@ pub(super) async fn preview(
         }
         (built.prompt, built.omissions)
     };
+    if let Some(scope) = repair_scope {
+        let note = if scope.blocked.is_some() {
+            format!(
+                "Verification scope: {} (repair handoff blocked).",
+                scope.label
+            )
+        } else if scope.full_suite_confirmation_required {
+            "Verification scope: full test suite. Confirming requires full_suite_confirmed: true for this execution.".to_owned()
+        } else {
+            format!("Verification scope: {}.", scope.label)
+        };
+        if !omissions.iter().any(|existing| existing == &note) {
+            omissions.push(note);
+        }
+    }
     let prompt_bytes = prompt.len();
     let mut blocked_parts = Vec::new();
     if let Some(blocked) = context_blocked {
@@ -1040,6 +1140,9 @@ pub(super) async fn preview(
     }
     if let Some(reason) = interrupted {
         blocked_parts.push(reason);
+    }
+    if let Some(reason) = repair_scope.and_then(|scope| scope.blocked) {
+        blocked_parts.push(reason.to_owned());
     }
     if purpose == Purpose::Diagnose {
         if let Err(err) = crate::delivery::diagnose::available_for_desktop(&role_hub, state.mock) {
@@ -1056,6 +1159,22 @@ pub(super) async fn preview(
     let now = now_ms();
     let expires_at_ms = now.saturating_add(PREVIEW_TTL_MS);
     let preview_id = uuid::Uuid::new_v4().to_string();
+    let mut warning = preview_warning(parent.budget.as_ref(), &profile.name);
+    if let Some(scope) = repair_scope {
+        let scope_note = if scope.blocked.is_some() {
+            Some(REVIEWED_REPAIR_BLOCK)
+        } else if scope.full_suite_confirmation_required {
+            Some("This repair handoff will run the full test suite. Confirming it requires full_suite_confirmed: true for this execution.")
+        } else {
+            None
+        };
+        if let Some(scope_note) = scope_note {
+            warning = Some(match warning {
+                Some(existing) => format!("{scope_note} {existing}"),
+                None => scope_note.to_owned(),
+            });
+        }
+    }
     let response = PreviewResponse {
         preview_id: preview_id.clone(),
         expires_at_ms,
@@ -1066,13 +1185,25 @@ pub(super) async fn preview(
         prompt_bytes,
         omissions,
         budget: budget_value(parent.budget.as_ref()),
-        warning: preview_warning(parent.budget.as_ref(), &profile.name),
+        warning,
         blocked: blocked.clone(),
         endpoint: api_binding.as_ref().map(|api| api.endpoint.clone()),
         model: api_binding.as_ref().map(|api| api.model.clone()),
         protocol: api_binding.as_ref().map(|api| api.protocol.clone()),
         connection_revision: api_binding.as_ref().map(|api| api.connection_revision),
     };
+    let mut response_body =
+        serde_json::to_value(&response).map_err(|err| ApiError::internal(err.to_string()))?;
+    if let (Some(scope), Some(object)) = (repair_scope, response_body.as_object_mut()) {
+        object.insert(
+            "verification_scope".to_owned(),
+            serde_json::json!(scope.label),
+        );
+        object.insert(
+            "full_suite_confirmation_required".to_owned(),
+            serde_json::json!(scope.full_suite_confirmation_required),
+        );
+    }
     let stored = StoredPreview {
         response: response.clone(),
         parent_id: parent.id.clone(),
@@ -1104,7 +1235,7 @@ pub(super) async fn preview(
         .unwrap_or_else(|e| e.into_inner());
     store.purge(now);
     store.insert(preview_id, stored);
-    Ok(Json(response))
+    Ok(Json(response_body))
 }
 
 fn references_valid(state: &DesktopState, references: &[Excerpt], workspace: &str) -> bool {
@@ -1157,6 +1288,8 @@ pub(super) struct ExecuteValidation<'a> {
     pub purpose: &'a str,
     /// Pinned API connection, endpoint revision and approved files, if any.
     pub api: Option<&'a ApiBinding>,
+    /// One-shot full-suite consent captured at confirm time for legacy repairs.
+    pub full_suite_confirmed: bool,
 }
 
 /// Inputs for execution-time binding validation, grouped to keep the check
@@ -1236,6 +1369,12 @@ pub(super) fn revalidate_execution(
         .sessions
         .get(check.owner_id)
         .ok_or_else(|| "Candidate session is no longer available.".to_owned())?;
+    if check.purpose == "repair" {
+        let scope = repair_scope_for(state, check.owner_id);
+        if let Some(message) = repair_scope_error(scope, check.full_suite_confirmed) {
+            return Err(message);
+        }
+    }
     let seeds = candidate_chain_seeds(state, check.parent_id, check.owner_id);
     if let Some(reason) =
         interrupted_charge_block(state, check.workspace, check.candidate_id, &seeds)
@@ -1382,6 +1521,18 @@ pub(super) async fn confirm(
         .sessions
         .get(&stored.owner_id)
         .ok_or_else(|| ApiError::conflict("Candidate session is no longer available."))?;
+    if stored.purpose == "repair" {
+        let scope = repair_scope_for(&state, &stored.owner_id);
+        if scope.blocked.is_some() {
+            return Err(ApiError::conflict(format!(
+                "Repair handoff is blocked: {}",
+                scope.blocked.unwrap_or_default()
+            )));
+        }
+        if let Some(message) = repair_scope_error(scope, request.full_suite_confirmed) {
+            return Err(ApiError::bad_request(message));
+        }
+    }
     let seeds = candidate_chain_seeds(&state, &stored.parent_id, &stored.owner_id);
     if let Some(reason) =
         interrupted_charge_block(&state, &stored.workspace, &stored.candidate_id, &seeds)
@@ -1539,6 +1690,7 @@ pub(super) async fn confirm(
             expires_at_ms: stored.expires_at_ms,
             references: stored.references.clone(),
             api: stored.api.clone(),
+            full_suite_confirmed: request.full_suite_confirmed,
             wait_for,
             stopped,
         },

@@ -57,6 +57,8 @@ pub(super) struct ExecuteSpec {
     pub references: Vec<Excerpt>,
     /// Pinned API endpoint, revision and approved files, if any.
     pub api: Option<ApiBinding>,
+    /// One-shot full-suite consent captured at confirm time for legacy repairs.
+    pub full_suite_confirmed: bool,
     pub wait_for: Option<String>,
     pub stopped: tokio::sync::oneshot::Receiver<()>,
 }
@@ -107,6 +109,7 @@ pub(super) fn spawn(state: DesktopState, spec: ExecuteSpec) {
         registry_revision,
         expires_at_ms,
         references,
+        full_suite_confirmed,
         wait_for,
         mut stopped,
         ..
@@ -175,6 +178,7 @@ pub(super) fn spawn(state: DesktopState, spec: ExecuteSpec) {
                 references: &references,
                 purpose: &purpose,
                 api: api_binding.as_ref(),
+                full_suite_confirmed,
             };
             if let Err(message) = revalidate_execution(&validation_state, &validation) {
                 sessions.mark_failed_if_running(&child_id, message);

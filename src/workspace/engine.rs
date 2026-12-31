@@ -11,11 +11,11 @@ use uuid::Uuid;
 
 use crate::delivery::Suite;
 
-use super::evidence::{evaluate_acceptance, AcceptanceInput, AcceptanceVerdict};
+use super::evidence::{evaluate_acceptance_with_verification, AcceptanceInput, AcceptanceVerdict};
 use super::git;
 use super::journal::{
-    AppliedFile, AppliedRecord, JournalStore, ManualInspection, PendingOperation, WorkspaceJournal,
-    JOURNAL_VERSION,
+    AppliedFile, AppliedRecord, JournalStore, ManualInspection, PendingOperation, RecheckRecord,
+    WorkspaceJournal, JOURNAL_VERSION,
 };
 use super::lifecycle::{LifecycleState, RecoveryOutcome, RecoveryReport};
 use super::patch::{self, FileStatus, PatchOptions, PatchRecord};
@@ -27,6 +27,8 @@ use super::{
     is_link_metadata, now_ms, sha256_hex, validate_relative_path, write_atomic, FileFingerprint,
     IsolationErrorKind, RunWorkspace, WorkspaceError,
 };
+use crate::delivery::regression::VerificationReport;
+use crate::delivery::targets::VerificationSpec;
 
 /// Directory inside one candidate's artifacts holding byte-exact pre-apply
 /// copies used to restore originals during undo.
@@ -211,6 +213,11 @@ impl Engine {
             applied: None,
             manual_inspection: None,
             last_error: None,
+            verification_spec: None,
+            verification: None,
+            verification_fingerprint: None,
+            verification_base_commit: None,
+            recheck: None,
         };
         // Persist ownership and the preparing state before touching Git so an
         // interrupted creation can always be verified and cleaned up.
@@ -351,6 +358,11 @@ impl Engine {
         });
         if changed {
             journal.evidence = None;
+            // A new candidate fingerprint invalidates any previous proof; the
+            // required policy stays attached so the missing evidence blocks.
+            journal.verification = None;
+            journal.verification_fingerprint = None;
+            journal.verification_base_commit = None;
         }
         journal.record_touched_tests(
             record
@@ -425,6 +437,8 @@ impl Engine {
             return Ok(());
         }
 
+        let scope_spec = crate::delivery::verification::current_spec();
+        let scope_report = crate::delivery::verification::current_report();
         match self.build_and_store_candidate(&mut journal) {
             Ok(_) => {}
             Err(error) => {
@@ -441,12 +455,48 @@ impl Engine {
                 return Ok(());
             }
         }
+        if let Some(spec) = &scope_spec {
+            journal.verification_spec = Some(spec.clone());
+        }
+        if let Some(report) = &scope_report {
+            journal.verification = Some(report.clone());
+            if journal.verification_spec.is_none() {
+                journal.verification_spec = Some(report.spec.clone());
+            }
+        }
         journal.state = journal.state.transition_to(LifecycleState::ReviewReady)?;
         let patch = journal
             .patch
             .clone()
             .ok_or_else(|| WorkspaceError::invalid_state("Candidate patch unavailable"))?;
-        let (mut evidence, mut verdict) = evaluate_acceptance(&patch, &input, now_ms());
+        // Bind fresh proof to the exact candidate fingerprint and base commit.
+        // When no fresh report was produced, an older proof is reusable only
+        // if it was already bound to this identical candidate.
+        if journal.verification_spec.is_some() {
+            match journal.verification.as_ref() {
+                Some(_)
+                    if scope_report.is_none()
+                        && journal.verification_fingerprint.as_deref()
+                            == Some(patch.fingerprint.as_str())
+                        && journal.verification_base_commit.as_deref()
+                            == Some(patch.base_commit.as_str()) => {}
+                Some(_) => {
+                    journal.verification_fingerprint = Some(patch.fingerprint.clone());
+                    journal.verification_base_commit = Some(patch.base_commit.clone());
+                }
+                None => {
+                    journal.verification_fingerprint = None;
+                    journal.verification_base_commit = None;
+                }
+            }
+        }
+        let (mut evidence, mut verdict) = evaluate_acceptance_with_verification(
+            &patch,
+            &input,
+            now_ms(),
+            journal.verification_spec.as_ref(),
+            journal.verification.as_ref(),
+        );
         if verdict == AcceptanceVerdict::Accepted && !accepted {
             // Passing tests are not enough when the overall run failed later,
             // for example because the reviewer rejected the candidate.
@@ -560,7 +610,13 @@ impl Engine {
         if let Err(error) = self.candidate_unchanged(&journal) {
             return Err(self.invalidate_candidate(&mut journal, error));
         }
-        let (evidence, verdict) = evaluate_acceptance(&patch, &input, now_ms());
+        let (evidence, verdict) = evaluate_acceptance_with_verification(
+            &patch,
+            &input,
+            now_ms(),
+            journal.verification_spec.as_ref(),
+            journal.verification.as_ref(),
+        );
         journal.evidence = Some(evidence.clone());
         match verdict {
             AcceptanceVerdict::Accepted => {
@@ -575,6 +631,167 @@ impl Engine {
                 journal.last_error = evidence.reason;
             }
         }
+        journal.touch();
+        self.journals.save(&journal)?;
+        Ok(changes_view(&journal))
+    }
+
+    /// Validate an explicit recheck request and return either an idempotent
+    /// cached view or the candidate root needed to run verification.
+    pub(crate) fn recheck_claim(
+        &self,
+        candidate_id: Uuid,
+        revision: u32,
+        fingerprint: &str,
+        idempotency_key: &str,
+    ) -> Result<RecheckClaim, WorkspaceError> {
+        let initial = self.journals.load(candidate_id)?;
+        let _guard = self.locks.try_acquire(&initial.project)?;
+        let mut journal = self.journals.load(candidate_id)?;
+        if journal.pending.is_some() || journal.manual_inspection.is_some() {
+            return Err(WorkspaceError::conflict(
+                "Recover or inspect the interrupted workspace operation before rechecking.",
+            ));
+        }
+        if !matches!(
+            journal.state,
+            LifecycleState::ReviewReady | LifecycleState::NeedsRepair | LifecycleState::Blocked
+        ) {
+            return Err(WorkspaceError::conflict(format!(
+                "Workspace state is {}; a recheck requires review_ready, needs_repair or blocked",
+                journal.state.as_str()
+            )));
+        }
+        let patch = journal
+            .patch
+            .clone()
+            .ok_or_else(|| WorkspaceError::conflict("No candidate patch has been generated"))?;
+        if patch.fingerprint != fingerprint {
+            return Err(WorkspaceError::conflict(
+                "The recheck fingerprint does not match the current candidate",
+            ));
+        }
+        // A changed worktree invalidates both old proof and any cached
+        // idempotent recheck result.
+        if let Err(error) = self.candidate_unchanged(&journal) {
+            return Err(self.invalidate_candidate(&mut journal, error));
+        }
+        if let Some(record) = &journal.recheck {
+            if record.idempotency_key == idempotency_key {
+                if record.fingerprint == fingerprint && record.revision == revision {
+                    return Ok(RecheckClaim::Cached(changes_view(&journal)));
+                }
+                return Err(WorkspaceError::conflict(
+                    "This idempotency key was already used for a different recheck",
+                ));
+            }
+        }
+        let spec = journal
+            .verification_spec
+            .clone()
+            .or_else(|| {
+                journal
+                    .verification
+                    .as_ref()
+                    .map(|report| report.spec.clone())
+            })
+            .ok_or_else(|| {
+                WorkspaceError::unsupported("This candidate has no verification plan to recheck")
+            })?;
+        Ok(RecheckClaim::Ready {
+            candidate_id: journal.candidate_id,
+            execution: journal.execution.clone(),
+            base_commit: journal.base_commit.clone(),
+            suite: journal.suite.unwrap_or(Suite::Node),
+            spec,
+            fingerprint: patch.fingerprint,
+        })
+    }
+
+    /// Persist a completed recheck result and transition through the normal
+    /// evidence gates. Repeating the same idempotency key returns the stored
+    /// view without running again.
+    pub(crate) fn apply_recheck(
+        &self,
+        session_id: &str,
+        revision: u32,
+        fingerprint: &str,
+        idempotency_key: &str,
+        report: VerificationReport,
+        input: AcceptanceInput,
+    ) -> Result<WorkspaceChanges, WorkspaceError> {
+        let found = self
+            .journals
+            .find_by_session(session_id)?
+            .ok_or_else(|| WorkspaceError::not_found("Workspace candidate not found"))?;
+        let _guard = self.locks.try_acquire(&found.project)?;
+        let mut journal = self.journals.load(found.candidate_id)?;
+        if !journal.matches_session(session_id) {
+            journal.associate_session(session_id);
+        }
+        if journal.pending.is_some() || journal.manual_inspection.is_some() {
+            return Err(WorkspaceError::conflict(
+                "Recover or inspect the interrupted workspace operation before rechecking.",
+            ));
+        }
+        if !matches!(
+            journal.state,
+            LifecycleState::ReviewReady | LifecycleState::NeedsRepair | LifecycleState::Blocked
+        ) {
+            return Err(WorkspaceError::conflict(format!(
+                "Workspace state is {}; a recheck requires review_ready, needs_repair or blocked",
+                journal.state.as_str()
+            )));
+        }
+        let patch = journal
+            .patch
+            .clone()
+            .ok_or_else(|| WorkspaceError::conflict("No candidate patch has been generated"))?;
+        if patch.fingerprint != fingerprint {
+            return Err(WorkspaceError::conflict(
+                "The recheck fingerprint does not match the current candidate",
+            ));
+        }
+        if let Err(error) = self.candidate_unchanged(&journal) {
+            return Err(self.invalidate_candidate(&mut journal, error));
+        }
+        if let Some(record) = &journal.recheck {
+            if record.idempotency_key == idempotency_key {
+                if record.fingerprint == fingerprint && record.revision == revision {
+                    return Ok(changes_view(&journal));
+                }
+                return Err(WorkspaceError::conflict(
+                    "This idempotency key was already used for a different recheck",
+                ));
+            }
+        }
+        journal.verification_spec = Some(report.spec.clone());
+        journal.verification = Some(report.clone());
+        journal.verification_fingerprint = Some(patch.fingerprint.clone());
+        journal.verification_base_commit = Some(patch.base_commit.clone());
+        journal.recheck = Some(RecheckRecord {
+            revision,
+            fingerprint: fingerprint.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+            completed_at_ms: now_ms(),
+        });
+        let (evidence, verdict) = evaluate_acceptance_with_verification(
+            &patch,
+            &input,
+            now_ms(),
+            journal.verification_spec.as_ref(),
+            journal.verification.as_ref(),
+        );
+        journal.evidence = Some(evidence.clone());
+        journal.state = journal.state.transition_to(match verdict {
+            AcceptanceVerdict::Accepted => LifecycleState::ReviewReady,
+            AcceptanceVerdict::NeedsRepair => LifecycleState::NeedsRepair,
+            AcceptanceVerdict::Blocked => LifecycleState::Blocked,
+        })?;
+        journal.last_error = match verdict {
+            AcceptanceVerdict::Accepted => None,
+            _ => evidence.reason.clone(),
+        };
         journal.touch();
         self.journals.save(&journal)?;
         Ok(changes_view(&journal))
@@ -630,6 +847,12 @@ impl Engine {
     ) -> WorkspaceError {
         let message = error.to_string();
         journal.evidence = None;
+        // The old verification proof belongs to the previous candidate bytes
+        // and must not remain visible or reusable after a candidate change.
+        journal.verification = None;
+        journal.verification_fingerprint = None;
+        journal.verification_base_commit = None;
+        journal.recheck = None;
         if journal.state == LifecycleState::ReviewReady {
             journal.state = LifecycleState::NeedsRepair;
         }
@@ -692,6 +915,22 @@ impl Engine {
             evidence.as_ref(),
             reviewed_fingerprint,
         )?;
+        // Re-enforce proof binding at apply time so a stale or missing report
+        // cannot be bypassed through a direct apply call or after restart.
+        if let Some(spec) = &journal.verification_spec {
+            if journal.verification_fingerprint.as_deref() != Some(patch.fingerprint.as_str())
+                || journal.verification_base_commit.as_deref() != Some(patch.base_commit.as_str())
+            {
+                return Err(WorkspaceError::conflict(
+                    "Verification evidence is stale for the current candidate",
+                ));
+            }
+            if let Some(gap) =
+                crate::delivery::verification::proof_gap(spec, journal.verification.as_ref())
+            {
+                return Err(WorkspaceError::conflict(gap.message()));
+            }
+        }
         if patch.base_commit != journal.base_commit {
             return Err(WorkspaceError::conflict(
                 "Candidate patch does not match the recorded base commit",
@@ -1519,6 +1758,21 @@ impl Engine {
             ))
         }
     }
+}
+
+/// Result of claiming a recheck request under the project lock.
+pub(crate) enum RecheckClaim {
+    /// The same idempotency key already completed; return this stored view.
+    Cached(WorkspaceChanges),
+    /// The candidate is eligible for an explicit verification re-run.
+    Ready {
+        candidate_id: Uuid,
+        execution: PathBuf,
+        base_commit: String,
+        suite: Suite,
+        spec: VerificationSpec,
+        fingerprint: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

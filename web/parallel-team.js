@@ -88,6 +88,7 @@
   // Plan review state is shared with plan-review.js through a single object
   // so either module can be loaded first in tests or the bundled workbench.
   let planReviewControl = null;
+  let verificationModeControl = null;
 
   function planReviewState() {
     const root = typeof globalThis !== 'undefined' ? globalThis : null;
@@ -108,6 +109,64 @@
       }
     }
     return planReviewState().enabled === true;
+  }
+
+  function verificationState() {
+    const root = typeof globalThis !== 'undefined' ? globalThis : null;
+    if (!root) return { mode: 'legacy' };
+    if (!root.__navoVerificationState || typeof root.__navoVerificationState !== 'object')
+      root.__navoVerificationState = { mode: 'legacy' };
+    return root.__navoVerificationState;
+  }
+
+  function verificationOptionsFor(suite) {
+    const root = typeof globalThis !== 'undefined' ? globalThis : null;
+    if (root && root.Verification && typeof root.Verification.verificationModeOptions === 'function') {
+      try {
+        return root.Verification.verificationModeOptions(suite);
+      } catch {
+        // Fall through to the local option list.
+      }
+    }
+    const options = [{ value: 'legacy', labelKey: 'Standard check (full suite)' }];
+    if (suite === 'node' || suite === 'cargo')
+      options.push({ value: 'targeted', labelKey: 'Targeted tests' });
+    if (suite === 'node')
+      options.push({ value: 'regression', labelKey: 'Bug-fix regression proof' });
+    return options;
+  }
+
+  function verificationModeFor(suite) {
+    const root = typeof globalThis !== 'undefined' ? globalThis : null;
+    if (root && root.Verification && typeof root.Verification.getVerificationMode === 'function') {
+      try {
+        return root.Verification.getVerificationMode(suite);
+      } catch {
+        // Fall through to the local state.
+      }
+    }
+    const raw = verificationState().mode;
+    if (raw === 'targeted' && (suite === 'node' || suite === 'cargo')) return 'targeted';
+    if (raw === 'regression' && suite === 'node') return 'regression';
+    if (raw === 'regression' && suite === 'cargo') return 'targeted';
+    return 'legacy';
+  }
+
+  function writeVerificationMode(mode, suite) {
+    const root = typeof globalThis !== 'undefined' ? globalThis : null;
+    if (root && root.Verification && typeof root.Verification.setVerificationMode === 'function') {
+      try {
+        return root.Verification.setVerificationMode(mode, suite);
+      } catch {
+        // Fall through to the local state.
+      }
+    }
+    let normalized = mode === 'targeted' || mode === 'regression' ? mode : 'legacy';
+    if (normalized === 'targeted' && !(suite === 'node' || suite === 'cargo')) normalized = 'legacy';
+    if (normalized === 'regression' && suite === 'cargo') normalized = 'targeted';
+    if (normalized === 'regression' && suite !== 'node') normalized = 'legacy';
+    verificationState().mode = normalized;
+    return normalized;
   }
 
   function writePlanReviewEnabled(value) {
@@ -859,6 +918,28 @@
     const desc = document.createElement('small');
     desc.className = 'planReviewDesc';
     copy.append(desc);
+
+    // Extend the review toggle with a compact verification mode selector.
+    // Targets and the regression case are proposed by the lead in the plan
+    // card, so no manual target selection is required here.
+    const modeWrap = document.createElement('div');
+    modeWrap.className = 'planVerificationModeWrap';
+    modeWrap.hidden = true;
+    const modeLabel = document.createElement('label');
+    modeLabel.className = 'planVerificationModeLabel';
+    modeLabel.setAttribute('for', 'planVerificationMode');
+    modeLabel.textContent = typeof t === 'function' ? t('Verification mode') : 'Verification mode';
+    modeWrap.append(modeLabel);
+    const modeSelect = document.createElement('select');
+    modeSelect.id = 'planVerificationMode';
+    modeSelect.className = 'planVerificationMode';
+    modeWrap.append(modeSelect);
+    wrap.append(modeWrap);
+    const modeHint = document.createElement('small');
+    modeHint.className = 'planVerificationModeHint';
+    modeHint.hidden = true;
+    modeWrap.append(modeHint);
+
     input.addEventListener('change', () => {
       if (input.disabled || composerLocked()) {
         input.checked = planReviewEnabled();
@@ -867,8 +948,22 @@
       writePlanReviewEnabled(!!input.checked);
       refreshParallelComposer();
       if (typeof refreshSendButton === 'function') refreshSendButton();
+      if (typeof checkNotice === 'function') checkNotice();
+      else if (typeof renderPlan === 'function') renderPlan();
+    });
+    modeSelect.addEventListener('change', () => {
+      if (modeSelect.disabled || composerLocked()) {
+        syncPlanReviewControl();
+        return;
+      }
+      writeVerificationMode(modeSelect.value, el('suite')?.value || '');
+      refreshParallelComposer();
+      if (typeof refreshSendButton === 'function') refreshSendButton();
+      if (typeof checkNotice === 'function') checkNotice();
+      else if (typeof renderPlan === 'function') renderPlan();
     });
     planReviewControl = { wrap, input, title, desc };
+    verificationModeControl = { wrap: modeWrap, select: modeSelect, hint: modeHint };
     return planReviewControl;
   }
 
@@ -891,22 +986,84 @@
     const coding = parallelActive && parallelCoding;
     if (!coding) {
       control.wrap.hidden = true;
+      if (verificationModeControl) verificationModeControl.wrap.hidden = true;
       return;
     }
     placePlanReviewControl(control);
     const enabled = planReviewEnabled();
+    const locked = composerLocked();
+    const suite = el('suite')?.value || '';
     control.wrap.hidden = false;
     control.wrap.dataset.enabled = enabled ? 'true' : 'false';
     control.input.checked = enabled;
-    control.input.disabled = composerLocked();
+    control.input.disabled = locked;
     control.title.textContent = t('Review plan first');
-    control.desc.textContent = enabled
+    const mode = verificationModeFor(suite);
+    const modeOptions = verificationOptionsFor(suite);
+    const showMode = enabled && modeOptions.length > 1 && !locked;
+    const modeBlock =
+      verificationModeControl ||
+      (typeof document !== 'undefined' && typeof document.createElement === 'function'
+        ? (() => {
+            const wrap = document.createElement('div');
+            wrap.className = 'planVerificationModeWrap';
+            const label = document.createElement('label');
+            label.className = 'planVerificationModeLabel';
+            label.textContent = t('Verification mode');
+            const select = document.createElement('select');
+            select.id = 'planVerificationMode';
+            select.className = 'planVerificationMode';
+            const hint = document.createElement('small');
+            hint.className = 'planVerificationModeHint';
+            wrap.append(label, select, hint);
+            verificationModeControl = { wrap, select, hint };
+            return verificationModeControl;
+          })()
+        : null);
+    if (modeBlock) {
+      const { wrap, select, hint } = modeBlock;
+      if (wrap.parentNode !== control.wrap) control.wrap.append(wrap);
+      wrap.hidden = !showMode && !(enabled && suite === 'python');
+      if (suite === 'python' && enabled) {
+        select.replaceChildren();
+        select.disabled = true;
+        hint.hidden = false;
+        hint.textContent = t('Targeted and regression modes are available for Node.js and Cargo.');
+      } else if (showMode) {
+        const optionNodes = modeOptions.map((item) => {
+          const optionNode = document.createElement('option');
+          optionNode.value = item.value;
+          const label = t(item.labelKey);
+          optionNode.textContent = label;
+          return optionNode;
+        });
+        select.replaceChildren(...optionNodes);
+        select.value = mode;
+        select.disabled = locked;
+        hint.hidden = true;
+        hint.textContent = '';
+      }
+    }
+    let description = enabled
       ? t(
           'The lead reads the project and uses budget to draft assignments. Other members are not called until you approve.',
         )
       : t(
           'Off: the team starts in one step. Turn on to review the split before workers are called.',
         );
+    if (enabled && mode === 'targeted')
+      description +=
+        ' ' +
+        t(
+          'The lead proposes exact test targets. Only selected tests and protected originals run after approval.',
+        );
+    else if (enabled && mode === 'regression')
+      description +=
+        ' ' +
+        t(
+          'The lead proposes one regression case. The same test runs on the original commit and the candidate.',
+        );
+    control.desc.textContent = description;
   }
 
   function syncParallelTeam() {
@@ -1149,6 +1306,7 @@
     manualSuite = false;
     // Fresh tasks and unseeded sessions return to the default one-step flow.
     planReviewState().enabled = false;
+    writeVerificationMode('legacy', '');
   }
 
   function restoreParallelTeamDraft(draft) {
@@ -1280,6 +1438,8 @@
     detectedSuiteFromTools,
     parallelCodingSuiteFromPaths,
     autoSelectParallelSuite,
+    verificationModeFor,
+    writeVerificationMode,
     parallelTeamIssueModel,
     parallelTeamConsentModel,
     parallelTeamConnectionRevisions,

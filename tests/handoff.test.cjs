@@ -13,6 +13,7 @@ const {
   previewBudgetUsed,
   handoffRiskWarning,
   previewModel,
+  handoffFullSuiteRequired,
   handoffPayload,
   handoffConfirmLabel,
 } = require('../web/handoff.js');
@@ -516,6 +517,91 @@ test('backend omissions and blocked explanations map to localized segments', () 
   assert.equal(preview.prompt, prompt);
   assert.equal(preview.blocked, blocked);
   assert.equal(preview.canConfirm, false);
+});
+
+test('full-suite confirmation is only sent for an explicit, unblocked repair', () => {
+  const source = read('web', 'handoff.js');
+  const labelKey =
+    'Confirm that this repair handoff will run the full test suite, including the preserved original tests.';
+  assert.ok(source.includes(labelKey));
+  assert.ok(source.includes('full_suite_confirmed'));
+  assert.equal(typeof zhCN[labelKey], 'string');
+  assert.notEqual(zhCN[labelKey], labelKey);
+  const locale = read('web', 'locales', 'zh-CN.json');
+  assert.ok(locale.includes(JSON.stringify(labelKey)));
+
+  assert.deepEqual(handoffPayload('preview-1', 'key-1', true), {
+    preview_id: 'preview-1',
+    idempotency_key: 'key-1',
+    full_suite_confirmed: true,
+  });
+  assert.deepEqual(handoffPayload('preview-1', 'key-1', false), {
+    preview_id: 'preview-1',
+    idempotency_key: 'key-1',
+  });
+  assert.deepEqual(handoffPayload('preview-1', 'key-1'), {
+    preview_id: 'preview-1',
+    idempotency_key: 'key-1',
+  });
+
+  const repair = previewModel(
+    {
+      preview_id: 'preview-1',
+      expires_at_ms: 5000,
+      profile_id: 'claude',
+      purpose: 'repair',
+      prompt: 'repair prompt',
+      full_suite_confirmation_required: true,
+      verification_scope: 'suite',
+    },
+    1000,
+  );
+  assert.equal(repair.purpose, 'repair');
+  assert.equal(repair.full_suite_confirmation_required, true);
+  assert.equal(repair.verification_scope, 'suite');
+  assert.equal(handoffFullSuiteRequired(repair), true);
+
+  const diagnose = previewModel(
+    {
+      preview_id: 'preview-2',
+      expires_at_ms: 5000,
+      profile_id: 'claude',
+      purpose: 'diagnose',
+      prompt: 'diagnose prompt',
+      full_suite_confirmation_required: true,
+    },
+    1000,
+  );
+  assert.equal(handoffFullSuiteRequired(diagnose), false);
+
+  const blocked = previewModel(
+    {
+      preview_id: 'preview-3',
+      expires_at_ms: 5000,
+      profile_id: 'claude',
+      purpose: 'repair',
+      prompt: 'repair prompt',
+      full_suite_confirmation_required: true,
+      blocked: 'Repair handoffs cannot run broad verification.',
+    },
+    1000,
+  );
+  assert.equal(blocked.canConfirm, false);
+  assert.equal(handoffFullSuiteRequired(blocked), false);
+
+  const scoped = previewModel(
+    {
+      preview_id: 'preview-4',
+      expires_at_ms: 5000,
+      profile_id: 'claude',
+      purpose: 'repair',
+      prompt: 'repair prompt',
+      full_suite_confirmation_required: false,
+      verification_scope: 'targeted',
+    },
+    1000,
+  );
+  assert.equal(handoffFullSuiteRequired(scoped), false);
 });
 
 test('missing-usage calls show unknown instead of a blocked stop reason', () => {

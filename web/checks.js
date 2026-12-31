@@ -4,12 +4,21 @@ function verificationSummary(run, translate) {
   const t = translate;
   const suite = { node: 'Node.js', python: 'Python', cargo: 'Cargo' }[run.delivery.suite];
   const baseline = run.events.find((e) => e.type === 'test_baseline');
-  const verdict =
-    run.status !== 'completed'
-      ? 'Not verified'
-      : run.delivery.check_only || !baseline?.files
-        ? 'Current tests passed'
-        : 'Verified';
+  const verificationMode = run.delivery.verification_mode || run.verification_mode || '';
+  let verdict;
+  if (run.status !== 'completed') verdict = 'Not verified';
+  else if (verificationMode === 'targeted' || verificationMode === 'regression') {
+    // Scoped verification is never summarized as the generic "Verified".
+    const changes = run.changes || run.last_changes || null;
+    const verification =
+      typeof globalThis !== 'undefined' ? globalThis.Verification : null;
+    const model =
+      verification && typeof verification.verificationModel === 'function'
+        ? verification.verificationModel(changes, run)
+        : null;
+    verdict = model && model.titleKey ? model.titleKey : 'Verification requires review';
+  } else if (run.delivery.check_only || !baseline?.files) verdict = 'Current tests passed';
+  else verdict = 'Verified';
   const lines = ['Navo · ' + suite + ' · ' + t(verdict)];
   const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : 0);
   for (const { type, attempt, report, phase } of run.events) {

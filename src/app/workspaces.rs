@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     resolve_project, ApiError, CollaborationEvent, DesktopState, SessionRecord, SessionStatus,
 };
+use crate::delivery::regression::VerificationReport;
 use crate::delivery::{Check, Suite};
 use crate::registry::Profile;
 use crate::routing::{self, Recommendation, Role, Sample};
@@ -32,6 +33,14 @@ pub(super) struct Preflight {
     pub reason: Option<String>,
     pub execution: String,
     pub recommendation: Recommendation,
+    /// Limiting free space across the data directory and temporary volumes
+    /// when the platform reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_bytes: Option<u64>,
+    /// Public volume label for the temporary directory, without exposing any
+    /// private directory path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_volume: Option<String>,
 }
 
 /// One changed path in the candidate patch.
@@ -63,6 +72,9 @@ pub(super) struct ChangesView {
     /// Optional bounded file attribution, filtered to final actual changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<AttributionView>,
+    /// Structured targeted/regression verification report for this candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationReport>,
 }
 
 /// Body of apply, undo and discard requests.
@@ -270,6 +282,28 @@ fn worktrees_root(data_dir: &Path) -> PathBuf {
     data_dir.join("workspaces").join("worktrees")
 }
 
+/// Return only a drive or filesystem root label for `path`, never a private
+/// directory path such as the user's temporary directory.
+fn volume_label(path: &Path) -> Option<String> {
+    let canonical = absolute_canonical(path);
+    match canonical.components().next()? {
+        std::path::Component::Prefix(prefix) => {
+            let raw = prefix.as_os_str().to_string_lossy();
+            // Strip the Windows verbatim prefix (`\\?\C:` becomes `C:`).
+            let label = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+            let label = label.trim_end_matches(|ch| ch == '\\' || ch == '/');
+            (!label.is_empty()).then(|| label.to_owned())
+        }
+        std::path::Component::RootDir => Some("/".to_owned()),
+        _ => None,
+    }
+}
+
+/// Limiting free space across all reported volumes.
+fn limiting_free_bytes(values: impl IntoIterator<Item = Option<u64>>) -> Option<u64> {
+    values.into_iter().flatten().min()
+}
+
 fn managed_root_inside_project(data_dir: &Path, project: &Path) -> bool {
     let root = absolute_canonical(&data_dir.join("workspaces"));
     let project = absolute_canonical(project);
@@ -308,6 +342,14 @@ pub(super) async fn preflight(
         preview.available = false;
         preview.reason = Some(managed_root_reason());
     }
+    // Verification writes temporary files under the system temporary directory
+    // as well as the managed data directory, so report the tighter bound.
+    let temp_dir = std::env::temp_dir();
+    let free_bytes = limiting_free_bytes([
+        crate::delivery::targets::free_bytes(&data_dir),
+        crate::delivery::targets::free_bytes(&temp_dir),
+    ]);
+    let temp_volume = volume_label(&temp_dir);
     Ok(Json(Preflight {
         available: preview.available,
         base_commit: preview.base_commit,
@@ -315,10 +357,15 @@ pub(super) async fn preflight(
         reason: preview.reason,
         execution: preview.execution,
         recommendation,
+        free_bytes,
+        temp_volume,
     }))
 }
 
-fn session_isolated(state: &DesktopState, id: &str) -> Result<Option<SessionRecord>, ApiError> {
+pub(super) fn session_isolated(
+    state: &DesktopState,
+    id: &str,
+) -> Result<Option<SessionRecord>, ApiError> {
     let record = state
         .sessions
         .get(id)
@@ -373,13 +420,14 @@ pub(super) async fn changes(
                 blocked_reasons: Vec::new(),
                 diff_truncated: false,
                 attribution: None,
+                verification: None,
             }))
         }
         None => Err(ApiError::not_found("No candidate changes for this session")),
     }
 }
 
-fn to_changes_view(changes: crate::workspace::WorkspaceChanges) -> ChangesView {
+pub(super) fn to_changes_view(changes: crate::workspace::WorkspaceChanges) -> ChangesView {
     ChangesView {
         status: changes.status,
         base_commit: changes.base_commit,
@@ -398,12 +446,17 @@ fn to_changes_view(changes: crate::workspace::WorkspaceChanges) -> ChangesView {
         blocked_reasons: changes.blocked_reasons,
         diff_truncated: changes.diff_truncated,
         attribution: None,
+        verification: changes.verification,
     }
 }
 
 /// Attach persisted attribution filtered to the candidate's actual changed
 /// paths so dropped or stale contributor entries never receive credit.
-fn attach_attribution(mut view: ChangesView, data_dir: &Path, session_id: &str) -> ChangesView {
+pub(super) fn attach_attribution(
+    mut view: ChangesView,
+    data_dir: &Path,
+    session_id: &str,
+) -> ChangesView {
     let final_paths: Vec<String> = view.files.iter().map(|file| file.path.clone()).collect();
     match crate::delivery::attribution::load(data_dir, session_id, &final_paths) {
         Ok(contributors) if !contributors.is_empty() => {
@@ -417,7 +470,9 @@ fn attach_attribution(mut view: ChangesView, data_dir: &Path, session_id: &str) 
     view
 }
 
-async fn action_permit(state: &DesktopState) -> Result<tokio::sync::SemaphorePermit<'_>, ApiError> {
+pub(super) async fn action_permit(
+    state: &DesktopState,
+) -> Result<tokio::sync::SemaphorePermit<'_>, ApiError> {
     state.sessions.lane.try_acquire().map_err(|_| {
         ApiError(
             StatusCode::CONFLICT,
@@ -426,7 +481,7 @@ async fn action_permit(state: &DesktopState) -> Result<tokio::sync::SemaphorePer
     })
 }
 
-fn action_project(state: &DesktopState, id: &str) -> Result<SessionRecord, ApiError> {
+pub(super) fn action_project(state: &DesktopState, id: &str) -> Result<SessionRecord, ApiError> {
     let record = session_isolated(state, id)?
         .ok_or_else(|| ApiError::not_found("No candidate changes for this session"))?;
     resolve_project(state, Some(Path::new(&record.workspace)))?;

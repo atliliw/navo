@@ -13,13 +13,15 @@ use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::engine::{normalize_future_path, Engine};
+use super::engine::{normalize_future_path, Engine, RecheckClaim};
 use super::evidence::{apply_blocking_reasons, AcceptanceEvidence, AcceptanceInput};
 use super::git;
 use super::journal::{AppliedFile, JournalStore, WorkspaceJournal};
 use super::lifecycle::{LifecycleState, RecoveryReport};
 use super::patch::{self, ExcludedPath, FileStatus};
 use super::{IsolationErrorKind, RunWorkspace, WorkspaceError};
+use crate::delivery::regression::VerificationReport;
+use crate::delivery::targets::VerificationSpec;
 use crate::delivery::Suite;
 
 /// Isolation preflight shown before a task starts.
@@ -112,6 +114,29 @@ pub struct WorkspaceChanges {
     pub applied_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverted_at_ms: Option<u64>,
+    /// Structured targeted/regression verification report for this candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationReport>,
+}
+
+/// Candidate information needed to run an explicit verification recheck.
+#[derive(Debug, Clone)]
+pub struct RecheckTarget {
+    pub candidate_id: Uuid,
+    pub execution: PathBuf,
+    pub base_commit: String,
+    pub suite: Suite,
+    pub spec: VerificationSpec,
+    pub fingerprint: String,
+}
+
+/// Outcome of looking up an explicit recheck request.
+#[derive(Debug, Clone)]
+pub enum RecheckLookup {
+    /// The same idempotency key already completed; return the stored view.
+    Cached(WorkspaceChanges),
+    /// The candidate is eligible for an explicit verification re-run.
+    Ready(RecheckTarget),
 }
 
 /// Request body for applying a reviewed candidate patch.
@@ -222,6 +247,16 @@ pub(crate) fn changes_view(journal: &WorkspaceJournal) -> WorkspaceChanges {
     if let Some(manual) = &journal.manual_inspection {
         blocked_reasons.push(format!("Manual inspection required: {}", manual.detail));
     }
+    if !matches!(
+        journal.state,
+        LifecycleState::Applied | LifecycleState::Reverted | LifecycleState::Discarded
+    ) {
+        if let Some(reason) = verification_blocking_reason(journal, patch) {
+            if !blocked_reasons.iter().any(|existing| existing == &reason) {
+                blocked_reasons.push(reason);
+            }
+        }
+    }
     // Blocked candidates (for example cancelled runs) have no patch or
     // evidence explaining the block. Surface the recorded error so callers see
     // the actual reason instead of only the lifecycle state.
@@ -285,7 +320,27 @@ pub(crate) fn changes_view(journal: &WorkspaceJournal) -> WorkspaceChanges {
             .applied
             .as_ref()
             .and_then(|applied| applied.reverted_at_ms),
+        verification: journal.verification.clone(),
     }
+}
+
+/// Blocking reason for missing, stale or unsatisfied verification proof.
+fn verification_blocking_reason(
+    journal: &WorkspaceJournal,
+    patch: Option<&patch::PatchRecord>,
+) -> Option<String> {
+    let spec = journal.verification_spec.as_ref()?;
+    let patch = patch?;
+    if journal.verification_fingerprint.as_deref() != Some(patch.fingerprint.as_str())
+        || journal.verification_base_commit.as_deref() != Some(patch.base_commit.as_str())
+    {
+        return Some("Verification evidence is stale for the current candidate".to_owned());
+    }
+    if let Some(gap) = crate::delivery::verification::proof_gap(spec, journal.verification.as_ref())
+    {
+        return Some(gap.message().to_owned());
+    }
+    super::evidence::patch_proof_gap(spec, patch).map(|gap| gap.message().to_owned())
 }
 
 /// Fill a truncated review preview from the verified forward patch artifact.
@@ -577,6 +632,73 @@ impl WorkspaceManager {
         }
         let engine = Engine::new(&data_dir);
         engine.candidate_matches(journal.candidate_id)
+    }
+
+    /// Look up an explicit recheck request, returning an idempotent cached
+    /// view or the candidate details needed to run verification.
+    pub fn recheck_target(
+        project: &Path,
+        session_id: &str,
+        revision: u32,
+        fingerprint: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<RecheckLookup>, WorkspaceError> {
+        let Some((data_dir, journal)) = locate(project, session_id, None)? else {
+            return Ok(None);
+        };
+        if !journal.matches_session(session_id) {
+            return Ok(None);
+        }
+        let engine = Engine::new(&data_dir);
+        let lookup = match engine.recheck_claim(
+            journal.candidate_id,
+            revision,
+            fingerprint,
+            idempotency_key,
+        )? {
+            RecheckClaim::Cached(view) => RecheckLookup::Cached(view),
+            RecheckClaim::Ready {
+                candidate_id,
+                execution,
+                base_commit,
+                suite,
+                spec,
+                fingerprint,
+            } => RecheckLookup::Ready(RecheckTarget {
+                candidate_id,
+                execution,
+                base_commit,
+                suite,
+                spec,
+                fingerprint,
+            }),
+        };
+        Ok(Some(lookup))
+    }
+
+    /// Persist a completed recheck report through the normal evidence gates.
+    pub fn record_recheck(
+        project: &Path,
+        session_id: &str,
+        revision: u32,
+        fingerprint: &str,
+        idempotency_key: &str,
+        report: VerificationReport,
+        input: AcceptanceInput,
+    ) -> Result<WorkspaceChanges, WorkspaceError> {
+        let Some((data_dir, journal)) = locate(project, session_id, None)? else {
+            return Err(WorkspaceError::not_found("Workspace candidate not found"));
+        };
+        let engine = Engine::new(&data_dir);
+        register_binding(engine.data_dir(), session_id, journal.candidate_id);
+        engine.apply_recheck(
+            session_id,
+            revision,
+            fingerprint,
+            idempotency_key,
+            report,
+            input,
+        )
     }
 
     /// Record candidate changes and acceptance evidence after an isolated run.

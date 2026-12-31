@@ -369,7 +369,7 @@ pub(super) fn project_planner_prompt(
     context: &str,
     manifest: &str,
 ) -> String {
-    project_planner_prompt_mode(lead, workers, task, files, context, manifest, false)
+    project_planner_prompt_mode(lead, workers, task, files, context, manifest, false, None)
 }
 
 /// Review-mode project planning prompt that asks for optional completion
@@ -382,9 +382,35 @@ pub(super) fn project_review_planner_prompt(
     context: &str,
     manifest: &str,
 ) -> String {
-    project_planner_prompt_mode(lead, workers, task, files, context, manifest, true)
+    project_planner_prompt_mode(lead, workers, task, files, context, manifest, true, None)
 }
 
+/// Review-mode planning prompt that also asks for a top-level verification
+/// plan in the same JSON response. Used only when targeted or regression
+/// verification was requested; legacy review plans keep the original shape.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_verification_planner_prompt(
+    lead: &Profile,
+    workers: &[Profile],
+    task: &str,
+    files: &[ApprovedFile],
+    context: &str,
+    manifest: &str,
+    mode: &str,
+) -> String {
+    project_planner_prompt_mode(
+        lead,
+        workers,
+        task,
+        files,
+        context,
+        manifest,
+        true,
+        Some(mode),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn project_planner_prompt_mode(
     lead: &Profile,
     workers: &[Profile],
@@ -393,6 +419,7 @@ fn project_planner_prompt_mode(
     context: &str,
     manifest: &str,
     review: bool,
+    verification_mode: Option<&str>,
 ) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!(
@@ -467,7 +494,14 @@ modules together; other workers must not edit that entry point and must follow t
 contract exactly.\n\
 - Do not paste whole file contents or raw code into task descriptions.\n",
     );
-    if review {
+    if let Some(mode) = verification_mode {
+        prompt.push_str(
+            "- Add an optional `acceptance` string to each assignment with concrete, verifiable \
+completion criteria when they can be inferred from the task and project. Leave `acceptance` \
+omitted or empty when the available information is insufficient; never invent criteria.\n",
+        );
+        push_verification_rules(&mut prompt, mode);
+    } else if review {
         prompt.push_str(
             "- Add an optional `acceptance` string to each assignment with concrete, verifiable \
 completion criteria when they can be inferred from the task and project. Leave `acceptance` \
@@ -487,6 +521,44 @@ omitted or empty when the available information is insufficient; never invent cr
 You MUST output the assignments array even if you selected zero files.\n",
     );
     prompt
+}
+
+/// Append verification-plan instructions and the required response shape.
+///
+/// The verification plan is a structured suggestion only: Navo validates the
+/// targets against the trusted project layout before approval and never treats
+/// model output as shell arguments.
+fn push_verification_rules(prompt: &mut String, mode: &str) {
+    prompt.push_str(
+        "- Also return a top-level `verification` object describing the narrow tests that prove \
+this task. `scope` is \"targeted\" for the narrowest reliable tests, or \"suite\" only when no \
+narrower target can cover the task and the user explicitly confirmed a full-suite run.\n\
+- `targets` lists only allowed test targets. For Node, each target is an exact project-relative \
+test file path using `/` separators; include the regression test file path when one exists or will \
+be created. For Cargo, each target has the form `\"package:testname\"` naming one workspace \
+package and one integration test target (`tests/<name>.rs`); use `--workspace` never. Never emit \
+absolute paths, `..`, wildcards, directories, option prefixes, shell commands or invented files.\n\
+- `reason` is a short plain-language explanation of why these targets cover the task.\n",
+    );
+    if mode == "regression" {
+        prompt.push_str(
+            "- Because regression verification was requested (Node only), `verification.regression` \
+is required. Prefer an existing failing test; otherwise assign exactly one configured worker to \
+create a new independent test file during the normal implementation turn, never an extra agent.\n\
+- The regression test must fail on the original code for the described bug and pass once fixed. \
+Use one unique top-level test case name.\n\
+- Return only one JSON object with this exact shape and no markdown:\n\
+{\"assignments\":[{\"agent\":\"<worker id>\",\"task\":\"<specific subtask>\",\"acceptance\":\"<concrete completion criteria or empty>\"}],\"verification\":{\"scope\":\"targeted\",\"targets\":[\"<relative test file>\"],\"regression\":{\"case_id\":\"<stable short id>\",\"worker_id\":\"<configured worker id>\",\"expected\":\"<observable expected behavior>\",\"path\":\"<relative test file>\",\"name\":\"<unique test case name>\",\"new_file\":true},\"reason\":\"<why these targets cover the task>\"}}\n\
+- `regression.worker_id` must be one of the configured worker ids and `verification.targets` \
+must include `regression.path`. Set `new_file` to true only when the test file is new.\n",
+        );
+    } else {
+        prompt.push_str(
+            "- For targeted verification, omit `regression` or set it to null.\n\
+- Return only one JSON object with this exact shape and no markdown:\n\
+{\"assignments\":[{\"agent\":\"<worker id>\",\"task\":\"<specific subtask>\",\"acceptance\":\"<concrete completion criteria or empty>\"}],\"verification\":{\"scope\":\"targeted\",\"targets\":[\"<relative test file or package:testname>\"],\"regression\":null,\"reason\":\"<why these targets cover the task>\"}}\n",
+        );
+    }
 }
 
 /// Build the retry prompt after a retryable project planning parse failure.
@@ -519,6 +591,26 @@ object with this exact shape and no markdown fences, prose or extra text:\n\
 You must include the `assignments` array even if you selected zero files. Include every \
 configured worker id exactly once and no other ids. Keep `acceptance` optional; leave it \
 omitted or empty when completion criteria are unknown.\n"
+    )
+}
+
+/// Retry prompt for verification-mode planning parse failures.
+pub(super) fn project_verification_planner_retry_prompt(original: &str, mode: &str) -> String {
+    let regression_shape = if mode == "regression" {
+        r#""regression":{"case_id":"<stable short id>","worker_id":"<configured worker id>","expected":"<observable expected behavior>","path":"<relative test file>","name":"<unique test case name>","new_file":true},"#
+    } else {
+        r#""regression":null,"#
+    };
+    format!(
+        "{original}\n\n## Retry feedback\n\
+Your previous response was not one valid JSON plan object with an `assignments` array and a \
+top-level `verification` object, so no plan could be used. The current stage is planning AFTER \
+exploration: do not return `search`, `open`, `read` or `finish` actions and do not explore \
+further. Return only one corrected JSON object with this exact shape and no markdown fences, \
+prose or extra text:\n\
+{{\"assignments\":[{{\"agent\":\"<worker id>\",\"task\":\"<specific subtask>\",\"acceptance\":\"<concrete completion criteria or empty>\"}}],\"verification\":{{\"scope\":\"targeted\",\"targets\":[\"<relative target>\"],{regression_shape}\"reason\":\"<why these targets cover the task>\"}}}}\n\
+You must include the `assignments` array and the top-level `verification` object. Include every \
+configured worker id exactly once and no other ids.\n"
     )
 }
 

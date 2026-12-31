@@ -1,0 +1,277 @@
+/* P1-01: no-model shipping regression demo. Scoped under `.regressionDemo`
+   so the existing welcome, overview and shipping example styles stay intact. */
+.regressionDemo {
+  margin-top: 24px;
+  padding-top: 22px;
+  border-top: 1px solid #ffffff1c;
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.regressionDemoHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+.regressionDemo .regressionDemoIntro {
+  flex: 1 1 420px;
+  min-width: 0;
+}
+.regressionDemo .regressionDemoTag {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: #9dc8ff;
+  letter-spacing: 0.01em;
+}
+.regressionDemo .regressionDemoIntro h3 {
+  margin: 10px 0 0;
+  font-size: clamp(20px, 1.8vw, 28px);
+  line-height: 1.25;
+  color: #eef2ff;
+  text-wrap: balance;
+}
+.regressionDemo .regressionDemoIntro p {
+  margin: 8px 0 0;
+  color: #b9c6df;
+}
+.regressionDemo .regressionDemoIntro .regressionDemoPremise {
+  color: #d8e2f5;
+}
+.regressionDemoActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.regressionDemoActions button {
+  white-space: nowrap;
+}
+.regressionDemoActions button.subtle {
+  padding: 9px 13px;
+  border: 1px solid #ffffff24;
+  border-radius: 9px;
+}
+.regressionDemoActions button.subtle:hover {
+  border-color: #ffffff44;
+  background: #ffffff0c;
+  color: #ffffff;
+}
+.regressionDemoActions button:focus-visible,
+.regressionDemoDetails > summary:focus-visible {
+  outline: 2px solid var(--sky);
+  outline-offset: 2px;
+}
+.regressionDemo .regressionDemoError {
+  margin: 0;
+  color: #ffb08a;
+  overflow-wrap: anywhere;
+}
+.regressionDemo .regressionDemoNotice,
+.regressionDemo .regressionDemoRecordedNote,
+.regressionDemo .regressionDemoFoot {
+  margin: 0;
+  color: #9baecb;
+  font-size: 13px;
+}
+.regressionDemo .regressionDemoRecordedNote {
+  color: #ffd38a;
+  border: 1px solid #ffd38a38;
+  border-radius: 9px;
+  padding: 8px 11px;
+  background: #ffd38a0d;
+}
+.regressionDemoGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 16px;
+  min-width: 0;
+}
+.regressionDemoCard {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 1px solid #ffffff18;
+  border-left: 3px solid #ffffff30;
+  border-radius: 13px;
+  background: #0c1322a6;
+}
+.regressionDemoCard[data-outcome='fixed'],
+.regressionDemoCard[data-outcome='target_passed'] {
+  border-left-color: #60dfbd;
+}
+.regressionDemoCard[data-outcome='not_reproduced'],
+.regressionDemoCard[data-outcome='inconclusive'] {
+  border-left-color: #ffd08a;
+}
+.regressionDemoCard[data-outcome='still_failing'],
+.regressionDemoCard[data-outcome='regressed'],
+.regressionDemoCard[data-outcome='target_failed'] {
+  border-left-color: #ff9d7a;
+}
+.regressionDemoCardHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.regressionDemo .regressionDemoCardHead h4 {
+  flex: 1 1 200px;
+  min-width: 0;
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.35;
+  color: #f1f6ff;
+}
+.regressionDemoVerdict {
+  flex: none;
+  padding: 4px 9px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.regressionDemoVerdict.is-pass {
+  color: #60dfbd;
+  background: #60dfbd14;
+}
+.regressionDemoVerdict.is-warn {
+  color: #ffd08a;
+  background: #ffd08a14;
+}
+.regressionDemoVerdict.is-fail {
+  color: #ff9d7a;
+  background: #ff9d7a14;
+}
+.regressionDemo .regressionDemoCode {
+  display: block;
+  margin: 0;
+  padding: 9px 11px;
+  border: 1px solid #ffffff12;
+  border-radius: 8px;
+  background: #070c17;
+  color: #ccdfff;
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.regressionDemoRows {
+  display: grid;
+}
+.regressionDemoRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+  color: #ccd7ec;
+  font-size: 13px;
+}
+.regressionDemoRow:last-child {
+  border-bottom: 0;
+}
+.regressionDemoRow b {
+  font-weight: 600;
+}
+.regressionDemoRow .is-pass {
+  color: #60dfbd;
+}
+.regressionDemoRow .is-warn {
+  color: #ffd08a;
+}
+.regressionDemoRow .is-fail {
+  color: #ffae80;
+}
+.regressionDemo .regressionDemoNote,
+.regressionDemo .regressionDemoDetail {
+  margin: 0;
+  color: #b9c6df;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.regressionDemo .regressionDemoDetail {
+  color: #d8e2f5;
+}
+.regressionDemoDetails {
+  margin: 2px 0 0;
+  padding-left: 0;
+  border-left: 0;
+  color: #b9c6df;
+  font-size: 13px;
+}
+.regressionDemoDetails > summary {
+  padding: 4px 0;
+  color: #9dc8ff;
+  cursor: pointer;
+}
+.regressionDemoDetails > summary:hover {
+  color: #c7ddff;
+}
+.regressionDemoFacts {
+  display: grid;
+  gap: 4px;
+  margin: 10px 0;
+}
+.regressionDemoFact {
+  display: grid;
+  grid-template-columns: minmax(88px, auto) 1fr;
+  gap: 10px;
+}
+.regressionDemoFact dt {
+  color: #9baecb;
+}
+.regressionDemoFact dd {
+  min-width: 0;
+  margin: 0;
+  color: #d8e2f5;
+  overflow-wrap: anywhere;
+}
+.regressionDemoDetails h5 {
+  margin: 12px 0 6px;
+  color: #9baecb;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+.regressionDemoDetails pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid #ffffff12;
+  border-radius: 8px;
+  background: #070c17;
+  color: #d8e2f5;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 560px) {
+  .regressionDemo {
+    margin-top: 18px;
+    padding-top: 18px;
+  }
+  .regressionDemoActions {
+    width: 100%;
+  }
+  .regressionDemoActions button.primary {
+    width: 100%;
+  }
+  .regressionDemoCard {
+    padding: 14px;
+  }
+  .regressionDemoFact {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+}

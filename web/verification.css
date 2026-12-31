@@ -1,0 +1,450 @@
+/* Verification scope controls, plan spec editor and scoped evidence. */
+
+#composer #teamBuilder .planVerificationModeWrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #ffffff14;
+}
+#composer #teamBuilder .planVerificationModeWrap[hidden] {
+  display: none;
+}
+#composer #teamBuilder .planVerificationModeLabel {
+  color: #9aa9c7;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+#composer #teamBuilder .planVerificationMode {
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid #ffffff22;
+  border-radius: 8px;
+  background: #0b111d;
+  color: #e8efff;
+  font-size: 11.5px;
+}
+#composer #teamBuilder .planVerificationMode:focus-visible {
+  outline: 2px solid #8dc2ff;
+  outline-offset: 1px;
+}
+#composer #teamBuilder .planVerificationModeHint {
+  flex: 1 1 100%;
+  color: #9aa9c7;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+#composer #teamBuilder .planVerificationModeHint[hidden] {
+  display: none;
+}
+
+/* ---------- Plan card verification editor ---------- */
+
+.planVerification {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid #ffffff17;
+  border-radius: 12px;
+  background: #ffffff05;
+}
+.planVerificationHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.planVerificationTitle {
+  color: #eef3ff;
+  font-size: 12px;
+  font-weight: 600;
+}
+.planVerificationScopeBadge {
+  margin-left: auto;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, #79baff 40%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, #79baff 12%, transparent);
+  color: #d6ebff;
+  font-size: 10px;
+  font-weight: 600;
+}
+.planVerification[data-scope='suite'] .planVerificationScopeBadge {
+  border-color: color-mix(in srgb, #f0bd6f 45%, transparent);
+  background: color-mix(in srgb, #f0bd6f 12%, transparent);
+  color: #ffe0b5;
+}
+.planVerificationReasonNote {
+  min-width: 0;
+  color: #b6c4de;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.planVerificationRegression {
+  display: grid;
+  gap: 6px;
+  padding: 7px;
+  border: 1px dashed #ffffff1c;
+  border-radius: 10px;
+  background: #080d1799;
+}
+.planVerificationSubTitle {
+  color: #dce7fb;
+  font-size: 11px;
+}
+.planVerificationGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 8px;
+  align-items: end;
+  min-width: 0;
+}
+.planVerificationCell {
+  min-width: 0;
+}
+.planVerificationScope,
+.planVerificationWorker,
+.planVerificationCaseId,
+.planVerificationCaseName,
+.planVerificationPath,
+.planVerificationReason,
+.planVerificationExpected,
+.planVerificationTargets {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid #ffffff1c;
+  border-radius: 9px;
+  background: #080d17;
+  color: #edf2ff;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  outline: none;
+}
+.planVerificationTargets,
+.planVerificationReason,
+.planVerificationExpected {
+  resize: vertical;
+}
+.planVerificationScope:focus,
+.planVerificationWorker:focus,
+.planVerificationCaseId:focus,
+.planVerificationCaseName:focus,
+.planVerificationPath:focus,
+.planVerificationReason:focus,
+.planVerificationExpected:focus,
+.planVerificationTargets:focus {
+  border-color: color-mix(in srgb, #8dc2ff 70%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, #8dc2ff 22%, transparent);
+}
+.planVerificationNewFile {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 30px;
+  color: #c5d0e5;
+  font-size: 11.5px;
+}
+.planVerificationPreview {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  padding-top: 5px;
+  border-top: 1px solid #ffffff12;
+}
+.planVerificationMeta {
+  color: #b6c4de;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.planVerificationNote {
+  color: #8f9db8;
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+.planVerificationCommands,
+.planVerificationTargetsView {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.planVerificationCommand,
+.planVerificationTarget,
+.planVerificationCase {
+  color: #9cd6ff;
+  font:
+    11px/1.45 Consolas,
+    monospace;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Scoped evidence block ---------- */
+
+.verificationEvidence {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 1px solid #35476b;
+  border-radius: 11px;
+  background: #0f1930;
+  color: #c7d3e8;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.verificationEvidence[data-tone='pass'] {
+  border-color: #24554c;
+  background: #102523;
+}
+.verificationEvidence[data-tone='fail'] {
+  border-color: #653445;
+  background: #2b1b25;
+  color: #ffd0d5;
+}
+.verificationEvidenceHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.verificationTitle {
+  color: inherit;
+  font-size: 12.5px;
+}
+.verificationBadge {
+  padding: 1px 8px;
+  border: 1px solid #ffffff25;
+  border-radius: 999px;
+  background: #ffffff0d;
+  color: #e6eeff;
+  font-size: 10.5px;
+  font-weight: 650;
+}
+.verificationEvidence[data-tone='pass'] .verificationBadge {
+  border-color: color-mix(in srgb, #5edcb4 45%, transparent);
+  background: color-mix(in srgb, #5edcb4 14%, transparent);
+  color: #c9ffec;
+}
+.verificationEvidence[data-tone='fail'] .verificationBadge {
+  border-color: color-mix(in srgb, #ff8a98 45%, transparent);
+  background: color-mix(in srgb, #ff8a98 14%, transparent);
+  color: #ffd4d9;
+}
+.verificationScope {
+  margin-left: auto;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, #79baff 38%, transparent);
+  border-radius: 999px;
+  color: #d6ebff;
+  font-size: 10px;
+  font-weight: 600;
+}
+.verificationScopeNote,
+.verificationDetail,
+.verificationNext,
+.verificationMeta,
+.verificationCounts,
+.verificationProtected {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.verificationScopeNote,
+.verificationMeta,
+.verificationCounts {
+  color: #9db0d0;
+  font-size: 11px;
+}
+.verificationDetail {
+  color: inherit;
+}
+.verificationNext {
+  color: #d5e0f3;
+  font-size: 11.5px;
+  border-top: 1px solid #ffffff14;
+  padding-top: 5px;
+}
+.verificationProtected {
+  color: #bff5e2;
+  font-size: 11px;
+}
+.verificationCase {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid #ffffff12;
+  border-radius: 9px;
+  background: #080d1788;
+}
+.verificationCaseName {
+  color: #e8efff;
+  font:
+    11.5px/1.45 Consolas,
+    monospace;
+  overflow-wrap: anywhere;
+}
+.verificationExpected,
+.verificationMember,
+.verificationNote {
+  color: #b6c4de;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.verificationGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.verificationCell {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid #ffffff10;
+  border-radius: 9px;
+  background: #0a1222;
+}
+.verificationCellLabel {
+  color: #93a5c5;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.verificationCellValue {
+  color: #e5edff;
+  font-size: 12px;
+}
+.verificationCellValue[data-status='passed'],
+.verificationCellValue[data-passed='true'] {
+  color: #bff5e2;
+}
+.verificationCellValue[data-status='assertion_failed'],
+.verificationCellValue[data-status='failed'],
+.verificationCellValue[data-passed='false'] {
+  color: #ffc7cd;
+}
+.verificationCommands,
+.verificationSource {
+  margin: 0;
+  padding-left: 9px;
+  border-left: 2px solid #36425d;
+}
+.verificationCommands summary,
+.verificationSource summary {
+  color: #9eb3d6;
+  font-size: 11px;
+  cursor: pointer;
+}
+.verificationCommand {
+  display: block;
+  color: #9cd6ff;
+  font:
+    11px/1.55 Consolas,
+    monospace;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.verificationTestSource {
+  margin: 6px 0 0;
+  padding: 8px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid #1f2a40;
+  border-radius: 8px;
+  background: #080d17;
+  color: #cbd6eb;
+  font:
+    11px/1.5 Consolas,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.verificationActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.verificationActions button,
+.verificationRecheck,
+.verificationDraftFollowup {
+  padding: 5px 10px;
+  border: 1px solid #ffffff22;
+  border-radius: 8px;
+  background: #ffffff0d;
+  color: #e6eeff;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.verificationActions button:hover {
+  background: #ffffff16;
+}
+.verificationActions button:focus-visible,
+.verificationRecheck:focus-visible,
+.verificationDraftFollowup:focus-visible {
+  outline: 2px solid #8dc2ff;
+  outline-offset: 1px;
+}
+.verificationDraftNote {
+  flex: 1 1 100%;
+  color: #9db0d0;
+  font-size: 10.5px;
+}
+.changesRecheck {
+  border: 1px solid #ffffff22;
+  border-radius: 9px;
+  padding: 6px 11px;
+  background: #ffffff0d;
+  color: #e6eeff;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.changesRecheck:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+@media (max-width: 650px) {
+  .planVerification {
+    gap: 6px;
+    padding: 8px;
+  }
+  .planVerificationRow,
+  .planVerificationCell {
+    min-width: 0;
+  }
+  .planVerificationGrid {
+    gap: 5px 6px;
+  }
+  .verificationGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .verificationScope {
+    margin-left: 0;
+  }
+  .verificationEvidence {
+    padding: 9px 10px;
+  }
+}
+
+@media (max-width: 430px) {
+  .planVerificationGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

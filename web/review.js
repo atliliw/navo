@@ -540,6 +540,7 @@ function preflightPlan(input = {}) {
     isolateChecked = true,
     handoff = null,
     baselineReset = false,
+    verificationMode = '',
   } = input;
   const data = preflight && typeof preflight === 'object' ? preflight : null;
   const available = data?.available === true;
@@ -551,14 +552,26 @@ function preflightPlan(input = {}) {
   const execution = typeof data?.execution === 'string' ? data.execution : '';
   const recommendation = recommendationModel(data?.recommendation, profiles, leadId, tools);
   const dirty_test_paths = dirty_paths.filter(looksLikeTestPath);
-  let mode = 'chat';
+  const free_bytes = optionalNonNegative(data?.free_bytes);
+  // Public display label for the temporary volume (for example "C:"), when the
+  // backend can determine it. The display never exposes a private path.
+  const temp_volume =
+    typeof data?.temp_volume === 'string' && data.temp_volume.trim()
+      ? data.temp_volume.trim()
+      : '';
+  const mode =
+    (verificationMode === 'targeted' && (suite === 'node' || suite === 'cargo')) ||
+    (verificationMode === 'regression' && suite === 'node')
+      ? verificationMode
+      : 'legacy';
+  let stateMode = 'chat';
   if (suite) {
-    if (checkOnly) mode = 'local';
-    else if (available) mode = isolateChecked ? 'isolated' : 'direct';
-    else mode = 'unavailable';
+    if (checkOnly) stateMode = 'local';
+    else if (available) stateMode = isolateChecked ? 'isolated' : 'direct';
+    else stateMode = 'unavailable';
   }
   return {
-    mode,
+    mode: stateMode,
     suite,
     checkOnly,
     workspace,
@@ -579,7 +592,34 @@ function preflightPlan(input = {}) {
     baselineReset: !!baselineReset,
     error: typeof error === 'string' ? error : '',
     needsBaselineChoice: !checkOnly && available && isolateChecked && dirty_test_paths.length > 0,
+    verificationMode: suite === 'python' ? 'legacy' : mode,
+    fullSuite: suite !== '' && mode === 'legacy',
+    free_bytes,
+    free_bytes_text: free_bytes === null ? '' : formatByteCount(free_bytes),
+    // free_bytes is the tighter bound across the app data and temporary
+    // volumes, not the free space of a single drive.
+    temp_volume,
+    temp_volume_text: temp_volume ? 'Temporary drive: ' + temp_volume : '',
+    low_disk: free_bytes !== null && free_bytes < LOW_DISK_WARNING_BYTES,
   };
+}
+
+const LOW_DISK_WARNING_BYTES = 128 * 1024 * 1024;
+
+function formatByteCount(bytes) {
+  const value = optionalNonNegative(bytes);
+  if (value === null) return '';
+  if (value < 1024) return value + ' B';
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let amount = value;
+  let unit = 'B';
+  for (const next of units) {
+    if (amount < 1024) break;
+    amount /= 1024;
+    unit = next;
+  }
+  const digits = amount >= 100 ? 0 : amount >= 10 ? 1 : 2;
+  return amount.toFixed(digits) + ' ' + unit;
 }
 
 function sessionRequestExtras(options = {}) {
@@ -591,6 +631,8 @@ function sessionRequestExtras(options = {}) {
     resumeCandidate = false,
     newBaseline = false,
     planReview = undefined,
+    verificationMode = '',
+    fullSuiteConfirmed = false,
   } = options;
   const extras = {};
   if (!suite) return extras;
@@ -622,11 +664,83 @@ function sessionRequestExtras(options = {}) {
       ? isParallelCodingActive() === true
       : !!(planRoot && typeof planRoot.isParallelCodingActive === 'function' && planRoot.isParallelCodingActive() === true);
   const reviewPlan = typeof planReview === 'boolean' ? planReview : planEnabled && parallelCoding;
-  if (!checkOnly && reviewPlan) extras.review_plan = true;
+  if (!checkOnly && reviewPlan) {
+    extras.review_plan = true;
+    // Only the supported scoped modes are sent; legacy planning stays absent.
+    const scopedMode =
+      (verificationMode === 'targeted' && (suite === 'node' || suite === 'cargo')) ||
+      (verificationMode === 'regression' && suite === 'node')
+        ? verificationMode
+        : '';
+    if (scopedMode) extras.verification_mode = scopedMode;
+  }
+  if (fullSuiteConfirmed === true && !extras.verification_mode)
+    extras.full_suite_confirmed = true;
   return extras;
 }
 
-function changesModel(changes) {
+// An ordinary request without a scoped verification mode runs the full test
+// suite. Target/regression requests never widen to the full suite.
+function needsFullSuiteConfirmation(request) {
+  if (!request || typeof request !== 'object') return false;
+  const delivery = request.delivery;
+  if (!delivery || typeof delivery !== 'object') return false;
+  if (typeof delivery.suite !== 'string' || !delivery.suite) return false;
+  if (request.verification_mode === 'targeted' || request.verification_mode === 'regression')
+    return false;
+  return true;
+}
+
+function fullSuiteConfirmationModel(suite) {
+  if (!suite) return null;
+  return {
+    key:
+      'Start an ordinary full-suite run?\nCommand: {command}\nScope: {scope}\nThis runs the whole test suite for the project and starts tests outside any plan targets.',
+    values: { command: verificationCommands[suite] || '', scope: runnerScopeKey(suite) },
+  };
+}
+
+function reviewVerification() {
+  if (
+    typeof globalThis !== 'undefined' &&
+    globalThis.Verification &&
+    typeof globalThis.Verification.verificationModel === 'function'
+  )
+    return globalThis.Verification;
+  if (typeof module !== 'undefined' && typeof require === 'function') {
+    try {
+      return require('./verification.js');
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function reviewVerificationModel(changes, run = null) {
+  const existing =
+    changes && typeof changes === 'object' && changes.verificationModel
+      ? changes.verificationModel
+      : null;
+  if (existing && (existing.required || existing.report)) return existing;
+  const lib = reviewVerification();
+  if (lib && typeof lib.verificationModel === 'function') {
+    const model = lib.verificationModel(changes, run);
+    if (model) return model;
+  }
+  return existing || null;
+}
+
+function reviewVerificationRequired(changes, run = null) {
+  const model = reviewVerificationModel(changes, run);
+  if (model) return model.required === true;
+  const lib = reviewVerification();
+  if (lib && typeof lib.verificationRequiredFrom === 'function')
+    return lib.verificationRequiredFrom(changes, run) === true;
+  return false;
+}
+
+function changesModel(changes, run = null) {
   if (!changes || typeof changes !== 'object') return null;
   const files = Array.isArray(changes.files)
     ? changes.files
@@ -646,11 +760,21 @@ function changesModel(changes) {
   const diff = typeof changes.diff === 'string' ? changes.diff : '';
   const testFiles = files.filter((file) => file.test);
   const sourceFiles = files.filter((file) => !file.test);
+  const verificationModel = reviewVerificationModel(changes, run);
+  const verification = verificationModel ? verificationModel.report : null;
+  const verificationRequired = verificationModel ? verificationModel.required === true : false;
+  const verificationBlocked = verificationModel ? verificationModel.blockApply === true : false;
+  const revisionRaw = changes.revision ?? changes.plan_revision ?? changes.candidate_revision;
+  const revision =
+    revisionRaw !== undefined && revisionRaw !== null && Number.isFinite(Number(revisionRaw))
+      ? Math.trunc(Number(revisionRaw))
+      : null;
   return {
     status,
     statusKey: changeStatusLabels[status] || status,
     base_commit,
     fingerprint,
+    revision,
     diff,
     files,
     testFiles,
@@ -658,11 +782,17 @@ function changesModel(changes) {
     blocked_reasons,
     blocked: blocked_reasons.length > 0,
     hasChanges: files.length > 0 || diff.length > 0,
+    verification,
+    verificationModel,
+    verificationRequired,
+    verification_required: verificationRequired,
+    verificationBlocked,
     canApply:
       status === 'review_ready' &&
       !!fingerprint &&
       files.length > 0 &&
-      blocked_reasons.length === 0,
+      blocked_reasons.length === 0 &&
+      !verificationBlocked,
     canUndo: status === 'applied' && !!fingerprint && blocked_reasons.length === 0,
     canDiscard: ['review_ready', 'needs_repair', 'blocked'].includes(status) && !!fingerprint,
     nextStepKey: changeNextStepKey(status),
@@ -778,6 +908,35 @@ function outcomeTranslate(key) {
 function outcomeFormat(key, values) {
   if (typeof format === 'function') return format(key, values);
   return outcomeTranslate(key).replace(/\{(\w+)\}/g, (_, name) => values[name]);
+}
+
+function verificationCallout(model, hasChanges) {
+  if (!model) return null;
+  if (model.outcome === 'missing' && !hasChanges)
+    return {
+      kind: 'verification_pending',
+      tone: 'pending',
+      title: 'Verification evidence pending',
+      detail: 'Required verification evidence is not attached to this candidate yet.',
+      next: 'Review changes to inspect the scope and recheck the candidate.',
+    };
+  const tone = model.tone === 'pass' ? 'pass' : 'fail';
+  let detail = model.detail || '';
+  let next = model.next || '';
+  if (model.outcome === 'fixed' && model.protectedPassed)
+    detail =
+      'The regression test failed on the original code and passes on the candidate. Protected original tests also passed.';
+  else if (model.outcome === 'target_passed')
+    detail = 'Only the selected tests ran. This is not full-suite or regression proof.';
+  else if (model.outcome === 'not_reproduced')
+    detail = 'The test also passes on the original code. This candidate is not shown to fix the bug.';
+  return {
+    kind: 'verification_' + model.outcome,
+    tone,
+    title: model.titleKey,
+    detail,
+    next,
+  };
 }
 
 function deliveryOutcome(run, changes = null, options = {}) {
@@ -909,6 +1068,20 @@ function deliveryOutcome(run, changes = null, options = {}) {
         : outcomeTranslate('Preparing the run.'),
       next: 'Wait for the current check to finish or stop the task.',
     };
+  // Scoped verification and regression proof own the verdict instead of the
+  // generic "Verified" label. Missing or inconsistent proof never unlocks it.
+  if (!['applied', 'reverted', 'discarded'].includes(changeStatus)) {
+    const verification = reviewVerificationModel(changes, run);
+    if (verification) {
+      const callout = verificationCallout(verification, !!changes);
+      // Keep genuine runner failures visible when no candidate/report exists.
+      if (
+        callout &&
+        (verification.outcome !== 'missing' || changes || status === 'completed')
+      )
+        return callout;
+    }
+  }
   if (status === 'failed' && phase === 'blocked') {
     const stoppedDetail = report?.problem || 'The run stopped before verification completed.';
     return {
@@ -1036,6 +1209,17 @@ function deliveryOutcome(run, changes = null, options = {}) {
       detail: 'The test suite did not pass.',
       next: 'Prepare a fix or hand off to another agent with the failure evidence.',
     };
+  // A task that requires verification proof cannot fall through to Verified
+  // when the proof was not fetched or not attached.
+  if (reviewVerificationRequired(changes, run)) {
+    return {
+      kind: 'verification_pending',
+      tone: 'pending',
+      title: 'Verification evidence pending',
+      detail: 'Required verification evidence is not attached to this candidate yet.',
+      next: 'Review changes to inspect the scope and recheck the candidate.',
+    };
+  }
   if (status === 'completed' && report && report.passed) {
     if (delivery.check_only) {
       if (noOriginals)
@@ -1737,6 +1921,8 @@ if (typeof module !== 'undefined')
     recommendationModel,
     preflightPlan,
     sessionRequestExtras,
+    needsFullSuiteConfirmation,
+    fullSuiteConfirmationModel,
     changesModel,
     changeNextStepKey,
     changeConfirm,
@@ -1746,6 +1932,9 @@ if (typeof module !== 'undefined')
     latestReportOf,
     latestDeliveryPhase,
     deliveryOutcome,
+    verificationCallout,
+    reviewVerificationModel,
+    reviewVerificationRequired,
     handoffModel,
     handoffConfirmKey,
     planEvidenceStatusKeys,

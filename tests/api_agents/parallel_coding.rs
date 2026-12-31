@@ -28,6 +28,8 @@ use super::{
 
 #[path = "parallel_coding/plan_review.rs"]
 mod plan_review;
+#[path = "parallel_coding/verification.rs"]
+mod verification;
 
 const CODING_TASK: &str = "PARALLEL_CODING_TASK_beta update fee and cart total";
 const CODING_W1_TASK: &str = "Update the shipping fee boundary";
@@ -269,6 +271,7 @@ impl CodingFixture {
             "workflow_id": null,
             "delivery": {"suite": "node", "repairs": 0, "check_only": false},
             "isolate": true,
+            "full_suite_confirmed": true,
             "api_files": self.api_files.clone(),
             "connection_revisions": self.revisions(),
             "limits": {"max_agent_calls": 20}
@@ -1517,6 +1520,7 @@ impl ProjectCodingFixture {
             "delivery": {"suite": "node", "repairs": 0, "check_only": false},
             "isolate": true,
             "project_scope": true,
+            "full_suite_confirmed": true,
             "connection_revisions": self.revisions(),
             "limits": {"max_agent_calls": max_agent_calls}
         })

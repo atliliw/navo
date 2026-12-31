@@ -11,6 +11,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::delivery::targets::VerificationSpec;
 use crate::registry::Profile;
 
 use super::prompts::{bound, MAX_SUBTASK_CHARS};
@@ -33,6 +34,59 @@ pub(crate) struct Assignment {
 /// Parse and validate the lead planner response for `workers`.
 pub(super) fn parse_plan(raw: &str, workers: &[Profile]) -> Result<Vec<Assignment>> {
     let value = parse_json_object(raw)?;
+    parse_assignments(&value, workers)
+}
+
+/// Parse a planner response that also carries a top-level verification plan.
+///
+/// The verification object is parsed from the same model request as the
+/// assignments so the suggested targets, regression case and worker ownership
+/// stay bound to one plan revision. Syntax validation against the project
+/// layout happens later with the stored suite.
+pub(super) fn parse_plan_with_verification(
+    raw: &str,
+    workers: &[Profile],
+    mode: &str,
+) -> Result<(Vec<Assignment>, VerificationSpec)> {
+    let value = parse_json_object(raw)?;
+    let assignments = parse_assignments(&value, workers)?;
+    let verification = value
+        .as_object()
+        .and_then(|object| object.get("verification"))
+        .filter(|verification| !verification.is_null())
+        .ok_or_else(|| {
+            anyhow!("Lead planner JSON must contain a 'verification' object when a verification mode is requested")
+        })?;
+    let mut normalized = verification.clone();
+    if let Some(object) = normalized.as_object_mut() {
+        // Optional fields may be omitted by the model.
+        object
+            .entry("reason")
+            .or_insert_with(|| Value::String(String::new()));
+        if mode == "targeted" {
+            object.entry("regression").or_insert(Value::Null);
+        }
+    }
+    let spec: VerificationSpec = serde_json::from_value(normalized)
+        .map_err(|error| anyhow!("Lead planner 'verification' object is invalid: {error}"))?;
+    match mode {
+        "regression" => {
+            if spec.regression.is_none() {
+                bail!("Lead planner 'verification' must include a regression object for regression mode");
+            }
+        }
+        "targeted" => {
+            if spec.regression.is_some() {
+                bail!("Lead planner 'verification.regression' is only allowed in regression mode");
+            }
+        }
+        _ => bail!("Unsupported verification mode '{mode}'"),
+    }
+    Ok((assignments, spec))
+}
+
+/// Validate the `assignments` array of one parsed planner JSON object.
+fn parse_assignments(value: &Value, workers: &[Profile]) -> Result<Vec<Assignment>> {
     let assignments = value
         .as_object()
         .and_then(|object| object.get("assignments"))
@@ -253,6 +307,31 @@ mod tests {
             {"agent":"w2","task":"Edit b"}
         ]}"#;
         assert!(parse_plan(invalid, &workers).is_err());
+    }
+
+    #[test]
+    fn parse_plan_with_verification_reads_top_level_spec_and_enforces_mode() {
+        let workers = vec![worker("w1"), worker("w2")];
+        let targeted = r#"{"assignments":[{"agent":"w1","task":"Fix fee"},{"agent":"w2","task":"Add test"}],
+            "verification":{"scope":"targeted","targets":["shipping.test.js"],"regression":null,"reason":"covers fee"}}"#;
+        let (assignments, spec) =
+            parse_plan_with_verification(targeted, &workers, "targeted").unwrap();
+        assert_eq!(assignments.len(), 2);
+        assert_eq!(spec.scope, "targeted");
+        assert_eq!(spec.targets, vec!["shipping.test.js".to_string()]);
+        assert!(spec.regression.is_none());
+
+        let regression = r#"{"assignments":[{"agent":"w1","task":"Fix fee"},{"agent":"w2","task":"Add test"}],
+            "verification":{"scope":"targeted","targets":["shipping.test.js","fee.test.js"],"regression":{"case_id":"fee-100","worker_id":"w2","expected":"fee(100) is 0","path":"fee.test.js","name":"fee at 100 is free","new_file":true},"reason":"reproduces bug"}}"#;
+        let (_, spec) = parse_plan_with_verification(regression, &workers, "regression").unwrap();
+        let case = spec.regression.expect("regression spec");
+        assert_eq!(case.worker_id, "w2");
+        assert!(case.new_file);
+        assert!(parse_plan_with_verification(regression, &workers, "targeted").is_err());
+
+        let missing =
+            r#"{"assignments":[{"agent":"w1","task":"Fix fee"},{"agent":"w2","task":"Add test"}]}"#;
+        assert!(parse_plan_with_verification(missing, &workers, "targeted").is_err());
     }
 
     #[test]

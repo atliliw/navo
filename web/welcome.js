@@ -200,6 +200,7 @@ function renderExample(box) {
     ? 'Install Node.js 22 or newer and restart Navo to run this example locally.'
     : 'Runs in a temporary folder. Your project and chat history stay untouched.';
   node('div', t(footer), 'sampleFoot', box);
+  if (typeof initRegressionDemo === 'function') initRegressionDemo(box);
 }
 
 function countExample(report) {

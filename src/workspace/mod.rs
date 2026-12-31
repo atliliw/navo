@@ -34,17 +34,18 @@ pub mod patch;
 pub mod service;
 
 pub use evidence::{
-    apply_blocking_reasons, baseline_identity_root, evaluate_acceptance, evidence_allows_apply,
-    inspect_uncommitted_tests, stable_project_identity, AcceptanceEvidence, AcceptanceInput,
-    AcceptanceVerdict, BaselineChoice, BaselineDecision, TestChange, UncommittedTestCheck,
+    apply_blocking_reasons, baseline_identity_root, evaluate_acceptance,
+    evaluate_acceptance_with_verification, evidence_allows_apply, inspect_uncommitted_tests,
+    stable_project_identity, AcceptanceEvidence, AcceptanceInput, AcceptanceVerdict,
+    BaselineChoice, BaselineDecision, TestChange, UncommittedTestCheck,
 };
 pub use git::{
     discover_repository, is_git_available, list_worktrees, local_changes, RepositoryInfo,
     StatusSummary,
 };
 pub use journal::{
-    AppliedFile, AppliedRecord, JournalStore, ManualInspection, PendingOperation, WorkspaceJournal,
-    JOURNAL_VERSION,
+    AppliedFile, AppliedRecord, JournalStore, ManualInspection, PendingOperation, RecheckRecord,
+    WorkspaceJournal, JOURNAL_VERSION,
 };
 pub use lifecycle::{LifecycleState, RecoveryOutcome, RecoveryReport, StateMachine};
 pub use patch::{
@@ -53,7 +54,8 @@ pub use patch::{
 };
 pub use service::{
     ApplyOutcome, ApplyRequest, CreateRequest, DiscardOutcome, IsolatedWorkspace, IsolationPreview,
-    UndoOutcome, UndoRequest, WorkspaceChanges, WorkspaceFileChange, WorkspaceManager,
+    RecheckLookup, RecheckTarget, UndoOutcome, UndoRequest, WorkspaceChanges, WorkspaceFileChange,
+    WorkspaceManager,
 };
 
 /// Stable project identity, execution directory and base commit for one run.

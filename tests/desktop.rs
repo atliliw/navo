@@ -670,8 +670,11 @@ async fn local_checks_preserve_failures_for_follow_ups_and_rerun_without_agents(
     "#,
     )
     .unwrap();
-    let mut body =
-        json!({"task":"Run cart tests","delivery":{"suite":"node","repairs":0,"check_only":true}});
+    let mut body = json!({
+        "task":"Run cart tests",
+        "full_suite_confirmed": true,
+        "delivery":{"suite":"node","repairs":0,"check_only":true}
+    });
     let run = create_session(&client, &base, body.clone()).await;
     let id = run["id"].as_str().unwrap();
     let failed = wait_for_status(&client, &base, id, &["failed"]).await;
@@ -723,7 +726,7 @@ async fn local_check_rejects_unexpected_repair_or_review() {
     let base = spawn_desktop(&ws, &data).await;
     let client = Client::new();
     for (repairs, peer) in [(0, true), (1, false)] {
-        let body = json!({"task":"check","peer_review":peer,"delivery":{"suite":"node","repairs":repairs,"check_only":true}});
+        let body = json!({"task":"check","peer_review":peer,"full_suite_confirmed":true,"delivery":{"suite":"node","repairs":repairs,"check_only":true}});
         let response = client
             .post(format!("{base}/api/sessions"))
             .json(&body)
@@ -741,6 +744,7 @@ async fn shipping_check(base: &str, parent: &Value, local: bool) -> Value {
         "task":"Keep shipping free at 100",
         "parent_id":parent["id"],
         "peer_review":false,
+        "full_suite_confirmed":true,
         "delivery":{"suite":"node","repairs":0,"check_only":local}
     });
     let row = create_session(&client, base, req).await;
@@ -828,6 +832,7 @@ console.log('FINAL: Fixed the boundary and restored the original assertion.');"#
     assert_eq!(reports(&replay)[1]["diagnostic"]["actual"], "5");
     assert_eq!(std::fs::read_to_string(&tests).unwrap(), weakened);
     let request = json!({"task":"Fix the failed check", "parent_id":replay["id"],"profile_id":"codex","peer_review":false,
+        "full_suite_confirmed":true,
         "delivery":{"suite":"node","repairs":0,"check_only":false}});
     let turn = create_session(&client, &restarted, request).await;
     let repaired = wait_for_status(
@@ -959,7 +964,7 @@ async fn checked_session(workspace: &Path, repairs: u8, review: &str) -> Value {
     let data = TestDir::new("delivery-data");
     let base = spawn_with_config(config, &data).await;
     let client = Client::new();
-    let req = json!({"task":"Fix the fixture", "delivery":{"suite":"node","repairs":repairs}});
+    let req = json!({"task":"Fix the fixture", "full_suite_confirmed":true, "delivery":{"suite":"node","repairs":repairs}});
     let r = create_session(&client, &base, req).await;
     wait_for_status(
         &client,
@@ -1494,6 +1499,7 @@ console.log('FINAL: Fixed the shipping boundary');"#,
             "task": "Keep shipping free at 100",
             "peer_review": false,
             "isolate": true,
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),
     )
@@ -1649,6 +1655,7 @@ async fn undo_refuses_to_overwrite_later_edits_and_ordinary_sessions_have_no_cha
         json!({
             "task": "Local test only",
             "peer_review": false,
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 0, "check_only": true}
         }),
     )
@@ -1669,6 +1676,7 @@ async fn undo_refuses_to_overwrite_later_edits_and_ordinary_sessions_have_no_cha
             "task": "Fix shipping",
             "peer_review": false,
             "isolate": true,
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),
     )
@@ -1733,6 +1741,7 @@ console.log('FINAL: Candidate weakened the fixture');"#,
             "task": "Keep shipping free at 100",
             "peer_review": false,
             "isolate": true,
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),
     )
@@ -1787,6 +1796,7 @@ console.log('FINAL: Candidate weakened the fixture');"#,
             "task": "Long task",
             "peer_review": false,
             "isolate": true,
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),
     )
@@ -1858,6 +1868,7 @@ console.log('FINAL: Fixed the implementation and restored the original assertion
             "task": "Keep shipping free at 100",
             "peer_review": false,
             "isolate": true,
+            "full_suite_confirmed": true,
             "limits": {"max_seconds": 60, "max_agent_calls": 2},
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),
@@ -1879,6 +1890,7 @@ console.log('FINAL: Fixed the implementation and restored the original assertion
             "peer_review": false,
             "isolate": true,
             "resume_candidate": true,
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }))
         .send()
@@ -1896,6 +1908,7 @@ console.log('FINAL: Fixed the implementation and restored the original assertion
             "peer_review": false,
             "isolate": true,
             "resume_candidate": true,
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         }),
     )
@@ -1962,6 +1975,7 @@ async fn new_baseline_resets_original_tests_after_local_test_edits() {
         json!({
             "task": "Local check",
             "peer_review": false,
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 0, "check_only": true}
         }),
     )
@@ -1976,6 +1990,7 @@ async fn new_baseline_resets_original_tests_after_local_test_edits() {
             "peer_review": false,
             "isolate": true,
             "new_baseline": new_baseline,
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 0, "check_only": false}
         })
     };
@@ -2086,6 +2101,7 @@ test('must be repaired', () => {
             "task": "Fix the fixture",
             "peer_review": false,
             "limits": {"max_agent_calls": 1},
+            "full_suite_confirmed": true,
             "delivery": {"suite": "node", "repairs": 1}
         }),
     )

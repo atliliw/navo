@@ -311,7 +311,14 @@ function renderPlanFacts(facts, model, state) {
   }
   const commandLine = node('div', '', 'planLine', target);
   node('strong', t('Command'), '', commandLine);
-  node('code', model.command, '', commandLine);
+  const scopedMode =
+    model.verificationMode === 'targeted' || model.verificationMode === 'regression';
+  node(
+    'code',
+    scopedMode ? t('Targets are chosen in the plan') : model.command,
+    '',
+    commandLine,
+  );
   const toolMissing = config?.tools?.[model.suite] === false;
   const toolLine = node('div', '', 'planLine', toolMissing ? facts : target);
   node('strong', t('Test runner'), '', toolLine);
@@ -322,6 +329,96 @@ function renderPlanFacts(facts, model, state) {
     toolLine,
   );
   if (model.scopeKey) node('div', t(model.scopeKey), 'planScope', target);
+  if (scopedMode) {
+    node(
+      'div',
+      t(
+        model.verificationMode === 'regression'
+          ? 'Runs the regression test on the original commit and the candidate. Other tests are not started.'
+          : 'Only the selected test files run. The full project test suite is not started.',
+      ),
+      'planScope',
+      target,
+    );
+    node(
+      'div',
+      t('Targets, commands and expected runs appear in the plan before approval.'),
+      'planNote',
+      target,
+    );
+    if (model.suite === 'cargo')
+      node(
+        'div',
+        t(
+          'Cargo may compile dependencies for this target. A single integration test is not a single-file compile.',
+        ),
+        'planWarning',
+        facts,
+      );
+  } else if (model.fullSuite) {
+    node(
+      'div',
+      t(
+        'This runs the full test suite. You will confirm the full-suite scope before starting.',
+      ),
+      'planWarning',
+      facts,
+    );
+  }
+  // Disk estimates are advisory; the back end rechecks free space before any
+  // test process starts and stops with a clear reason when space is short.
+  // The reported free space is the tighter bound across the app data and
+  // temporary volumes, so the UI must not attribute it to one drive.
+  const diskLine = node('div', '', 'planLine', target);
+  node('strong', t('Available disk space'), '', diskLine);
+  node(
+    'span',
+    model.free_bytes !== null
+      ? model.free_bytes_text
+      : t('Unknown (checked again before starting)'),
+    model.low_disk ? 'planWarningText' : '',
+    diskLine,
+  );
+  if (model.temp_volume)
+    node(
+      'div',
+      format('Temporary drive: {volume}', { volume: model.temp_volume }),
+      'planNote',
+      target,
+    );
+  node(
+    'div',
+    t('Available disk space is the minimum across app data and temporary volumes.'),
+    'planNote',
+    target,
+  );
+  if (model.low_disk)
+    node(
+      'div',
+      model.temp_volume
+        ? format(
+            'Low disk space: {free} is the minimum across app data and temporary volumes ({volume}). Verification may stop before tests start.',
+            { free: model.free_bytes_text, volume: model.temp_volume },
+          )
+        : format(
+            'Low disk space: {free} is the minimum across app data and temporary volumes. Verification may stop before tests start.',
+            { free: model.free_bytes_text },
+          ),
+      'planWarning',
+      facts,
+    );
+  node(
+    'div',
+    model.temp_volume
+      ? format('Temporary verification files are stored on {volume} and are cleaned up after the run.', {
+          volume: model.temp_volume,
+        })
+      : t(
+          'Temporary verification files are stored in the system temporary folder and are cleaned up after the run.',
+        ),
+    'planNote',
+    target,
+  );
   if (state === 'loading') {
     node('div', t('Checking Git baseline and isolated worktree…'), 'planNote', facts);
     return;
@@ -643,6 +740,14 @@ function renderPlan() {
     planPreflight?.key === key ? planPreflight.status : planPreflight ? 'stale' : 'loading';
   const data = state === 'ready' ? planPreflight.data : null;
   const error = state === 'error' ? planPreflight?.error || '' : '';
+  const verificationMode =
+    typeof planReviewCreateRequested === 'function' &&
+    planReviewCreateRequested() &&
+    typeof globalThis !== 'undefined' &&
+    globalThis.Verification &&
+    typeof globalThis.Verification.verificationModeForRequest === 'function'
+      ? globalThis.Verification.verificationModeForRequest(suite) || 'legacy'
+      : 'legacy';
   const model = preflightPlan({
     preflight: data,
     error,
@@ -654,6 +759,7 @@ function renderPlan() {
     isolateChecked: el('isolate')?.checked !== false,
     handoff: pendingHandoff,
     baselineReset: !!el('baselineReset')?.checked,
+    verificationMode,
   });
   const facts = el('planFacts');
   const note = el('planNote');
