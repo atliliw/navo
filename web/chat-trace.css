@@ -985,3 +985,819 @@
     display: none;
   }
 }
+
+/* --------------------------------------------------------------------------
+   Right-hand execution inspector for the open chat.
+   Wide stages keep the rail flush right below the app header and offset the
+   chat column; narrow stages open the same rail as an overlay drawer.
+   -------------------------------------------------------------------------- */
+#stage {
+  position: relative;
+}
+#stage[data-execution-rail-layout='wide'].executionRailOpen {
+  --execution-rail-width: 320px;
+  padding-right: var(--execution-rail-width);
+  overflow: hidden;
+}
+/* The open wide rail already shows live state, so hide the duplicate strips
+   above the chat log in that layout only. Collapsed and narrow keep them. */
+#stage.executionRailWide.executionRailOpen > .parallelStrip,
+#stage.executionRailWide.executionRailOpen > .parallelTraceStrip,
+#stage.executionRailWide.executionRailOpen > .chatTraceStrip {
+  display: none;
+}
+#stage.executionRailNarrow.executionRailOpen {
+  overflow: hidden;
+}
+.executionRail {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  width: 320px;
+  min-width: 0;
+  overflow: hidden;
+  border-left: 1px solid #ffffff0d;
+  background: linear-gradient(180deg, #101725f7, #0b1019fa);
+  box-shadow: -12px 0 32px #00000030;
+  color: var(--fg, #eef2ff);
+}
+.executionRail[hidden] {
+  display: none;
+}
+#stage[data-execution-rail-layout='narrow'] .executionRail {
+  width: min(360px, calc(100% - 28px));
+  border-radius: 14px 0 0 14px;
+  box-shadow: -24px 0 60px #0000008c;
+}
+.executionRailBackdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 9;
+  background: #02050c99;
+}
+.executionRailBackdrop[hidden] {
+  display: none;
+}
+#stage[data-execution-rail-layout='wide'] .executionRailBackdrop {
+  display: none !important;
+}
+.executionRailHead {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: auto;
+  min-width: 0;
+  padding: 12px 10px 9px 15px;
+  border-bottom: 1px solid #ffffff0a;
+  color: var(--fg, #eef2ff);
+  font-size: 12px;
+}
+.executionRailTitle {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: #eef3ff;
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.executionRailActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+.executionRailMonitor {
+  padding: 4px 7px;
+  border-radius: 7px;
+  color: #8fa7cf;
+  font-size: 10.5px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.executionRailMonitor:hover {
+  background: #ffffff0a;
+  color: #d7e6ff;
+}
+.executionRailClose {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  color: #94a3bf;
+}
+.executionRailClose:hover {
+  background: #ffffff0a;
+  color: #eef2ff;
+}
+.executionRailCloseIcon {
+  display: inline-flex;
+}
+.executionRailBody {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 12px 20px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: #33415c transparent;
+  scrollbar-width: thin;
+}
+.executionRailBody::-webkit-scrollbar {
+  width: 6px;
+}
+.executionRailBody::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: #33415c;
+}
+
+/* Header toggle and the single compact link beside the latest answer. */
+.executionRailToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border: 1px solid #ffffff14;
+  border-radius: 9px;
+  background: #ffffff04;
+  color: #a8b6d2;
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.executionRailToggle:hover,
+.executionRailToggle.is-open {
+  border-color: #ffffff20;
+  background: #ffffff0a;
+  color: #dce8ff;
+}
+.executionRailToggle[hidden] {
+  display: none !important;
+}
+.executionRailToggleIcon {
+  display: inline-flex;
+}
+.executionRailToggle[aria-expanded='true'] .executionRailToggleIcon {
+  color: #79baff;
+}
+.chatTraceLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0 2px;
+  padding: 3px 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: #8494b2;
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-align: left;
+}
+button.chatTraceLink:hover {
+  background: none;
+  color: #b9d2ff;
+}
+.chatTraceLinkDot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: #7f8fa8;
+}
+.chatTraceLink[data-status='running'] .chatTraceLinkDot,
+.chatTraceLink[data-status='queued'] .chatTraceLinkDot {
+  background: #79baff;
+}
+.chatTraceLink[data-status='completed'] .chatTraceLinkDot {
+  background: #5edcb4;
+}
+.chatTraceLink[data-status='failed'] .chatTraceLinkDot {
+  background: #ff8a98;
+}
+.chatTraceLink[data-status='cancelled'] .chatTraceLinkDot {
+  background: #94a1b9;
+}
+.chatTraceLinkAction {
+  color: #8fb3ec;
+}
+.chatTraceLink:hover .chatTraceLinkAction {
+  color: #c4dcff;
+}
+
+/* Sequential inspector: compact status, then one connected vertical timeline. */
+.executionRail .chatTrace {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.executionRail .chatTrace::before {
+  display: none;
+}
+.executionRail .chatTraceHead {
+  display: block;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.executionRail .chatTraceSub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 0;
+  color: var(--ct-muted);
+  font-size: 11px;
+}
+.executionRail .chatTraceStatusChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: #c8d5ec;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.executionRail .chatTraceStatusChip[data-status='running'] .chatTraceStatusDot,
+.executionRail .chatTraceStatusChip[data-status='queued'] .chatTraceStatusDot {
+  background: #79baff;
+}
+.executionRail .chatTraceStatusChip[data-status='completed'] .chatTraceStatusDot {
+  background: #5edcb4;
+}
+.executionRail .chatTraceStatusChip[data-status='failed'] .chatTraceStatusDot {
+  background: #ff8a98;
+}
+.executionRail .chatTraceStatusChip[data-status='cancelled'] .chatTraceStatusDot {
+  background: #94a1b9;
+}
+.executionRail .chatTraceLive {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: #8fb9f5;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.executionRail .chatTraceLiveDot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #79baff;
+  animation: chatTracePulse 1.4s ease-in-out infinite;
+}
+.executionRail .chatTraceElapsed {
+  margin-left: auto;
+  color: #8f9fbc;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.executionRail .chatTraceSessions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  color: var(--ct-muted);
+  font-size: 10.5px;
+}
+.executionRail .chatTraceSessionChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.executionRail .chatTraceSessionChip[data-focused='true'] {
+  color: #d7e6ff;
+  font-weight: 600;
+}
+.executionRail .chatTraceSessionArrow {
+  color: #56647f;
+  font-size: 10.5px;
+}
+.executionRail .chatTraceErrors {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid #ff8a9826;
+  border-radius: 9px;
+  background: #ff8a980b;
+}
+.executionRail .chatTraceErrorLine {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+.executionRail .chatTraceErrorIcon {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  margin-top: 1px;
+  border-radius: 50%;
+  background: #ff8a9820;
+  color: #ffb4be;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+.executionRail .chatTraceErrorText {
+  display: -webkit-box;
+  overflow: hidden;
+  color: #ffc4cb;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.executionRail .chatTraceTimelineWrap {
+  min-width: 0;
+  padding-top: 1px;
+  border-top: 0;
+}
+.executionRail .chatTraceTimeline {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.executionRail .chatTraceSessionMarker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 9px 0 3px;
+  color: #7f8eab;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.executionRail .chatTraceSessionMarker::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: #ffffff0a;
+}
+.executionRail .chatTraceSessionMarker:first-child {
+  margin-top: 2px;
+}
+.executionRail .chatTraceStep {
+  position: relative;
+  display: block;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+.executionRail .chatTraceStep::before {
+  content: '';
+  position: absolute;
+  top: 21px;
+  bottom: -18px;
+  left: 12px;
+  width: 1px;
+  background: #ffffff0e;
+  pointer-events: none;
+}
+.executionRail .chatTraceStep:last-child::before {
+  display: none;
+}
+.executionRail .chatTraceStepDetails {
+  display: block;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.executionRail .chatTraceStepRow {
+  position: relative;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  min-width: 0;
+  margin: 0;
+  padding: 9px 5px 9px 3px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  list-style: none;
+  cursor: pointer;
+}
+.executionRail .chatTraceStepRow::-webkit-details-marker {
+  display: none;
+}
+.executionRail summary.chatTraceStepRow {
+  list-style: none;
+}
+.executionRail .chatTraceStepRow:hover {
+  background: #ffffff05;
+}
+.executionRail .chatTraceStepRow:focus-visible {
+  outline: 2px solid #79baff88;
+  outline-offset: -2px;
+}
+.executionRail .chatTraceStepDetails > div.chatTraceStepRow {
+  cursor: default;
+}
+.executionRail .chatTraceStepDetails > div.chatTraceStepRow:hover {
+  background: none;
+}
+.executionRail .chatTraceStepRail {
+  display: flex;
+  justify-content: center;
+  align-self: stretch;
+  padding-top: 5px;
+}
+.executionRail .chatTraceStepDot {
+  width: 7px;
+  height: 7px;
+  border: 1px solid #0f1522;
+  border-radius: 50%;
+  background: var(--ct-tone, #8fa3c6);
+  box-shadow: 0 0 0 1px #ffffff0c;
+}
+.executionRail .chatTraceStep[data-live='true'] .chatTraceStepDot {
+  background: var(--ct-tone, #79baff);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--ct-tone, #79baff) 46%, transparent),
+    0 0 0 3px color-mix(in srgb, var(--ct-tone, #79baff) 14%, transparent);
+  animation: chatTracePulse 1.4s ease-in-out infinite;
+}
+.executionRail .chatTraceStep[data-failed='true'] .chatTraceStepDot {
+  background: #ff8a98;
+  box-shadow: 0 0 0 1px #ff8a985c;
+}
+/* Two rows keep the full actor or handoff readable beside its duration while
+   the brief clamps to two lines below. */
+.executionRail .chatTraceStepMain {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'who dur'
+    'brief brief';
+  column-gap: 8px;
+  row-gap: 2px;
+  align-items: baseline;
+  min-width: 0;
+  line-height: 1.4;
+}
+.executionRail .chatTraceStepWho {
+  grid-area: who;
+  min-width: 0;
+  color: var(--ct-tone, #a9b8d6);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.executionRail .chatTraceStepBrief {
+  display: -webkit-box;
+  grid-area: brief;
+  overflow: hidden;
+  min-width: 0;
+  color: #93a2bf;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.executionRail .chatTraceStepBrief:empty {
+  display: none;
+}
+.executionRail .chatTraceStepDur {
+  grid-area: dur;
+  justify-self: end;
+  color: #7f8eab;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.executionRail .chatTraceStep[data-failed='true'] .chatTraceStepBrief {
+  color: #ffb7c0;
+}
+.executionRail .chatTraceStepBody {
+  display: block;
+  min-width: 0;
+  margin: 0 4px 5px 29px;
+  padding: 6px 8px 7px;
+  border: 0;
+  border-left: 1px solid #ffffff12;
+  border-radius: 0 8px 8px 0;
+  background: #ffffff03;
+}
+.executionRail details.chatTraceStepDetails:not([open]) > .chatTraceStepBody {
+  display: none;
+}
+.executionRail .chatTraceStepMeta {
+  margin: 0 0 3px;
+  color: #7f8eab;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+}
+.executionRail .chatTraceStepDetail {
+  display: block;
+  overflow: visible;
+  color: #bcc8e0;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  -webkit-box-orient: initial;
+  -webkit-line-clamp: unset;
+}
+.executionRail .chatTraceNotice {
+  overflow: hidden;
+  color: #ffb4be;
+  font-size: 11px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Parallel fork/join chart reuses its existing mount and sync path, compacted
+   for the inspector column instead of a second full-width card in chat. */
+.executionRail .parallelTrace {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.executionRail .parallelTrace::before {
+  display: none;
+}
+.executionRail .parallelHead {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.executionRail .parallelHeading {
+  flex: none;
+  align-items: flex-start;
+  width: 100%;
+  min-width: 0;
+}
+.executionRail .parallelTitleWrap {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+}
+.executionRail .parallelTitleRow {
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+.executionRail .parallelMark {
+  display: none;
+}
+.executionRail .parallelTitle {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: visible;
+  font-size: 13px;
+  line-height: 1.35;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* The rail header already shows run state and summary overlap stats, so keep
+   those chips in chat only and hide the duplicates inside the rail. */
+.executionRail .parallelLive,
+.executionRail .parallelOverlap {
+  display: none;
+}
+.executionRail .parallelSub {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  line-height: 1.35;
+}
+.executionRail .parallelStatusChip {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.executionRail .parallelElapsed {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.executionRail .parallelSub .parallelStopReason {
+  max-width: 100%;
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.executionRail .parallelStats {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+.executionRail .parallelStat {
+  max-width: 100%;
+  padding: 2px 7px;
+  overflow: hidden;
+  border-color: #ffffff10;
+  background: #ffffff05;
+  font-size: 10px;
+  text-overflow: ellipsis;
+}
+.executionRail .parallelAxis,
+.executionRail .parallelRow {
+  grid-template-columns: 14px minmax(0, 1fr);
+  column-gap: 8px;
+}
+.executionRail .parallelAxisRail,
+.executionRail .parallelRail {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  width: 14px;
+}
+.executionRail .parallelRail::before,
+.executionRail .parallelRail::after {
+  left: 6px;
+}
+.executionRail .parallelAxisLabel {
+  display: none;
+}
+.executionRail .parallelAxisTrack {
+  grid-column: 2;
+  grid-row: 1;
+}
+.executionRail .parallelLaneMeta {
+  grid-column: 2;
+  grid-row: 1;
+}
+.executionRail .parallelTrack {
+  grid-column: 2;
+  grid-row: 2;
+  height: 12px;
+  margin-top: 4px;
+  border-radius: 999px;
+  background: #ffffff08;
+  box-shadow: inset 0 0 0 1px #ffffff0a;
+}
+.executionRail .parallelTrack::before {
+  display: none;
+}
+.executionRail .parallelBar {
+  top: 50%;
+  bottom: auto;
+  height: 5px;
+  transform: translateY(-50%);
+}
+.executionRail .parallelDetail {
+  padding-left: 22px;
+}
+/* Flatten nested panels in the narrow rail so lane labels stay readable. */
+.executionRail .parallelExplore {
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+.executionRail .parallelLaneDetails,
+.executionRail .parallelExploreItem,
+.executionRail .parallelExploreHistory {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+.executionRail .parallelLaneName {
+  max-width: 100%;
+  overflow: visible;
+  font-size: 12px;
+  line-height: 1.35;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.executionRail .parallelTask {
+  font-size: 11.5px;
+}
+.executionRail .parallelExploreName {
+  max-width: 100%;
+  overflow: visible;
+  font-size: 11.5px;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.executionRail .parallelExploreLatest {
+  max-width: 100%;
+}
+.executionRail .parallelExploreCounts {
+  margin-left: 0;
+}
+.executionRail .parallelMetaLine {
+  font-size: 10.5px;
+}
+.executionRail .parallelPhaseChip,
+.executionRail .parallelWorktree,
+.executionRail .parallelFile,
+.executionRail .parallelRound,
+.executionRail .parallelReason,
+.executionRail .parallelRecheck,
+.executionRail .parallelRepairStage,
+.executionRail .parallelState {
+  font-size: 10px;
+  line-height: 1.4;
+}
+.executionRail .parallelOutput {
+  max-height: 200px;
+  padding: 8px;
+  border-color: #ffffff0d;
+  font-size: 10.5px;
+}
+
+@media (max-width: 800px) {
+  .executionRailToggleLabel {
+    display: none;
+  }
+  .executionRailToggle {
+    padding: 6px;
+  }
+}
+@media (max-width: 420px) {
+  .executionRailMonitor {
+    display: none;
+  }
+  .executionRailBody {
+    padding: 8px 9px 16px;
+  }
+  .executionRail .chatTraceStepBody {
+    margin-left: 24px;
+  }
+}
+.executionRail .chatTraceStep[data-live='true'] .chatTraceStepBody,
+.executionRail .chatTraceStep[data-failed='true'] .chatTraceStepBody {
+  border: 0;
+  border-left: 1px solid #ffffff12;
+  background: #ffffff03;
+}
+.executionRail .chatTraceStep[data-failed='true'] .chatTraceStepDetail {
+  color: #d6b6bd;
+}

@@ -61,6 +61,11 @@
 }
 
 .parallelHead {
+  /* Semantic header: must not inherit the global app toolbar fixed height,
+     otherwise wrapped stats overlap the time axis. */
+  height: auto;
+  padding: 0;
+  border-bottom: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

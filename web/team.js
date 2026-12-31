@@ -49,7 +49,11 @@
     const parts = [person.name];
     const engine = engineName(person.engine);
     if (engine && person.name.trim().toLowerCase() !== engine.toLowerCase()) parts.push(engine);
-    parts.push(modelName(person));
+    // Keep CLI default-model labels concise; custom models still identify their
+    // model and API profiles still flag a missing model ID.
+    const model = String(person?.model || '').trim();
+    if (model) parts.push(model);
+    else if (person.engine === 'api') parts.push(t('Model missing'));
     return parts.join(' · ');
   }
 
@@ -104,11 +108,15 @@
     renderRoleIcon(iconNode, person, isLead ? 'claude' : 'api');
     if (metaNode) {
       const ready = typeof config !== 'undefined' && !!config;
-      metaNode.textContent = !ready
+      const text = !ready
         ? ''
         : roleMeta(person) ||
           t(isLead ? 'No enabled agent selected' : 'No compatible reviewer available');
-      metaNode.title = metaNode.textContent;
+      metaNode.textContent = text;
+      metaNode.title = text;
+      // The picker already shows engine and model; keep the status line only
+      // when it explains a missing or unavailable role.
+      metaNode.hidden = !!(ready && person && roleMeta(person));
     }
     const issue = roleIssue(person);
     if (issueNode) {

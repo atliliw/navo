@@ -1,6 +1,7 @@
-// Compact live execution topology and timeline shown directly inside chat.
-// Derivation reuses trace-data/trace-chain so no events, timings or edges are
-// invented. DOM mounting and lazy chain loading only run in the browser.
+// Compact live execution inspector rendered in the chat rail. The timeline is
+// one connected vertical list of derived steps; derivation reuses
+// trace-data/trace-chain so no events, timings or edges are invented. DOM
+// mounting and lazy chain loading only run in the browser.
 (function () {
   const SYSTEM_LANE = 'navo';
   const VISIBLE_STEPS = 6;
@@ -357,6 +358,34 @@
     return previewText(lines[0] || detail);
   }
 
+  function stripFinalPrefix(value) {
+    return detailOf(value).replace(/^\s*(?:FINAL|WAIT)\s*:\s*/i, '');
+  }
+
+  // One short action phrase for the timeline row. Full details stay available
+  // behind the expandable step, so verbose previews and raw FINAL prefixes are
+  // never shown by default.
+  function stepBrief(step, live) {
+    const title = detailOf(step.title);
+    if (step.kind === 'message' || step.kind === 'start' || step.kind === 'queue') return title;
+    if (step.kind === 'end' || step.kind === 'error') return title;
+    const raw = detailOf(step.detail);
+    if (!raw) return title;
+    const lines = raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    let source = raw;
+    if (step.kind === 'turn') {
+      source = live || step.failed ? lines[lines.length - 1] || raw : lines[0] || raw;
+    } else if (step.kind === 'check') {
+      source = lines.length > 1 && /^Attempt\s+\d+/i.test(lines[0]) ? lines[1] : lines[0];
+    }
+    const flat = stripFinalPrefix(source).replace(/\s+/g, ' ').trim();
+    if (!flat) return title;
+    return flat.length > 72 ? flat.slice(0, 71) + '…' : flat;
+  }
+
   function deriveSteps(trace, sessions, laneNames, roleByLane, systemActive) {
     const multi = sessions.length > 1;
     const sessionById = new Map(sessions.map((session) => [session.id, session]));
@@ -372,6 +401,7 @@
       const live =
         step.live === true ||
         (isLast && systemActive && step.kind === 'check' && laneId === SYSTEM_LANE);
+      const brief = stepBrief({ ...step, live }, live);
       return {
         key: (sessionId || 'chain') + ':' + index + ':' + step.kind,
         index,
@@ -381,6 +411,7 @@
         title: detailOf(step.title),
         detail: detailOf(step.detail),
         preview: stepPreview({ ...step, live }),
+        brief,
         target: targetId || null,
         targetName: targetId ? laneNames.get(targetId) || fallbackName(targetId) : '',
         durationMs: step.durationMs,
@@ -1136,74 +1167,59 @@
     if (step.failed) item.dataset.failed = 'true';
     if (step.lane === SYSTEM_LANE) item.dataset.tone = 'system';
     else item.dataset.tone = String(toneById.has(step.lane) ? toneById.get(step.lane) : 0);
-    const rail = el('span', 'chatTraceStepRail', '', item);
+    const expandable = !!step.detail;
+    const container = el(
+      expandable ? 'details' : 'div',
+      'chatTraceStepDetails',
+      '',
+      item,
+    );
+    if (expandable) container.dataset.chatTraceDetails = step.key;
+    const row = el(expandable ? 'summary' : 'div', 'chatTraceStepRow', '', container);
+    const rail = el('span', 'chatTraceStepRail', '', row);
     rail.setAttribute('aria-hidden', 'true');
     el('i', 'chatTraceStepDot', '', rail);
-    const body = el('div', 'chatTraceStepBody', '', item);
-    const top = el('div', 'chatTraceStepTop', '', body);
+    const main = el('span', 'chatTraceStepMain', '', row);
     const directed = step.kind === 'message' && step.targetName;
     const who = directed ? step.laneName + ' → ' + step.targetName : step.laneName;
-    el('span', 'chatTraceStepWho', who, top);
-    el('span', 'chatTraceStepTitle', step.title, top);
-    if (step.duration) el('span', 'chatTraceStepDur', step.duration, top);
-    if (step.preview) {
-      const detail = el('div', 'chatTraceStepDetail', step.preview, body);
-      detail.title = step.detail || step.preview;
+    const whoNode = el('span', 'chatTraceStepWho', who, main);
+    whoNode.title = who;
+    const brief = step.brief || step.title || '';
+    const briefNode = el('span', 'chatTraceStepBrief', brief, main);
+    briefNode.title = brief;
+    if (step.duration) el('span', 'chatTraceStepDur', step.duration, main);
+    if (expandable) {
+      const body = el('div', 'chatTraceStepBody', '', container);
+      if (step.title && step.title !== step.brief) {
+        el('div', 'chatTraceStepMeta', step.title, body);
+      }
+      const detail = el('div', 'chatTraceStepDetail', step.detail, body);
+      detail.title = step.detail;
     }
   }
 
   function buildTimeline(derived, toneById, parent) {
     if (!derived.steps.length) return;
     const multi = derived.sessions.length > 1;
-    const earlier =
-      derived.steps.length > VISIBLE_STEPS
-        ? derived.steps.slice(0, derived.steps.length - VISIBLE_STEPS)
-        : [];
-    const visible =
-      derived.steps.length > VISIBLE_STEPS ? derived.steps.slice(-VISIBLE_STEPS) : derived.steps;
-    const appendList = (list, items, forceFirstMarker) => {
-      items.forEach((step, index) => {
-        if (multi && (step.sessionStart || (index === 0 && forceFirstMarker))) {
-          buildSessionMarker(step, list);
-        }
-        buildStep(step, toneById, list);
-      });
-    };
-    if (earlier.length) {
-      const more = el('details', 'chatTraceMore', '', parent);
-      more.dataset.chatTraceDetails = 'earlier';
-      el('summary', '', formatLabel('Show {n} earlier steps', { n: earlier.length }), more);
-      const earlierList = el('ol', 'chatTraceTimeline chatTraceTimelineEarlier', '', more);
-      appendList(earlierList, earlier, false);
-    }
     const list = el('ol', 'chatTraceTimeline', '', parent);
-    const firstVisible = visible[0];
-    const needsMarker =
-      !!firstVisible &&
-      multi &&
-      !firstVisible.sessionStart &&
-      !earlier.some((step) => step.sessionStart && step.sessionId === firstVisible.sessionId);
-    appendList(list, visible, needsMarker);
+    derived.steps.forEach((step, index) => {
+      if (multi && (step.sessionStart || index === 0)) buildSessionMarker(step, list);
+      buildStep(step, toneById, list);
+    });
   }
 
   function buildPanel(entry, derived, fragment) {
     const head = el('header', 'chatTraceHead', '', fragment);
-    const mark = el('span', 'chatTraceMark', '', head);
-    mark.setAttribute('aria-hidden', 'true');
-    mark.append(markSvg());
-    const titleWrap = el('div', 'chatTraceTitleWrap', '', head);
-    const titleRow = el('div', 'chatTraceTitleRow', '', titleWrap);
-    el('strong', 'chatTraceTitle', translate('Execution', 'Execution'), titleRow);
-    if (derived.active) {
-      const live = el('span', 'chatTraceLive', '', titleRow);
-      el('i', 'chatTraceLiveDot', '', live);
-      live.append(document.createTextNode(translate('Live', 'Live')));
-    }
-    const sub = el('div', 'chatTraceSub', '', titleWrap);
+    const sub = el('div', 'chatTraceSub', '', head);
     const statusChip = el('span', 'chatTraceStatusChip', '', sub);
     statusChip.dataset.status = derived.status || '';
     el('i', 'chatTraceStatusDot', '', statusChip);
     statusChip.append(document.createTextNode(derived.statusLabel || derived.status || ''));
+    if (derived.active) {
+      const live = el('span', 'chatTraceLive', '', sub);
+      el('i', 'chatTraceLiveDot', '', live);
+      live.append(document.createTextNode(translate('Live', 'Live')));
+    }
     if (derived.elapsed) {
       const elapsed = el('span', 'chatTraceElapsed', derived.elapsed, sub);
       elapsed.dataset.chatTraceElapsed = 'true';
@@ -1232,25 +1248,8 @@
         const line = el('div', 'chatTraceErrorLine', '', box);
         const icon = el('span', 'chatTraceErrorIcon', '!', line);
         icon.setAttribute('aria-hidden', 'true');
-        const message = el('span', 'chatTraceErrorText', error.text, line);
+        const message = el('span', 'chatTraceErrorText', error.preview || error.text, line);
         message.title = error.text;
-      }
-    }
-
-    if (derived.agents.length || derived.edges.length) {
-      const topology = el('div', 'chatTraceTopology', '', fragment);
-      if (derived.agents.length) {
-        const agents = el('div', 'chatTraceAgents', '', topology);
-        agents.setAttribute('role', 'list');
-        derived.agents.forEach((agent, index) => buildAgentCard(agent, index, agents));
-      }
-      if (derived.edges.length) {
-        const toneById = new Map(
-          derived.agents.map((agent, index) => [agent.id, index % TONE_COUNT]),
-        );
-        const edges = el('div', 'chatTraceEdges', '', topology);
-        edges.setAttribute('role', 'list');
-        derived.edges.forEach((edge) => buildEdge(edge, toneById, edges));
       }
     }
 
@@ -1344,7 +1343,8 @@
     }
     let scroller = null;
     try {
-      scroller = node.closest('#log') || document.getElementById('log');
+      // The inspector lives outside #log, so never borrow the chat scroller.
+      scroller = node.closest('#log');
     } catch {
       scroller = null;
     }
@@ -1402,6 +1402,7 @@
     buildPanel(entry, derived, fragment);
     const apply = () => {
       entry.node.replaceChildren(fragment);
+      entry.node.setAttribute('aria-label', translate('Run trace', 'Run trace'));
       entry.node.dataset.status = derived.status || '';
       entry.node.dataset.chatTraceActive = derived.active ? 'true' : 'false';
       entry.node.querySelectorAll('details[data-chat-trace-details]').forEach((details) => {
@@ -1526,7 +1527,7 @@
     const key = entryKey(workspace, id);
     const section = el('section', 'chatTrace', '', parent);
     section.dataset.chatTrace = id;
-    section.setAttribute('aria-label', translate('Execution', 'Execution'));
+    section.setAttribute('aria-label', translate('Run trace', 'Run trace'));
     const entry = {
       key,
       node: section,

@@ -27,6 +27,10 @@ const budgetFieldPairs = [
   },
 ];
 let budgetSyncing = false;
+// Remember disclosure state across plan re-renders so polls do not close a
+// section the user opened.
+let planFactsOpen = false;
+let planRecommendationOpen = false;
 
 function planKey() {
   return (config?.workspace || '') + '\0' + (el('suite')?.value || '');
@@ -258,22 +262,39 @@ function refreshSendButton() {
 
 function renderPlanFacts(facts, model, state) {
   const workspace = model.workspace;
-  const projectLine = node('div', '', 'planLine', facts);
-  node('strong', t('Project'), '', projectLine);
-  node('span', workspace, 'planPath', projectLine);
+  // Successful preflight facts are optional once nothing blocks the start;
+  // collapse them behind a summary while warnings stay outside the details.
+  const success = state === 'ready' && model.available;
+  let target = facts;
+  if (success) {
+    const details = node('details', '', 'planDetails', facts);
+    details.open = planFactsOpen;
+    details.ontoggle = () => {
+      planFactsOpen = !!details.open;
+    };
+    const summary = node('summary', '', 'planSummary', details);
+    node('strong', t('Project'), '', summary);
+    node('span', workspace, 'planPath', summary);
+    target = details;
+  } else {
+    const projectLine = node('div', '', 'planLine', facts);
+    node('strong', t('Project'), '', projectLine);
+    node('span', workspace, 'planPath', projectLine);
+  }
   const leadProfile = typeof profile === 'function' && lead ? profile(lead.value) : null;
   if (isApiProfile(leadProfile)) {
     const dest = apiDestination(
       leadProfile,
       typeof apiConnections !== 'undefined' ? apiConnections : [],
     );
-    const targetLine = node('div', '', 'planLine', facts);
+    const apiTarget = dest?.endpoint && dest?.model ? target : facts;
+    const targetLine = node('div', '', 'planLine', apiTarget);
     node('strong', t('Target address'), '', targetLine);
     node('code', dest?.endpoint || t('Connection missing'), '', targetLine);
-    const modelLine = node('div', '', 'planLine', facts);
+    const modelLine = node('div', '', 'planLine', apiTarget);
     node('strong', t('Model'), '', modelLine);
     node('span', dest?.model || t('Model missing'), '', modelLine);
-    const accessLine = node('div', '', 'planLine', facts);
+    const accessLine = node('div', '', 'planLine', apiTarget);
     node('strong', t('Permissions'), '', accessLine);
     const parallelCoding = typeof isParallelCodingActive === 'function' && isParallelCodingActive();
     node(
@@ -285,18 +306,19 @@ function renderPlanFacts(facts, model, state) {
       accessLine,
     );
   }
-  const commandLine = node('div', '', 'planLine', facts);
+  const commandLine = node('div', '', 'planLine', target);
   node('strong', t('Command'), '', commandLine);
   node('code', model.command, '', commandLine);
-  const toolLine = node('div', '', 'planLine', facts);
+  const toolMissing = config?.tools?.[model.suite] === false;
+  const toolLine = node('div', '', 'planLine', toolMissing ? facts : target);
   node('strong', t('Test runner'), '', toolLine);
   node(
     'span',
-    t(config?.tools?.[model.suite] === false ? 'Not found on PATH' : 'Found on PATH'),
-    config?.tools?.[model.suite] === false ? 'error' : 'foundText',
+    t(toolMissing ? 'Not found on PATH' : 'Found on PATH'),
+    toolMissing ? 'error' : 'foundText',
     toolLine,
   );
-  if (model.scopeKey) node('div', t(model.scopeKey), 'planScope', facts);
+  if (model.scopeKey) node('div', t(model.scopeKey), 'planScope', target);
   if (state === 'loading') {
     node('div', t('Checking Git baseline and isolated worktree…'), 'planNote', facts);
     return;
@@ -337,11 +359,12 @@ function renderPlanFacts(facts, model, state) {
     );
     return;
   }
-  const commitLine = node('div', '', 'planLine', facts);
+  const commitLine = node('div', '', 'planLine', target);
   node('strong', t('Base commit'), '', commitLine);
   const commit = node('code', model.base_commit_short || t('Unknown'), '', commitLine);
   if (model.base_commit) commit.title = model.base_commit;
-  const dirtyLine = node('div', '', 'planLine', facts);
+  // Keep uncommitted-change warnings visible outside the collapsed facts.
+  const dirtyLine = node('div', '', 'planLine', model.dirty_paths.length ? facts : target);
   node('strong', t('Uncommitted changes'), '', dirtyLine);
   node(
     'span',
@@ -354,11 +377,11 @@ function renderPlanFacts(facts, model, state) {
     dirtyLine,
   );
   if (model.dirty_paths.length) {
-    const details = node('details', '', 'planDirty', facts);
+    const details = node('details', '', 'planDirty', target);
     node('summary', t('Show uncommitted paths'), '', details);
     for (const path of model.dirty_paths) node('div', path, 'planDirtyPath', details);
   }
-  const execLine = node('div', '', 'planLine', facts);
+  const execLine = node('div', '', 'planLine', target);
   node('strong', t('Execution folder'), '', execLine);
   node(
     'code',
@@ -373,7 +396,7 @@ function renderPlanFacts(facts, model, state) {
         'The agent and tests run in a separate Git worktree at the base commit. Your project folder stays untouched until you apply a patch.',
       ),
       'planNote',
-      facts,
+      target,
     );
   } else {
     node(
@@ -414,7 +437,7 @@ function renderPlanFacts(facts, model, state) {
       'Isolation separates file changes only; commands, hooks and network access still run with your account.',
     ),
     'planNote',
-    facts,
+    target,
   );
 }
 
@@ -425,26 +448,39 @@ function renderPlanRecommendation(box, recommendation, locked) {
     return;
   }
   const name = recommendation.name || recommendation.agent || '—';
-  const title = node('div', '', 'planRecTitle', box);
-  node('strong', format('Recommended: {name}', { name }), '', title);
-  node(
-    'span',
-    format(recommendation.samples === 1 ? '{n} sample' : '{n} samples', {
-      n: recommendation.samples,
-    }),
-    'meta',
-    title,
-  );
+  const samples = format(recommendation.samples === 1 ? '{n} sample' : '{n} samples', {
+    n: recommendation.samples,
+  });
+  const coding = typeof isParallelCodingActive === 'function' && isParallelCodingActive();
+  let target = box;
+  if (coding) {
+    // Project coding keeps the composer compact: the summary shows only the
+    // primary recommendation while full advice and actions stay in details.
+    const details = node('details', '', 'planRecDetails', box);
+    details.open = planRecommendationOpen;
+    details.ontoggle = () => {
+      planRecommendationOpen = !!details.open;
+    };
+    const summary = node('summary', '', 'planRecSummary', details);
+    node('strong', format('Recommended: {name}', { name }), '', summary);
+    node('span', samples, 'meta', summary);
+    target = node('div', '', 'planRecBody', details);
+  } else {
+    const title = node('div', '', 'planRecTitle', box);
+    node('strong', format('Recommended: {name}', { name }), '', title);
+    node('span', samples, 'meta', title);
+  }
   const reason = recommendation.reasonKey
     ? format(recommendation.reasonKey, recommendation.reasonValues)
     : recommendation.reason;
-  if (reason) node('div', reason, 'planRecReason', box);
+  if (reason) node('div', reason, 'planRecReason', target);
   if (recommendation.insufficient)
-    node('div', t('Limited evidence (fewer than five comparable runs).'), 'planNote', box);
+    node('div', t('Limited evidence (fewer than five comparable runs).'), 'planNote', target);
+  // Availability blockers stay visible even when the advice is collapsed.
   if (!recommendation.available)
     node('div', t('The recommended agent is disabled or not available.'), 'planWarning', box);
   if (recommendation.manual) {
-    const manualLine = node('div', '', 'planRecManual', box);
+    const manualLine = node('div', '', 'planRecManual', target);
     node(
       'span',
       format('Manual selection: {name}. Your choice is respected.', {
@@ -458,7 +494,7 @@ function renderPlanRecommendation(box, recommendation, locked) {
         'span',
         t('Workflow controls the lead agent. Choose Custom team to change it.'),
         'meta',
-        box,
+        target,
       );
     } else {
       const use = action(
@@ -466,13 +502,13 @@ function renderPlanRecommendation(box, recommendation, locked) {
         'Use recommendation',
         () => {
           const id = recommendation.agent;
-          const target = profile(id);
+          const candidate = profile(id);
           if (
             !id ||
-            !target?.enabled ||
-            (isApiProfile(target)
-              ? !!apiProfileIssue(target)
-              : config?.tools?.[target.engine] === false)
+            !candidate?.enabled ||
+            (isApiProfile(candidate)
+              ? !!apiProfileIssue(candidate)
+              : config?.tools?.[candidate.engine] === false)
           )
             return;
           localStorage.setItem('agentHub.lead', id);
@@ -484,13 +520,13 @@ function renderPlanRecommendation(box, recommendation, locked) {
       use.disabled = locked || !recommendation.available;
     }
   } else if (recommendation.matches) {
-    node('div', t('Your manual agent selection matches the recommendation.'), 'meta', box);
+    node('div', t('Your manual agent selection matches the recommendation.'), 'meta', target);
   }
   node(
     'div',
     t('A found CLI is not proof of sign-in or remaining provider quota.'),
     'planNote',
-    box,
+    target,
   );
 }
 
@@ -627,16 +663,8 @@ function renderPlan() {
   note.replaceChildren();
   recommendation.replaceChildren();
   renderPlanFacts(facts, model, state === 'ready' || state === 'error' ? state : 'loading');
-  if (coding && facts) {
-    node(
-      'div',
-      t(
-        'Automatic project discovery: the lead analyzes a filtered manifest of safe tracked source files and splits the task; workers independently choose reads and edit or create safe source and test files in isolated worktrees. No shell tools. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply.',
-      ),
-      'planNote',
-      facts,
-    );
-  }
+  // Automatic project scope guidance lives in the single #parallelScopeNotice
+  // disclosure below the shared budget editor, so plan facts stay compact.
   const readyAvailable = state === 'ready' && model.available;
   if (controls) controls.hidden = !readyAvailable;
   if (isolate) isolate.disabled = locked || !readyAvailable || coding;
@@ -663,6 +691,36 @@ function renderPlan() {
   refreshSendButton();
 }
 
+// The ordinary warning stays compact by default. The full risk text and Verify
+// guidance remain available through a native details/summary disclosure.
+let ordinaryWarningOpen = false;
+
+function ordinaryWarningContent(api) {
+  return api
+    ? {
+        summary: t('API chat · Messages and references may be sent'),
+        detail: t(
+          "Plain API chat may send this agent's role instructions, your messages, conversation history and selected references. It does not access project files automatically; choose Verify to approve files for a candidate patch.",
+        ),
+      }
+    : {
+        summary: t('Direct access · Can read and edit project files'),
+        detail: t(
+          'Ordinary chat works directly in the project folder and can read or change files. Choose Verify to run an agent in an isolated copy and review changes before applying.',
+        ),
+      };
+}
+
+function canRenderOrdinaryDisclosure(box) {
+  return (
+    typeof document !== 'undefined' &&
+    typeof document.createElement === 'function' &&
+    typeof box.replaceChildren === 'function' &&
+    typeof box.appendChild === 'function' &&
+    typeof box.querySelector === 'function'
+  );
+}
+
 function updateOrdinaryWarning() {
   const box = el('ordinaryWarning');
   if (!box) return;
@@ -673,13 +731,34 @@ function updateOrdinaryWarning() {
     return;
   }
   const leadProfile = typeof profile === 'function' && lead ? profile(lead.value) : null;
-  box.textContent = isApiProfile(leadProfile)
-    ? t(
-        "Plain API chat may send this agent's role instructions, your messages, conversation history and selected references. It does not access project files automatically; choose Verify to approve files for a candidate patch.",
-      )
-    : t(
-        'Ordinary chat works directly in the project folder and can read or change files. Choose Verify to run an agent in an isolated copy and review changes before applying.',
-      );
+  const content = ordinaryWarningContent(isApiProfile(leadProfile));
+  // Mock DOM nodes without element APIs still receive the original plain text.
+  if (!canRenderOrdinaryDisclosure(box)) {
+    box.textContent = content.detail;
+    return;
+  }
+  const existing = box.querySelector('details');
+  if (existing && typeof existing.open === 'boolean') ordinaryWarningOpen = existing.open;
+  const disclosure = document.createElement('details');
+  const label = document.createElement('summary');
+  const detail = document.createElement('div');
+  // A partial mock that cannot build the disclosure still gets the plain text.
+  if (!disclosure || !label || !detail || typeof disclosure.append !== 'function') {
+    box.textContent = content.detail;
+    return;
+  }
+  box.replaceChildren();
+  disclosure.className = 'ordinaryWarningDetails';
+  disclosure.open = ordinaryWarningOpen;
+  disclosure.ontoggle = () => {
+    ordinaryWarningOpen = !!disclosure.open;
+  };
+  label.className = 'ordinaryWarningSummary';
+  label.textContent = content.summary;
+  detail.className = 'ordinaryWarningDetail meta';
+  detail.textContent = content.detail;
+  disclosure.append(label, detail);
+  box.appendChild(disclosure);
 }
 
 if (typeof document !== 'undefined') {

@@ -235,9 +235,10 @@ test('single and team mode changes update reviewer state and selected names', ()
   assert.equal(team.disabled, false);
   assert.equal(single.getAttribute('aria-pressed'), 'true');
   assert.equal(team.getAttribute('aria-pressed'), 'false');
-  assert.equal(nodes.lead.options[0].textContent, 'Claude Code · Default model');
-  assert.equal(reviewer.options[0].textContent, 'Codex · Default model');
+  assert.equal(nodes.lead.options[0].textContent, 'Claude Code');
+  assert.equal(reviewer.options[0].textContent, 'Codex');
   assert.equal(nodes.leadMeta.textContent, 'Claude Code · Default model');
+  assert.equal(nodes.leadMeta.hidden, true);
   assert.equal(summary.textContent, 'Single agent: Claude Code works alone.');
 
   team.dispatchEvent({ type: 'click' });
@@ -250,6 +251,7 @@ test('single and team mode changes update reviewer state and selected names', ()
   assert.equal(single.getAttribute('aria-pressed'), 'false');
   assert.equal(team.getAttribute('aria-pressed'), 'true');
   assert.equal(nodes.reviewerMeta.textContent, 'Codex · Default model');
+  assert.equal(nodes.reviewerMeta.hidden, true);
   assert.equal(
     summary.textContent,
     'Sequential review: Claude Code runs first, then Codex reviews the result.',

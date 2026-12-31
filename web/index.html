@@ -47,7 +47,14 @@
       <section id="manager" hidden></section>
       <section id="stage">
         <div id="hero">
-          <canvas width="1500" height="390"></canvas>
+          <button
+            type="button"
+            id="heroMascot"
+            data-label="Pet the cat"
+            aria-label="Pet the cat"
+          ></button>
+          <canvas width="30" height="30" aria-hidden="true"></canvas>
+          <span id="heroProject"></span>
           <h1 data-t="What shall we build?"></h1>
           <p id="sub"></p>
         </div>
@@ -303,12 +310,22 @@
                       </span>
                     </div>
                   </div>
-                  <div class="parallelScopeNotice" id="parallelScopeNotice" role="note" hidden>
-                    <strong data-t="Automatic project scope"></strong>
+                  <div class="parallelWorkersHead">
+                    <span class="parallelWorkersLabel" data-t="Workers (2–8)"></span>
                     <span
-                      data-t="Navo uses the isolated snapshot. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and file snippets with the selected team, without absolute paths. Each project-scope lead and worker independently uses iterative search and read requests inside its current budget scope and can search beyond the initial manifest; search results and opened file snippets are shared with the team. No shell tools. The lead analyzes the filtered manifest and splits the task; each worker then edits or creates safe source and test files in its own worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply."
+                      class="parallelCount"
+                      id="parallelCount"
+                      role="status"
+                      aria-live="polite"
                     ></span>
                   </div>
+                  <div
+                    class="parallelWorkers"
+                    id="parallelWorkers"
+                    role="group"
+                    data-label="Parallel workers"
+                  ></div>
+                  <div class="parallelIssue" id="parallelIssue" role="alert" hidden></div>
                   <div
                     class="parallelBudget"
                     id="parallelBudget"
@@ -316,16 +333,35 @@
                     aria-labelledby="parallelBudgetTitle"
                     hidden
                   >
-                    <div class="parallelBudgetHead">
-                      <strong id="parallelBudgetTitle" data-t="Shared execution budget"></strong>
-                      <span
-                        class="parallelBudgetSummary"
-                        id="parallelBudgetSummary"
-                        role="status"
-                        aria-live="polite"
-                        data-t="No limits set"
-                      ></span>
-                    </div>
+                    <details class="parallelBudgetDetails" id="parallelBudgetDetails">
+                      <summary class="parallelBudgetHead">
+                        <strong id="parallelBudgetTitle" data-t="Shared execution budget"></strong>
+                        <span
+                          class="parallelBudgetSummary"
+                          id="parallelBudgetSummary"
+                          role="status"
+                          aria-live="polite"
+                          data-t="No limits set"
+                        ></span>
+                      </summary>
+                      <div class="parallelBudgetNotes">
+                        <div
+                          class="parallelBudgetNote"
+                          id="parallelBudgetControlsNote"
+                          data-t="Your shared budget limits the whole team across project exploration, planning, editing and integration. Leave a field empty to keep it unset; exploration has no fixed round count, file count or total working-set cap."
+                        ></div>
+                        <div
+                          class="parallelBudgetNote"
+                          id="parallelBudgetSafeguardNote"
+                          data-t="Provider context limits, per-file checks, message limits and stalled-loop detection still apply. Reported tokens depend on provider usage reporting, and a call already in progress can exceed the remaining allowance."
+                        ></div>
+                        <div
+                          class="parallelBudgetNote"
+                          id="parallelBudgetTransientNote"
+                          data-t="Under a reported token budget, transient errors still count as agent calls and leave usage unknown. The max reported tokens limit is still enforced."
+                        ></div>
+                      </div>
+                    </details>
                     <div class="parallelBudgetFields">
                       <label class="parallelBudgetField">
                         <span data-t="Seconds"></span>
@@ -370,40 +406,18 @@
                         <small id="parallelBudgetTokensError" class="fieldError"></small>
                       </label>
                     </div>
-                    <div
-                      class="parallelBudgetNote"
-                      id="parallelBudgetControlsNote"
-                      data-t="Your shared budget limits the whole team across project exploration, planning, editing and integration. Leave a field empty to keep it unset; exploration has no fixed round count, file count or total working-set cap."
-                    ></div>
-                    <div
-                      class="parallelBudgetNote"
-                      id="parallelBudgetSafeguardNote"
-                      data-t="Provider context limits, per-file checks, message limits and stalled-loop detection still apply. Reported tokens depend on provider usage reporting, and a call already in progress can exceed the remaining allowance."
-                    ></div>
-                    <div
-                      class="parallelBudgetNote"
-                      id="parallelBudgetTransientNote"
-                      data-t="Under a reported token budget, transient errors still count as agent calls and leave usage unknown. The max reported tokens limit is still enforced."
-                    ></div>
                   </div>
-                  <div class="parallelWorkersHead">
-                    <span class="parallelWorkersLabel" data-t="Workers (2–8)"></span>
+                  <details class="parallelScopeNotice" id="parallelScopeNotice" hidden>
+                    <summary><strong data-t="Automatic project scope"></strong></summary>
                     <span
-                      class="parallelCount"
-                      id="parallelCount"
-                      role="status"
-                      aria-live="polite"
+                      data-t="Navo uses the isolated snapshot. It shares filtered tracked relative paths, short project metadata excerpts (root manifests and README), and file snippets with the selected team, without absolute paths. Each project-scope lead and worker independently uses iterative search and read requests inside its current budget scope and can search beyond the initial manifest; search results and opened file snippets are shared with the team. No shell tools. The lead analyzes the filtered manifest and splits the task; each worker then edits or creates safe source and test files in its own worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply."
                     ></span>
-                  </div>
-                  <div
-                    class="parallelWorkers"
-                    id="parallelWorkers"
-                    role="group"
-                    data-label="Parallel workers"
-                  ></div>
-                  <div class="parallelIssue" id="parallelIssue" role="alert" hidden></div>
-                  <div class="parallelDisclosure" id="parallelDisclosure">
-                    <span class="parallelDisclosureMark" data-icon="test" aria-hidden="true"></span>
+                  </details>
+                  <details class="parallelDisclosure" id="parallelDisclosure">
+                    <summary class="parallelDisclosureSummary">
+                      <span class="parallelDisclosureMark" data-icon="test" aria-hidden="true"></span>
+                      <span id="parallelDisclosureLabel" data-t="Read-only analysis"></span>
+                    </summary>
                     <span
                       id="parallelAnalysisNote"
                       data-t="Context only: agents analyze the supplied task and references. No agent can read or change project files."
@@ -413,7 +427,7 @@
                       data-t="No approved-file checkboxes: each participant independently uses iterative search and read requests on safe tracked files inside its current budget scope, beyond the initial manifest, and snippets from opened files are shared with the team. Each worker edits or creates safe source and test files in its own isolated Git worktree. The lead merges results and resolves conflicts, then verification runs before you apply. Project files stay unchanged until you apply. Repairs reuse the Repair limit from 0 to 3 (default 0). A failed verification can call the lead or the team member that changed the failing files within the shared budget."
                       hidden
                     ></span>
-                  </div>
+                  </details>
                   <div class="parallelNotice" id="parallelNotice" hidden></div>
                 </div>
               </div>

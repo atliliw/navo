@@ -396,6 +396,476 @@ function renderSteerEvents(r, parent) {
   }
 }
 
+// Right-hand execution inspector for the open chat. The rail is the only full
+// trace shown in chat: sequential and parallel records reuse the existing mount
+// and sync entry points so derived steps, timings and monitor drill-down stay
+// identical.
+const CHAT_EXECUTION_RAIL_WIDE = 960;
+const chatExecutionRail = {
+  stage: null,
+  rail: null,
+  body: null,
+  backdrop: null,
+  toggle: null,
+  record: null,
+  recordId: '',
+  kind: '',
+  layout: '',
+  open: false,
+  visible: false,
+  returnFocus: null,
+  bound: false,
+  resizeObserver: null,
+  stageObserver: null,
+  resizeHandler: null,
+};
+
+function chatRailLabel(key) {
+  return typeof t === 'function' ? t(key) : key;
+}
+
+function chatRailIcon(kind) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  for (const [name, value] of Object.entries({
+    viewBox: '0 0 24 24',
+    width: '16',
+    height: '16',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.7',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  })) {
+    svg.setAttribute(name, value);
+  }
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute(
+    'd',
+    kind === 'close' ? 'M6 6l12 12M6 18L18 6' : 'M3 12h4l2.5-6 4 12 2.5-6H21',
+  );
+  svg.append(path);
+  return svg;
+}
+
+function openExecutionRailMonitor(r) {
+  if (!r || typeof openRunTrace !== 'function') return;
+  openRunTrace(r.id);
+}
+
+function ensureExecutionRailToggle() {
+  const state = chatExecutionRail;
+  if (state.toggle && state.toggle.isConnected) return state.toggle;
+  const header = document.querySelector('main > header') || document.querySelector('header');
+  if (!header) return null;
+  const button = node('button', '', 'executionRailToggle');
+  button.id = 'executionRailToggle';
+  button.type = 'button';
+  button.setAttribute('aria-controls', 'executionRail');
+  button.setAttribute('aria-expanded', 'false');
+  const mark = node('span', '', 'executionRailToggleIcon');
+  mark.setAttribute('aria-hidden', 'true');
+  mark.append(chatRailIcon('trace'));
+  button.append(mark);
+  const label = node('span', chatRailLabel('Run trace'), 'executionRailToggleLabel');
+  label.dataset.t = 'Run trace';
+  button.append(label);
+  button.onclick = () => {
+    if (!state.visible) return;
+    setExecutionRailOpen(!state.open, { focus: state.layout === 'narrow' });
+  };
+  button.hidden = true;
+  const anchor = header.querySelector('#lang') || header.querySelector('#files') || null;
+  header.insertBefore(button, anchor);
+  state.toggle = button;
+  return button;
+}
+
+function ensureExecutionRail() {
+  const state = chatExecutionRail;
+  const stage = document.getElementById('stage');
+  if (!stage) return null;
+  state.stage = stage;
+  let rail = document.getElementById('executionRail');
+  if (!rail || rail.parentNode !== stage) {
+    if (rail) rail.remove();
+    rail = node('aside', '', 'executionRail');
+    rail.id = 'executionRail';
+    rail.hidden = true;
+    rail.setAttribute('aria-label', chatRailLabel('Run trace'));
+    const head = node('header', '', 'executionRailHead', rail);
+    const title = node('strong', chatRailLabel('Run trace'), 'executionRailTitle', head);
+    title.dataset.t = 'Run trace';
+    const actions = node('div', '', 'executionRailActions', head);
+    const monitor = node('button', chatRailLabel('Activity') + ' ↗', 'executionRailMonitor', actions);
+    monitor.type = 'button';
+    monitor.title = chatRailLabel('Run trace');
+    monitor.setAttribute('aria-label', chatRailLabel('Run trace'));
+    const close = node('button', '', 'executionRailClose', actions);
+    close.type = 'button';
+    close.title = chatRailLabel('Close');
+    close.setAttribute('aria-label', chatRailLabel('Close'));
+    const closeIcon = node('span', '', 'executionRailCloseIcon', close);
+    closeIcon.setAttribute('aria-hidden', 'true');
+    closeIcon.append(chatRailIcon('close'));
+    close.onclick = () => setExecutionRailOpen(false, { restoreFocus: true });
+    const body = node('div', '', 'executionRailBody', rail);
+    body.dataset.executionRailBody = '';
+    body.setAttribute('role', 'region');
+    body.setAttribute('aria-label', chatRailLabel('Run trace'));
+    stage.append(rail);
+    state.rail = rail;
+    state.body = body;
+    state.monitor = monitor;
+    state.close = close;
+  } else {
+    state.rail = rail;
+    state.body = rail.querySelector('[data-execution-rail-body]') || state.body;
+    state.monitor = rail.querySelector('.executionRailMonitor') || state.monitor;
+    state.close = rail.querySelector('.executionRailClose') || state.close;
+  }
+  let backdrop = stage.querySelector('[data-execution-rail-backdrop]');
+  if (!backdrop) {
+    backdrop = node('div', '', 'executionRailBackdrop');
+    backdrop.dataset.executionRailBackdrop = '';
+    backdrop.hidden = true;
+    backdrop.addEventListener('click', () =>
+      setExecutionRailOpen(false, { restoreFocus: true }),
+    );
+    stage.insertBefore(backdrop, rail);
+  }
+  state.backdrop = backdrop;
+  bindExecutionRailEvents();
+  return rail;
+}
+
+function executionRailFocusable() {
+  const state = chatExecutionRail;
+  if (!state.rail) return [];
+  return [...state.rail.querySelectorAll(
+    'button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])',
+  )].filter((item) => !item.disabled && item.getClientRects().length > 0);
+}
+
+function executionRailDocumentKeydown(event) {
+  const state = chatExecutionRail;
+  if (!state.visible || !state.open || state.layout !== 'narrow') return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    setExecutionRailOpen(false, { restoreFocus: true });
+    return;
+  }
+  if (event.key !== 'Tab') return;
+  const items = executionRailFocusable();
+  if (!items.length) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  const active = document.activeElement;
+  const inside = !!active && state.rail && state.rail.contains(active);
+  if (event.shiftKey && (!inside || active === first)) {
+    event.preventDefault();
+    last.focus({ preventScroll: true });
+  } else if (!event.shiftKey && (!inside || active === last)) {
+    event.preventDefault();
+    first.focus({ preventScroll: true });
+  }
+}
+
+function bindExecutionRailEvents() {
+  const state = chatExecutionRail;
+  if (state.bound || typeof document === 'undefined') return;
+  state.bound = true;
+  document.addEventListener('keydown', executionRailDocumentKeydown, true);
+  if (typeof ResizeObserver === 'function' && state.stage) {
+    state.resizeObserver = new ResizeObserver(() => syncExecutionRailLayout());
+    state.resizeObserver.observe(state.stage);
+  } else if (typeof window !== 'undefined') {
+    state.resizeHandler = () => syncExecutionRailLayout();
+    window.addEventListener('resize', state.resizeHandler);
+  }
+  if (typeof MutationObserver === 'function' && state.stage) {
+    state.stageObserver = new MutationObserver(() => {
+      if (!state.stage) return;
+      if (state.stage.hidden) {
+        hideExecutionRail();
+        return;
+      }
+      // Returning from a manager page can reveal the stage after render() ran,
+      // so re-sync the visible chat once the stage becomes visible again.
+      const record = typeof current !== 'undefined' ? current : null;
+      if ((typeof page === 'undefined' || page === 'chat') && record) syncExecutionRail(record);
+    });
+    state.stageObserver.observe(state.stage, { attributes: true, attributeFilter: ['hidden'] });
+  }
+}
+
+function executionRailLayoutFor(stage) {
+  const width = stage && typeof stage.clientWidth === 'number' ? stage.clientWidth : 0;
+  return width >= CHAT_EXECUTION_RAIL_WIDE ? 'wide' : 'narrow';
+}
+
+function updateExecutionRailLabels() {
+  const state = chatExecutionRail;
+  const runLabelText = chatRailLabel('Run trace');
+  const closeLabel = chatRailLabel('Close');
+  if (state.toggle) {
+    const label = state.toggle.querySelector('.executionRailToggleLabel');
+    if (label && label.textContent !== runLabelText) label.textContent = runLabelText;
+    if (state.toggle.title !== runLabelText) state.toggle.title = runLabelText;
+    if (state.toggle.getAttribute('aria-label') !== runLabelText) {
+      state.toggle.setAttribute('aria-label', runLabelText);
+    }
+  }
+  if (!state.rail) return;
+  const title = state.rail.querySelector('.executionRailTitle');
+  if (title && title.textContent !== runLabelText) title.textContent = runLabelText;
+  if (state.monitor) {
+    const monitorText = chatRailLabel('Activity') + ' ↗';
+    if (state.monitor.textContent !== monitorText) state.monitor.textContent = monitorText;
+    if (state.monitor.title !== runLabelText) state.monitor.title = runLabelText;
+    if (state.monitor.getAttribute('aria-label') !== runLabelText) {
+      state.monitor.setAttribute('aria-label', runLabelText);
+    }
+  }
+  if (state.close) {
+    if (state.close.title !== closeLabel) state.close.title = closeLabel;
+    if (state.close.getAttribute('aria-label') !== closeLabel) {
+      state.close.setAttribute('aria-label', closeLabel);
+    }
+  }
+  if (state.body && state.body.getAttribute('aria-label') !== runLabelText) {
+    state.body.setAttribute('aria-label', runLabelText);
+  }
+}
+
+function updateChatTraceLinksState() {
+  if (typeof document === 'undefined') return;
+  const state = chatExecutionRail;
+  const expanded = String(!!(state.visible && state.open));
+  document.querySelectorAll('.chatTraceLink').forEach((link) => {
+    link.setAttribute('aria-expanded', expanded);
+  });
+}
+
+function applyExecutionRailVisibility() {
+  const state = chatExecutionRail;
+  const stage = state.stage;
+  if (!stage || !state.rail || !state.backdrop || !state.toggle) return;
+  const visible = state.visible;
+  const open = visible && state.open;
+  const narrow = state.layout === 'narrow';
+  stage.dataset.executionRailLayout = visible ? state.layout : '';
+  stage.classList.toggle('executionRailVisible', visible);
+  stage.classList.toggle('executionRailOpen', open);
+  stage.classList.toggle('executionRailWide', visible && !narrow);
+  stage.classList.toggle('executionRailNarrow', visible && narrow);
+  state.rail.hidden = !open;
+  state.backdrop.hidden = !(open && narrow);
+  state.toggle.hidden = !visible;
+  state.toggle.setAttribute('aria-expanded', String(open));
+  state.toggle.classList.toggle('is-open', open);
+  updateChatTraceLinksState();
+}
+
+function setExecutionRailOpen(open, options = {}) {
+  const state = chatExecutionRail;
+  if (!state.rail) return;
+  const next = !!open && state.visible;
+  const wasOpen = state.open && state.visible;
+  if (next && !wasOpen && state.layout === 'narrow') {
+    const active = document.activeElement;
+    if (active && active !== document.body && !state.rail.contains(active)) {
+      state.returnFocus = active;
+    }
+  }
+  state.open = next;
+  applyExecutionRailVisibility();
+  if (next && state.layout === 'narrow' && options.focus !== false) {
+    const target = state.close || state.rail;
+    if (target && typeof target.focus === 'function') {
+      try {
+        target.focus({ preventScroll: true });
+      } catch {
+        target.focus();
+      }
+    }
+  }
+  if (!next && !options.restoreFocus) state.returnFocus = null;
+  if (!next && options.restoreFocus) {
+    const active = document.activeElement;
+    let target = state.returnFocus;
+    state.returnFocus = null;
+    if (!target || target.isConnected === false || (state.rail && state.rail.contains(target))) {
+      if (
+        state.toggle &&
+        state.toggle.isConnected !== false &&
+        (!active ||
+          active === document.body ||
+          (state.rail && state.rail.contains(active)))
+      ) {
+        target = state.toggle;
+      }
+    }
+    if (target && target.isConnected !== false && typeof target.focus === 'function') {
+      try {
+        target.focus({ preventScroll: true });
+      } catch {
+        target.focus();
+      }
+    }
+  }
+}
+
+function syncExecutionRailLayout() {
+  const state = chatExecutionRail;
+  if (!state.stage || !state.visible) return;
+  const layout = executionRailLayoutFor(state.stage);
+  if (layout === state.layout) return;
+  const hadFocus = !!state.rail && state.rail.contains(document.activeElement);
+  state.layout = layout;
+  state.open = layout === 'wide';
+  applyExecutionRailVisibility();
+  if (hadFocus && !state.open && state.toggle && state.toggle.isConnected !== false) {
+    try {
+      state.toggle.focus({ preventScroll: true });
+    } catch {
+      state.toggle.focus();
+    }
+  }
+}
+
+function hideExecutionRail() {
+  const state = chatExecutionRail;
+  state.visible = false;
+  state.open = false;
+  state.record = null;
+  state.recordId = '';
+  state.kind = '';
+  state.returnFocus = null;
+  if (state.body) state.body.replaceChildren();
+  if (state.rail) state.rail.hidden = true;
+  if (state.backdrop) state.backdrop.hidden = true;
+  if (state.toggle) {
+    state.toggle.hidden = true;
+    state.toggle.setAttribute('aria-expanded', 'false');
+    state.toggle.classList.remove('is-open');
+  }
+  if (state.stage) {
+    state.stage.dataset.executionRailLayout = '';
+    state.stage.classList.remove(
+      'executionRailVisible',
+      'executionRailOpen',
+      'executionRailWide',
+      'executionRailNarrow',
+    );
+  }
+  updateChatTraceLinksState();
+}
+
+function syncExecutionRail(r) {
+  if (typeof document === 'undefined') return;
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const state = chatExecutionRail;
+  const onChat = typeof page === 'undefined' || page === 'chat';
+  if (!onChat || !r || !r.id || stage.hidden) {
+    hideExecutionRail();
+    return;
+  }
+  if (!ensureExecutionRail() || !ensureExecutionRailToggle()) return;
+  updateExecutionRailLabels();
+  const layout = executionRailLayoutFor(stage);
+  if (layout !== state.layout || !state.visible) {
+    state.layout = layout;
+    state.open = layout === 'wide';
+  }
+  state.visible = true;
+  state.record = r;
+  const parallel = chatIsParallelRecord(r);
+  const kind = parallel ? 'parallel' : 'sequential';
+  const recordId = String(r.id || '');
+  const body = state.body;
+  if (!body) return;
+  if (state.recordId !== recordId || state.kind !== kind) {
+    state.recordId = recordId;
+    state.kind = kind;
+    if (state.layout === 'narrow') state.open = false;
+    body.replaceChildren();
+    if (parallel) {
+      const mountParallel = chatParallelApi('parallelTraceMount');
+      if (mountParallel) {
+        try {
+          mountParallel(r, body, { variant: 'chat' });
+        } catch (error) {
+          warn(error);
+        }
+      }
+    } else if (typeof chatTraceMount === 'function') {
+      try {
+        chatTraceMount(r, body);
+      } catch (error) {
+        warn(error);
+      }
+    }
+  } else if (parallel) {
+    const syncParallel = chatParallelApi('parallelTraceSync');
+    if (syncParallel) {
+      try {
+        syncParallel(r, { adjustScroll: false });
+      } catch (error) {
+        warn(error);
+      }
+    }
+  } else if (typeof chatTraceSync === 'function') {
+    try {
+      chatTraceSync(r);
+    } catch (error) {
+      warn(error);
+    }
+  }
+  if (state.monitor) state.monitor.onclick = () => openExecutionRailMonitor(state.record);
+  applyExecutionRailVisibility();
+}
+
+function openExecutionRail() {
+  const state = chatExecutionRail;
+  if (!state.visible) return;
+  if (!state.open) {
+    setExecutionRailOpen(true, { focus: state.layout === 'narrow' });
+    return;
+  }
+  if (state.layout === 'narrow' && state.close && typeof state.close.focus === 'function') {
+    try {
+      state.close.focus({ preventScroll: true });
+    } catch {
+      state.close.focus();
+    }
+  } else if (state.body) {
+    state.body.scrollTop = 0;
+  }
+}
+
+function appendChatTraceLink(r, parent) {
+  if (!r || !parent) return null;
+  const link = node('button', '', 'chatTraceLink', parent);
+  link.type = 'button';
+  link.dataset.status = r.status || '';
+  const dot = node('i', '', 'chatTraceLinkDot', link);
+  dot.setAttribute('aria-hidden', 'true');
+  const statusText = typeof runLabel === 'function' ? runLabel(r) : r.status || '';
+  if (statusText) node('span', statusText, 'chatTraceLinkStatus', link);
+  node('span', chatRailLabel('Run trace'), 'chatTraceLinkAction', link);
+  link.setAttribute('aria-controls', 'executionRail');
+  link.setAttribute('aria-expanded', String(!!(chatExecutionRail.visible && chatExecutionRail.open)));
+  const caption = [statusText, chatRailLabel('Run trace')].filter(Boolean).join(' · ');
+  link.title = caption;
+  link.setAttribute('aria-label', caption);
+  link.onclick = () => openExecutionRail();
+  return link;
+}
+
 function renderHistoryTurn(turn) {
   const row = node('section', '', 'historyTurn', article);
   row.dataset.turn = turn.id;
@@ -490,10 +960,6 @@ function renderRunDetails(r, assigned) {
       (duration / 1000).toFixed(1) + ' s',
     );
   node('summary', title.join(' · '), '', details);
-  const trace = node('button', t('Run trace'), 'reportLink traceRunButton', article);
-  trace.type = 'button';
-  trace.onclick = () => openRunTrace(r.id);
-  article.insertBefore(trace, details);
   if (r.assignment) renderAssignment(details, r);
   let runningAgent = null;
   for (const e of r.events) {
@@ -545,35 +1011,11 @@ function renderLatestTurn(r) {
   showSources(r, article);
   renderSteerEvents(r, article);
   renderRecoveries(r, article);
-  // Parallel runs use a fork/join chart with their own expandable outputs;
-  // sequential runs keep the existing compact topology and timeline.
+  // The right-hand execution rail owns the full trace. Chat only keeps one
+  // compact status link by the latest answer; expandable run details remain
+  // inline for sequential runs.
   let runningAgent = null;
-  if (chatIsParallelRecord(r)) {
-    const mountParallel = chatParallelApi('parallelTraceMount');
-    if (mountParallel) {
-      try {
-        mountParallel(r, article, { liveParent });
-      } catch (error) {
-        warn(error);
-      }
-    }
-    // Parallel runs skip renderRunDetails, so keep the monitor drill-down
-    // entry point available alongside the fork/join chart.
-    if (!article.querySelector(':scope > .traceRunButton')) {
-      const trace = node('button', t('Run trace'), 'reportLink traceRunButton', article);
-      trace.type = 'button';
-      trace.onclick = () => openRunTrace(r.id);
-    }
-  } else {
-    // The compact topology and timeline stay visible for every turn, including
-    // single-agent runs, while the existing Run trace button remains below it.
-    if (typeof chatTraceMount === 'function') {
-      try {
-        chatTraceMount(r, article, { liveParent });
-      } catch (error) {
-        warn(error);
-      }
-    }
+  if (!chatIsParallelRecord(r)) {
     runningAgent = renderRunDetails(r, assigned);
   }
   if (r.delivery || r.purpose) evidence(r, article);
@@ -583,6 +1025,7 @@ function renderLatestTurn(r) {
     if (r.error && (!failedCheck || (!local && !r.error.startsWith('Acceptance failed after '))))
       node('div', t(r.error), 'content error', article);
     if (running && r.live) renderLive(article, r.live);
+    appendChatTraceLink(r, article);
     return;
   }
   // Active parallel runs rely on the fork/join chart and strip for per-agent
@@ -622,6 +1065,7 @@ function renderLatestTurn(r) {
       'content ' + (r.error ? 'error' : ''),
       article,
     );
+  appendChatTraceLink(r, article);
   if (['failed', 'cancelled'].includes(r.status))
     node('button', t('Edit and retry'), '', article).onclick = () => {
       if (task.value.trim() || references.length)
@@ -676,6 +1120,9 @@ function render() {
       }
     }
   }
+  // Keep the right-hand inspector and its single link in sync on every poll,
+  // including while the article itself stays untouched.
+  syncExecutionRail(r);
   // Live output can change between two events. Avoid rebuilding the article
   // on every poll, but keep the running parent visible above queued follow-ups.
   const key = JSON.stringify([
@@ -697,25 +1144,8 @@ function render() {
     liveParent?.live,
   ]);
   if (lastRender === key) {
-    // The existing poll already calls render() on every tick. Let the compact
-    // trace react to chain updates in place without rebuilding the article or
-    // taking over the reader's scroll position.
-    if (parallel) {
-      const syncParallel = chatParallelApi('parallelTraceSync');
-      if (syncParallel) {
-        try {
-          syncParallel(r);
-        } catch (error) {
-          warn(error);
-        }
-      }
-    } else if (typeof chatTraceSync === 'function') {
-      try {
-        chatTraceSync(r);
-      } catch (error) {
-        warn(error);
-      }
-    }
+    // syncExecutionRail already updated the trace in place without rebuilding
+    // the article or moving the reader's scroll position.
     return;
   }
   lastRender = key;

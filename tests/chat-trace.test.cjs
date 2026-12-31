@@ -115,6 +115,9 @@ test('completed single session reports completed state and static wall elapsed',
     trace.steps.some((step) => step.live),
     false,
   );
+  const turnStep = trace.steps.find((step) => step.kind === 'turn');
+  assert.equal(turnStep.brief, 'All set');
+  assert.equal(turnStep.preview, 'FINAL: All set');
   assert.equal(trace.steps.at(-1).title, 'Completed');
 });
 
@@ -580,12 +583,17 @@ test('duration formatting, translator hooks and English-only source', () => {
   assert.match(css, /\.chatTraceEdges/);
 });
 
-test('chat view mounts and syncs the compact trace during existing polling', () => {
+test('chat view mounts the trace in the right-hand rail and syncs during polling', () => {
   const chat = fs.readFileSync(path.join(__dirname, '..', 'web', 'chat.js'), 'utf8');
-  assert.match(chat, /chatTraceMount\(r,\s*article/);
+  const css = fs.readFileSync(path.join(__dirname, '..', 'web', 'chat-trace.css'), 'utf8');
+  assert.match(chat, /rail\.id = 'executionRail'/);
+  assert.match(chat, /chatTraceMount\(r,\s*body/);
+  assert.match(chat, /mountParallel\(r,\s*body/);
   assert.match(chat, /chatTraceSync\(r\)/);
-  const mount = chat.indexOf('chatTraceMount(r, article');
-  const runDetails = chat.indexOf('renderRunDetails(r, assigned)', mount);
-  assert.ok(mount > 0 && runDetails > mount, 'trace appears before existing run details');
+  assert.match(chat, /syncExecutionRail\(r\)/);
+  assert.doesNotMatch(chat, /chatTraceMount\(r,\s*article/);
+  assert.doesNotMatch(chat, /mountParallel\(r,\s*article/);
   assert.match(chat, /openRunTrace\(r\.id\)/, 'existing full trace drilldown is preserved');
+  assert.match(css, /\.executionRail/);
+  assert.match(css, /data-execution-rail-layout='wide'/);
 });

@@ -501,6 +501,13 @@ test('parallel markup exposes the third mode, chips and context-only flow', () =
   ]) {
     assert.ok(css.includes(marker), marker);
   }
+  // The composer redesign layer loads after the legacy composer styles.
+  const assets = read('src', 'app', 'assets.rs');
+  assert.ok(assets.includes('web/composer.css'), 'composer stylesheet is bundled');
+  assert.ok(
+    assets.indexOf('web/composer.css') > assets.indexOf('web/parallel-team.css'),
+    'composer layer loads last',
+  );
 });
 
 test('workbench wiring pins all API participants and confirms parallel requests', () => {
@@ -557,15 +564,20 @@ test('selecting workers updates count, issue, notice and manual state safely', (
   assert.equal(nodes.parallelCount.textContent, '0 of 8 selected');
   assert.equal(nodes.parallelIssue.hidden, false);
   assert.match(nodes.parallelIssue.textContent, /Select at least 2 workers/);
+  // An unfinished worker selection is presented as a calm hint, not an error.
+  assert.equal(nodes.parallelIssue.dataset.code, 'workersMin');
+  assert.ok(nodes.parallelIssue.classList.contains('is-hint'));
   assert.match(lib.parallelTeamIssue(), /Select at least 2 workers/);
   assert.match(lib.parallelTeamSummary(), /Claude Code splits the task/);
-  assert.equal(lib.parallelTeamSummary().includes('0 workers'), true);
+  assert.equal(lib.parallelTeamSummary().includes('choose 2–8 workers'), true);
+  assert.equal(lib.parallelTeamSummary().includes('0 workers'), false);
 
   chipFor(nodes, 'codex').dispatchEvent({ type: 'click' });
   chipFor(nodes, 'helper').dispatchEvent({ type: 'click' });
   assert.deepEqual(plain(lib.parallelTeamWorkers()), ['codex', 'helper']);
   assert.equal(nodes.parallelCount.textContent, '2 of 8 selected');
   assert.equal(nodes.parallelIssue.hidden, true);
+  assert.equal(nodes.parallelIssue.classList.contains('is-hint'), false);
   assert.equal(lib.parallelTeamIssue(), '');
   assert.equal(chipFor(nodes, 'codex').getAttribute('aria-pressed'), 'true');
   assert.ok(chipFor(nodes, 'codex').children.some((child) => textOf(child).includes('✓')));
@@ -592,6 +604,9 @@ test('selecting workers updates count, issue, notice and manual state safely', (
   lib.syncParallelTeam();
   assert.equal(nodes.parallelIssue.hidden, false);
   assert.match(nodes.parallelIssue.textContent, /analysis-only/);
+  // Blocking validation keeps the error treatment rather than the hint tone.
+  assert.equal(nodes.parallelIssue.dataset.code, 'suite');
+  assert.equal(nodes.parallelIssue.classList.contains('is-hint'), false);
   nodes.suite.value = '';
   lib.syncParallelTeam();
   assert.equal(nodes.parallelIssue.hidden, true);
@@ -1972,12 +1987,16 @@ test('suite changes refresh parallel summary and hero without losing workers or 
   const sub = getNode('sub');
   const issue = getNode('parallelIssue');
   assert.equal(suite.value, '');
-  assert.match(sub.textContent, /Select Verify to run parallel coding/);
+  // The hero keeps describing the selected mode; the validation text is shown
+  // once in the composer issue line instead of being repeated as a subtitle.
+  assert.match(sub.textContent, /Parallel coding: API One searches and reads project files/);
+  assert.doesNotMatch(sub.textContent, /Select Verify/);
   assert.ok(summary.classList.contains('is-error'));
   assert.match(summary.textContent, /Select Verify to run parallel coding/);
   assert.equal(issue.hidden, false);
+  assert.match(issue.textContent, /Select Verify to run parallel coding/);
 
-  // Choosing Verify clears the error in the summary, hero paragraph and issue.
+  // Choosing Verify clears the error in the summary and issue.
   suite.value = 'node';
   suite.dispatchEvent(new FakeEvent('change', { bubbles: true }));
   assert.equal(suite.value, 'node');
@@ -1995,7 +2014,8 @@ test('suite changes refresh parallel summary and hero without losing workers or 
   suite.dispatchEvent(new FakeEvent('change', { bubbles: true }));
   assert.equal(suite.value, '');
   assert.deepEqual(plain(sandbox.parallelTeamWorkers()), ['codex', 'helper']);
-  assert.match(sub.textContent, /Select Verify to run parallel coding/);
+  assert.match(sub.textContent, /Parallel coding: API One/);
+  assert.doesNotMatch(sub.textContent, /Select Verify/);
   assert.ok(summary.classList.contains('is-error'));
   assert.match(summary.textContent, /Select Verify to run parallel coding/);
   assert.equal(issue.hidden, false);

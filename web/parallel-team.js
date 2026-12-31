@@ -737,9 +737,15 @@
   function renderParallelIssue() {
     const box = el('parallelIssue');
     if (!box) return;
-    const text = issueText(currentIssueModel());
+    const model = currentIssueModel();
+    const text = issueText(model);
     box.hidden = !text;
     box.textContent = text;
+    // Choosing fewer than the minimum number of workers is an unfinished
+    // selection rather than a failure. Expose the code so the composer can
+    // show it as a calm hint instead of a red error.
+    box.dataset.code = model?.code || '';
+    if (box.classList) box.classList.toggle('is-hint', model?.code === 'workersMin');
   }
 
   function renderParallelNotice() {
@@ -812,6 +818,13 @@
       if (analysisNote) analysisNote.hidden = parallelCoding;
       const codingNote = el('parallelCodingNote');
       if (codingNote) codingNote.hidden = !parallelCoding;
+      const disclosureLabel = el('parallelDisclosureLabel');
+      if (disclosureLabel) {
+        // Reuse existing translated labels for the native details summary.
+        const key = parallelCoding ? 'Parallel coding' : 'Read-only analysis';
+        disclosureLabel.dataset.t = key;
+        disclosureLabel.textContent = t(key);
+      }
       const scopeNotice = el('parallelScopeNotice');
       if (scopeNotice) scopeNotice.hidden = !parallelCoding;
       const budgetBox = el('parallelBudget');
@@ -821,6 +834,8 @@
         if (issueBox) {
           issueBox.hidden = true;
           issueBox.textContent = '';
+          issueBox.dataset.code = '';
+          if (issueBox.classList) issueBox.classList.remove('is-hint');
         }
         const noticeBox = el('parallelNotice');
         if (noticeBox) noticeBox.replaceChildren();
@@ -1042,16 +1057,29 @@
 
   function parallelTeamSummary() {
     if (!parallelActive) return '';
-    const lead = leadPerson();
+    const lead = leadPerson()?.name || t('Lead');
+    if (!selectedWorkers.length) {
+      // With no workers chosen yet, tell the user what to pick instead of
+      // describing a run with zero participants.
+      return parallelCoding
+        ? format(
+            'Parallel coding: {lead} searches and reads project files and splits the task; choose 2–8 workers to edit or create safe files in separate worktrees, then {lead} merges and resolves conflicts.',
+            { lead },
+          )
+        : format(
+            'Parallel team: {lead} splits the task; choose 2–8 workers to run concurrently, then {lead} synthesizes.',
+            { lead },
+          );
+    }
     if (parallelCoding) {
       return format(
         'Parallel coding: {lead} searches and reads project files, splits the task, {count} workers search, read and edit or create safe files in separate worktrees, then {lead} merges and resolves conflicts.',
-        { lead: lead?.name || t('Lead'), count: selectedWorkers.length },
+        { lead, count: selectedWorkers.length },
       );
     }
     return format(
       'Parallel team: {lead} splits the task, {count} workers run concurrently, then {lead} synthesizes.',
-      { lead: lead?.name || t('Lead'), count: selectedWorkers.length },
+      { lead, count: selectedWorkers.length },
     );
   }
 

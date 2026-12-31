@@ -1243,16 +1243,31 @@ test('parallel module stays browser-compatible and uses poll sync without reques
 test('chat skips sequential trace and strip for parallel runs', () => {
   const chat = fs.readFileSync(path.join(ROOT, 'web', 'chat.js'), 'utf8');
   assert.match(chat, /chatParallelApi\('parallelTraceMount'\)/);
-  assert.match(chat, /mountParallel\(r,\s*article/);
+  assert.match(chat, /chatParallelApi\('parallelTraceSync'\)/);
+  assert.match(chat, /mountParallel\(r,\s*body,\s*\{\s*variant:\s*'chat'\s*\}\)/);
   assert.match(chat, /syncParallelStrip\(r\)/);
-  assert.match(chat, /syncParallel\(r\)/);
+  assert.match(chat, /syncParallel\(r,\s*\{\s*adjustScroll:\s*false\s*\}\)/);
   assert.match(chat, /chatTraceStripSync\(null\)/);
   assert.match(chat, /syncParallelStrip\(null\)/);
-  const parallelBranch = chat.indexOf('if (chatIsParallelRecord(r))');
-  const parallelMount = chat.indexOf('mountParallel(r, article', parallelBranch);
-  const sequentialMount = chat.indexOf('chatTraceMount(r, article', parallelBranch);
-  assert.ok(parallelBranch > 0 && parallelMount > parallelBranch);
+  // The right-hand execution rail owns both trace kinds and syncs on every poll.
+  const railStart = chat.indexOf('function syncExecutionRail(r)');
+  const railKind = chat.indexOf("const kind = parallel ? 'parallel' : 'sequential'", railStart);
+  const parallelMount = chat.indexOf('mountParallel(r, body', railStart);
+  const sequentialMount = chat.indexOf('chatTraceMount(r, body', railStart);
+  assert.ok(railStart > 0 && railKind > railStart && parallelMount > railKind);
   assert.ok(sequentialMount > parallelMount, 'sequential trace stays in the non-parallel branch');
+  const parallelSync = chat.indexOf('syncParallel(r, { adjustScroll: false })', parallelMount);
+  const sequentialSync = chat.indexOf('chatTraceSync(r)', parallelSync);
+  assert.ok(parallelSync > parallelMount && sequentialSync > parallelSync);
+  const renderStart = chat.indexOf('function render()');
+  const railSync = chat.indexOf('syncExecutionRail(r)', renderStart);
+  const renderKey = chat.indexOf('if (lastRender === key)', renderStart);
+  assert.ok(railSync > renderStart && renderKey > railSync);
+  // Chat only links to the rail and never mounts a duplicate trace in article.
+  assert.match(chat, /if \(!chatIsParallelRecord\(r\)\) \{\s*runningAgent = renderRunDetails\(r, assigned\);/);
+  assert.doesNotMatch(chat, /mountParallel\(r,\s*article/);
+  assert.doesNotMatch(chat, /chatTraceMount\(r,\s*article/);
+  assert.match(chat, /appendChatTraceLink\(r,\s*article\)/);
 });
 
 test('monitor renders the parallel chart instead of the sequential view for parallel records', () => {

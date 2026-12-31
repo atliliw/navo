@@ -150,8 +150,9 @@ function preferences() {
         ' · ' + t('Same connection and model: not an independent model check.');
     }
   }
+  // Keep the hero subtitle descriptive. Validation issues are shown once in
+  // the composer next to the control that resolves them.
   const issue = teamIssue();
-  if (issue) el('sub').textContent = issue;
   const planProblem = typeof planIssue === 'function' ? planIssue() : '';
   el('send').disabled = busy || !config || !!issue || !!planProblem;
   if (typeof renderApiNotice === 'function') renderApiNotice();

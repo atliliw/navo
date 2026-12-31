@@ -29,6 +29,14 @@ const APP_JS: &str = concat!(
     "\n",
     include_str!("../../web/artwork.js"),
     "\n",
+    include_str!("../../web/kitten-eyes.js"),
+    "\n",
+    include_str!("../../web/kitten-portrait.js"),
+    "\n",
+    include_str!("../../web/task-gaze.js"),
+    "\n",
+    include_str!("../../web/mascot.js"),
+    "\n",
     include_str!("../../web/connections.js"),
     "\n",
     include_str!("../../web/api.js"),
@@ -117,7 +125,9 @@ const STYLE_CSS: &str = concat!(
     "\n",
     include_str!("../../web/parallel-team.css"),
     "\n",
-    include_str!("../../web/parallel-trace.css")
+    include_str!("../../web/parallel-trace.css"),
+    "\n",
+    include_str!("../../web/composer.css")
 );
 
 fn asset(content_type: &'static str, bytes: &'static [u8]) -> impl IntoResponse {
@@ -155,6 +165,10 @@ pub(super) fn routes() -> Router<DesktopState> {
         .route(
             "/assets/navo.png",
             get(|| async { asset("image/png", include_bytes!("../../web/navo.png")) }),
+        )
+        .route(
+            "/assets/kitten.png",
+            get(|| async { asset("image/png", include_bytes!("../../web/kitten.png")) }),
         )
         .route(
             "/manifest.webmanifest",

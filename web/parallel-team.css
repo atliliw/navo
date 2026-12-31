@@ -515,6 +515,20 @@
   min-width: 0;
 }
 
+.parallelBudgetDetails {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.parallelBudgetNotes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 2px;
+}
+
 .parallelBudgetHead strong {
   font-size: 10px;
   font-weight: 700;
@@ -949,5 +963,438 @@
 
   .parallelBudgetSummary {
     transition: none;
+  }
+}
+
+/* P1-04 compact parallel controls: retain every worker, budget, validation and
+   API destination notice while removing gradients, numbered decorations and
+   excess borders. Container queries react to the composer's available width. */
+#teamBuilder #teamModeParallel[aria-pressed='true'] {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--parallel-accent) 20%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--parallel-accent) 34%, transparent);
+}
+
+#teamBuilder #teamModeParallelCoding[aria-pressed='true'] {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--parallel-accent-2) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--parallel-accent-2) 32%, transparent);
+}
+
+#teamBuilder.is-parallel {
+  gap: 8px;
+  margin-top: 0;
+  padding-top: 6px;
+  border-top-color: var(--line);
+}
+
+#teamBuilder.is-parallel-coding {
+  border-top-color: var(--line);
+}
+
+#teamBuilder.is-parallel .teamModeSwitch {
+  flex-wrap: nowrap;
+  max-width: none;
+}
+
+#teamBuilder.is-parallel .teamMain {
+  gap: 4px 10px;
+}
+
+#teamBuilder.is-parallel .teamHeader {
+  gap: 4px 6px;
+}
+
+#teamBuilder.is-parallel .teamSummary.is-warn,
+#teamBuilder.is-parallel .teamSummary.is-error {
+  position: static;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  overflow: visible;
+  clip: auto;
+  clip-path: none;
+  white-space: normal;
+  flex: 1 1 100%;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+#teamBuilder.is-parallel .teamRoles {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  grid-template-columns: none;
+}
+
+#teamBuilder.is-parallel .teamRoleLead {
+  --role: var(--parallel-accent-3);
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 4px;
+  max-width: none;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+
+#teamBuilder.is-parallel .teamRoleLead .teamRoleLabel {
+  gap: 3px;
+  font-size: 9.5px;
+}
+
+#teamBuilder.is-parallel .teamRoleLead .teamRoleStep {
+  display: none;
+}
+
+#teamBuilder.is-parallel .teamRoleLead .teamPicker {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  padding: 3px 20px 3px 6px;
+  border-radius: 7px;
+}
+
+#teamBuilder.is-parallel .teamRoleLead .teamPicker select {
+  font-size: 12px;
+}
+
+#teamBuilder.is-parallel .teamRoleLead .teamRoleMeta {
+  display: none;
+}
+
+#composer .parallelBuilder {
+  flex: 1 1 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 0 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  animation: none;
+}
+
+#composer .parallelPipeline {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  overflow: hidden;
+}
+
+#composer .parallelStep {
+  gap: 3px;
+}
+
+#composer .parallelStepNum {
+  display: none;
+}
+
+#composer .parallelStepText strong {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+#composer .parallelArrow {
+  font-size: 9px;
+  opacity: 0.5;
+}
+
+#composer .parallelWorkersHead {
+  gap: 4px;
+}
+
+#composer .parallelWorkersLabel {
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+}
+
+#composer .parallelCount {
+  padding: 0 5px;
+  border: 0;
+  background: var(--team-soft);
+  font-size: 9.5px;
+}
+
+#composer .parallelCount.is-ready {
+  background: color-mix(in srgb, var(--parallel-accent-2) 14%, transparent);
+}
+
+#composer .parallelWorkers {
+  gap: 3px;
+}
+
+#teamBuilder .parallelChip {
+  gap: 4px;
+  padding: 2px 6px 2px 4px;
+  border-radius: 7px;
+  border: 1px solid var(--team-border);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+  box-shadow: none;
+  transform: none;
+}
+
+#teamBuilder .parallelChip:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--parallel-accent) 40%, transparent);
+  background: color-mix(in srgb, var(--parallel-accent) 9%, transparent);
+  transform: none;
+}
+
+#teamBuilder .parallelChip[aria-pressed='true'] {
+  border-color: color-mix(in srgb, var(--parallel-accent) 50%, transparent);
+  background: color-mix(in srgb, var(--parallel-accent) 15%, transparent);
+  box-shadow: none;
+}
+
+#teamBuilder .parallelChipIcon {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  background: none;
+}
+
+#teamBuilder .parallelChipText {
+  flex-direction: row;
+  align-items: baseline;
+}
+
+#teamBuilder .parallelChipName {
+  font-size: 11px;
+}
+
+#teamBuilder .parallelChipMeta {
+  display: none;
+}
+
+#teamBuilder .parallelChipCheck {
+  width: 11px;
+  font-size: 9px;
+}
+
+#composer .parallelIssue {
+  padding: 3px 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+}
+
+#composer .parallelDisclosure {
+  display: block;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.35;
+  max-height: 4.2em;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+#composer .parallelDisclosure > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  color: var(--muted);
+}
+
+#composer .parallelDisclosure > span:not([hidden]) {
+  display: block;
+  margin-top: 2px;
+}
+
+#teamBuilder.is-parallel-coding .parallelDisclosure {
+  border: 0;
+  background: none;
+  color: var(--muted);
+}
+
+#composer .parallelDisclosureMark svg {
+  width: 11px;
+  height: 11px;
+}
+
+#composer .parallelScopeNotice {
+  display: block;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.35;
+  max-height: 4.2em;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+#composer .parallelScopeNotice > summary {
+  cursor: pointer;
+  color: color-mix(in srgb, var(--fg) 72%, var(--muted));
+}
+
+#composer .parallelScopeNotice > span {
+  display: block;
+  margin-top: 2px;
+}
+
+/* Keep the native disclosure marker and label on one row instead of letting
+   the block label push the summary arrow onto a separate line. */
+#composer .parallelScopeNotice strong {
+  display: inline;
+  font-size: 10px;
+  color: color-mix(in srgb, var(--fg) 72%, var(--muted));
+}
+
+#composer .parallelBudget {
+  gap: 4px;
+  padding: 4px 0 0;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, var(--fg) 7%, transparent);
+  border-radius: 0;
+  background: none;
+}
+
+#composer .parallelBudgetHead strong {
+  font-size: 10px;
+  letter-spacing: 0.03em;
+}
+
+#composer .parallelBudgetSummary {
+  font-size: 10px;
+}
+
+#composer .parallelBudgetFields {
+  gap: 4px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+#composer .parallelBudgetField {
+  gap: 1px;
+  font-size: 9.5px;
+}
+
+#composer .parallelBudgetField input {
+  padding: 3px 5px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--panel) 70%, transparent);
+  font-size: 11px;
+}
+
+#composer .parallelBudgetNote {
+  font-size: 9.5px;
+  line-height: 1.35;
+}
+
+#composer .parallelNotice {
+  gap: 2px;
+  padding: 3px 0 3px 7px;
+  border: 0;
+  border-left: 2px solid color-mix(in srgb, #f3c477 28%, transparent);
+  border-radius: 0;
+  background: none;
+}
+
+#composer .parallelNoticeHead strong {
+  font-size: 10px;
+}
+
+#composer .parallelDest {
+  gap: 4px;
+  padding-top: 2px;
+  border-top-color: color-mix(in srgb, var(--fg) 6%, transparent);
+}
+
+#composer .parallelDestRole {
+  padding: 0 4px;
+  font-size: 8px;
+}
+
+#composer .parallelDestText strong {
+  font-size: 10px;
+}
+
+#composer .parallelDestMeta {
+  font-size: 9.5px;
+}
+
+/* Locked parallel runs keep the compact status row and accessible notices. */
+#composer #teamBuilder.is-parallel.is-locked .parallelBuilder {
+  padding: 2px 0 0;
+  border-radius: 0;
+}
+
+#composer #teamBuilder.is-parallel.is-locked .parallelBudget {
+  padding: 4px 0 0;
+}
+
+#composer #teamBuilder.is-parallel.is-locked .parallelScopeNotice,
+#composer #teamBuilder.is-parallel.is-locked .parallelDisclosure,
+#composer #teamBuilder.is-parallel.is-locked .parallelNotice {
+  padding: 0;
+}
+
+.active #composer .parallelBuilder {
+  gap: 3px;
+  padding: 0;
+}
+
+.active #teamBuilder.is-parallel .teamRoleLead {
+  gap: 4px;
+  padding: 0;
+}
+
+.active #composer .parallelDisclosure,
+.active #composer .parallelScopeNotice {
+  max-height: 4em;
+}
+
+@container composer (max-width: 620px) {
+  #composer .parallelPipeline {
+    flex-wrap: wrap;
+    row-gap: 2px;
+    overflow: visible;
+  }
+
+  #composer .parallelArrow {
+    display: none;
+  }
+
+  #composer .parallelStep {
+    flex: 1 1 auto;
+  }
+
+  #teamBuilder .parallelChip {
+    flex: 1 1 calc(50% - 2px);
+  }
+
+  #composer .parallelBudgetFields {
+    grid-template-columns: repeat(auto-fit, minmax(74px, 1fr));
+  }
+}
+
+@container composer (max-width: 420px) {
+  #teamBuilder .parallelChip {
+    flex-basis: 100%;
+  }
+
+  #teamBuilder.is-parallel .teamRoleLead .teamPicker {
+    flex-basis: 100%;
   }
 }

@@ -1,0 +1,1411 @@
+/* Composer redesign layer (loaded last).
+   The composer accumulated several generations of overrides in team.css and
+   parallel-team.css. This file defines the final, coherent layout for the
+   new-task and active-chat composer:
+
+   - one compact hero shared by every mode so switching modes does not jump;
+   - one segmented mode switch with a single calm selected state;
+   - one configuration panel for parallel work (lead, workers, budget, access);
+   - one inline validation hint instead of repeating the same error three times;
+   - the send action anchored to the bottom-right corner.
+
+   Existing class names and state classes stay authoritative; only presentation
+   is refined here. */
+
+#composer {
+  --cp-accent: #8fb8ff;
+  --cp-accent-soft: color-mix(in srgb, var(--cp-accent) 16%, transparent);
+  --cp-accent-line: color-mix(in srgb, var(--cp-accent) 52%, transparent);
+  --cp-accent-text: #e6f0ff;
+  --cp-panel: color-mix(in srgb, #0b101b 52%, transparent);
+  --cp-border: color-mix(in srgb, var(--fg) 12%, transparent);
+  --cp-border-strong: color-mix(in srgb, var(--fg) 22%, transparent);
+  --cp-muted: var(--muted, #959fb6);
+  border-radius: 18px;
+  padding: 12px 14px 10px;
+  background:
+    linear-gradient(116deg, #181f30, #151a28) padding-box,
+    linear-gradient(110deg, #4b65a0, #343b53 54%, #5a5086) border-box;
+  box-shadow:
+    0 14px 44px #0003,
+    0 0 26px #4776ff0a;
+}
+
+#composer.parallel-coding-active {
+  --cp-accent: #5fd6b4;
+  --cp-accent-soft: color-mix(in srgb, #5fd6b4 16%, transparent);
+  --cp-accent-line: color-mix(in srgb, #5fd6b4 48%, transparent);
+  --cp-accent-text: #e4fff8;
+}
+
+#composer:focus-within {
+  box-shadow:
+    0 0 0 2px #709eff33,
+    0 14px 52px #4862fb14;
+}
+
+/* ---------- Hero: consistent compact heading for the new-task page ---------- */
+
+#hero {
+  --mascot-size: clamp(96px, 10vw, 122px);
+  --hero-gap: 14px;
+  --mascot-overlap: 9px;
+  position: relative;
+  z-index: 2;
+  width: min(780px, calc(100% - 64px));
+  margin: auto 0 var(--hero-gap);
+  padding-top: 0;
+  /* Reserve the top-right column for the kitten so text stays left aligned
+     beside it and never runs underneath the canvas. */
+  padding-right: calc(var(--mascot-size) + 20px);
+  font-size: 12.5px;
+  text-align: left;
+}
+
+/* The 3D kitten is rendered at 240px and displayed at about 122px in the
+   upper-right of the composer. Its bottom edge extends past the hero gap and
+   9px over the composer border so the fixed paws rest on the card. Drag to
+   look around; click for hearts, a bubble and a blink. */
+#hero #heroMascot {
+  position: absolute;
+  right: 0;
+  bottom: calc(-1 * (var(--hero-gap) + var(--mascot-overlap)));
+  z-index: 2;
+  display: block;
+  width: var(--mascot-size);
+  height: var(--mascot-size);
+  max-width: none;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 16px;
+  background: none;
+  color: inherit;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-drag: none;
+  isolation: isolate;
+}
+
+#hero #heroMascot::before {
+  content: '';
+  position: absolute;
+  left: 12%;
+  right: 12%;
+  bottom: -4px;
+  z-index: 0;
+  height: 15px;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at center, #000a 0%, #0005 48%, transparent 74%);
+  filter: blur(5px);
+  pointer-events: none;
+}
+
+#hero #heroMascot .mascotFigure {
+  position: relative;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 16px;
+  pointer-events: none;
+}
+
+#hero #heroMascot:hover,
+#hero #heroMascot:active {
+  background: none;
+  color: inherit;
+}
+
+#hero #heroMascot:focus-visible {
+  outline: 2px solid var(--sky, #88bbff);
+  outline-offset: 6px;
+}
+
+/* The static photo is the only fallback. When the software 3D canvas starts,
+   `.has-3d` hides the image and reveals the transparent canvas above it. */
+#hero #heroMascot .mascotFallback,
+#stage #hero #heroMascot canvas.mascotCanvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 16px;
+  pointer-events: none;
+  -webkit-user-drag: none;
+  user-select: none;
+}
+
+#hero #heroMascot .mascotFallback {
+  z-index: 1;
+  display: block;
+  object-fit: contain;
+}
+
+/* High-specificity 3D canvas: it must win over the global logo `canvas` rule,
+   `#hero canvas` rules and the parallel mode rule that hides the decorative
+   logo canvas. It is hidden until the first 3D frame is ready. */
+#stage #hero #heroMascot canvas.mascotCanvas {
+  z-index: 2;
+  display: none;
+  background: transparent;
+  background-image: none;
+  opacity: 1;
+  transform: none;
+}
+
+#hero #heroMascot.has-3d .mascotFallback {
+  display: none;
+}
+
+#stage #hero #heroMascot.has-3d canvas.mascotCanvas {
+  display: block;
+}
+
+/* The rendered portrait pixels cover roughly y 12%-90% of the 240px canvas.
+   Scale only the 3D canvas to 120% and offset it -10% so those paws land at
+   about 98% of the mascot box while the horizontal/vertical center is kept. */
+#hero #heroMascot.has-3d canvas.mascotCanvas,
+#stage #hero #heroMascot.has-3d canvas.mascotCanvas {
+  inset: auto;
+  top: -10%;
+  left: -10%;
+  width: 120%;
+  height: 120%;
+}
+
+#hero #heroMascot.is-fallback .mascotFallback {
+  display: block;
+}
+
+#hero #heroMascot.is-dragging {
+  cursor: grabbing;
+}
+
+/* Petting gives a small vertical hop without changing the kitten's shape. */
+#hero #heroMascot.is-poked .mascotFigure {
+  animation: mascotPoke 0.55s cubic-bezier(0.3, 1.2, 0.5, 1);
+}
+
+@keyframes mascotPoke {
+  0% {
+    transform: translateY(0);
+  }
+  35% {
+    transform: translateY(-5px);
+  }
+  68% {
+    transform: translateY(0);
+  }
+  84% {
+    transform: translateY(-2px);
+  }
+  100% {
+    transform: translateY(0);
+  }
+}
+
+/* Speech bubble sits on the left of the kitten, inside the reserved column. */
+#hero #heroMascot .mascotBubble {
+  position: absolute;
+  right: calc(100% + 8px);
+  left: auto;
+  top: 4px;
+  z-index: 3;
+  /* Avoid shrink-to-fit collapsing the bubble to one character per line; wrap only past max-width. */
+  width: max-content;
+  max-width: min(150px, calc(100vw - 120px));
+  padding: 4px 10px;
+  border-radius: 999px 999px 4px 999px;
+  background: #f7faff;
+  color: #17233f;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.35;
+  text-align: center;
+  white-space: normal;
+  box-shadow: 0 8px 20px #0006;
+  pointer-events: none;
+  animation: mascotBubble 1.25s ease forwards;
+}
+
+@keyframes mascotBubble {
+  0% {
+    opacity: 0;
+    transform: translateY(6px) scale(0.85);
+  }
+  18% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  78% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.96);
+  }
+}
+
+#hero #heroMascot .mascot-particle {
+  position: absolute;
+  left: var(--x);
+  top: var(--y);
+  z-index: 2;
+  color: var(--c, #ff9fc2);
+  font-size: 15px;
+  line-height: 1;
+  pointer-events: none;
+  user-select: none;
+  animation: mascotParticle 0.95s ease-out forwards;
+}
+
+@keyframes mascotParticle {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.4) rotate(0deg);
+  }
+  20% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, -40px)))
+      scale(1.15) rotate(var(--rot, 0deg));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #hero #heroMascot .mascotFigure,
+  #hero #heroMascot .mascotBubble,
+  #hero #heroMascot .mascotParticle,
+  #hero #heroMascot .mascot-particle {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* Scope to direct children so the kitten's nested 3D canvas is untouched. */
+#hero > canvas {
+  display: inline-block;
+  width: 22px;
+  height: 22px;
+  margin: 0 7px 0 0;
+  vertical-align: middle;
+  opacity: 0.95;
+}
+
+#hero #heroProject {
+  font-size: 12.5px;
+  color: var(--cp-muted);
+  vertical-align: middle;
+}
+
+#hero h1 {
+  margin: 7px 0 4px;
+  font-size: clamp(23px, 2vw, 28px);
+  line-height: 1.25;
+  letter-spacing: -0.6px;
+}
+
+#hero p,
+#hero #sub {
+  margin: 0;
+  max-width: 78ch;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--cp-muted);
+}
+
+/* The parallel modes used to collapse the hero independently, which made the
+   whole page jump when switching modes. Keep one consistent heading. */
+#stage:has(#composer) #hero,
+#stage:has(#composer.parallel-active) #hero {
+  margin: auto 0 var(--hero-gap);
+  padding-top: 0;
+}
+
+#stage:has(#composer) #hero > canvas,
+#stage:has(#composer.parallel-active) #hero > canvas {
+  display: inline-block;
+}
+
+#stage:has(#composer) #hero h1,
+#stage:has(#composer.parallel-active) #hero h1 {
+  margin: 7px 0 4px;
+  font-size: clamp(23px, 2vw, 28px);
+  line-height: 1.25;
+  letter-spacing: -0.6px;
+}
+
+#stage:has(#composer) #hero p,
+#stage:has(#composer.parallel-active) #hero p {
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+#stage:has(#composer) #dock,
+#stage:has(#composer.parallel-active) #dock {
+  padding-bottom: clamp(20px, 5vh, 56px);
+}
+
+/* The textarea keeps its generous writing area; everything below is a quiet
+   toolbar. */
+#composer textarea#task {
+  margin-bottom: 8px;
+  padding: 2px 4px;
+  font-size: 15.5px;
+  line-height: 1.55;
+}
+
+/* ---------- Secondary toolbar: workflow, memory, verification ---------- */
+
+#composer #route {
+  gap: 4px 8px;
+  padding: 7px 0 5px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+
+#composer #route select {
+  padding: 3px 6px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg);
+  font-size: 12px;
+}
+
+#composer #route select:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+}
+
+#composer #route label,
+#composer #checkSelect,
+#composer #budget {
+  gap: 5px;
+  color: var(--cp-muted);
+  font-size: 11.5px;
+}
+
+#composer #memory {
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+#composer #memory:hover {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+}
+
+/* ---------- Team builder shell ---------- */
+
+#composer #teamBuilder {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px 12px;
+  margin-top: 0;
+  padding-top: 8px;
+  border-top: 0;
+}
+
+#composer #teamBuilder .teamMain {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+#composer #teamBuilder .teamHeader {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+#composer #teamBuilder .teamActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: 0;
+  align-self: end;
+}
+
+#composer #teamBuilder .teamActions #send {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+}
+
+#composer #teamBuilder .teamActions #stop {
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+}
+
+/* ---------- Mode switch: one calm segmented control ---------- */
+
+#composer #teamBuilder .teamModeSwitch {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--cp-border);
+  background: color-mix(in srgb, #0a0e18 55%, transparent);
+  box-shadow: none;
+}
+
+#composer #teamBuilder .teamModeOption {
+  padding: 5px 12px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--cp-muted);
+  background: transparent;
+  box-shadow: none;
+  white-space: nowrap;
+}
+
+#composer #teamBuilder .teamModeOption:hover:not(:disabled) {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+}
+
+#composer #teamBuilder .teamModeOption[aria-pressed='true'] {
+  color: #f4f8ff;
+  background: color-mix(in srgb, var(--cp-accent) 24%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cp-accent) 62%, transparent);
+}
+
+#composer #teamBuilder.is-team .teamModeOption#teamModeTeam[aria-pressed='true'] {
+  color: #f4f8ff;
+  background: color-mix(in srgb, var(--cp-accent) 24%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cp-accent) 62%, transparent);
+}
+
+#composer #teamBuilder.is-parallel .teamModeOption#teamModeParallel[aria-pressed='true'],
+#composer
+  #teamBuilder.is-parallel-coding
+  .teamModeOption#teamModeParallelCoding[aria-pressed='true'] {
+  color: #f4f8ff;
+  background: color-mix(in srgb, var(--cp-accent) 24%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cp-accent) 62%, transparent);
+}
+
+#composer #teamBuilder .teamTitle {
+  display: none;
+}
+
+#composer #teamBuilder .teamSwitch {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  border: 0;
+}
+
+/* ---------- Single / sequential team: inline role pickers ---------- */
+
+#composer #teamBuilder .teamRoles {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+#composer #teamBuilder .teamRole {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex: 1 1 120px;
+  max-width: 200px;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+
+#composer #teamBuilder.is-team .teamRole {
+  flex: 1 1 0;
+  max-width: 175px;
+}
+
+#composer #teamBuilder.is-single .teamRole {
+  flex: 0 1 250px;
+  max-width: 250px;
+}
+
+#composer #teamBuilder .teamRoleLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--cp-muted);
+  white-space: nowrap;
+}
+
+#composer #teamBuilder .teamRoleStep {
+  display: none;
+}
+
+#composer #teamBuilder .teamPicker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 auto;
+  gap: 5px;
+  width: auto;
+  max-width: none;
+  min-width: 0;
+  padding: 4px 22px 4px 7px;
+  border-radius: 8px;
+  border: 1px solid var(--cp-border);
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+  box-shadow: none;
+}
+
+#composer #teamBuilder .teamPicker:hover {
+  border-color: var(--cp-border-strong);
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+}
+
+#composer #teamBuilder .teamPicker select {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--fg);
+  background: transparent;
+  border: 0;
+}
+
+#composer #teamBuilder #leadIcon,
+#composer #teamBuilder #reviewerIcon {
+  width: 15px;
+  height: 15px;
+}
+
+#composer #teamBuilder #leadIcon svg,
+#composer #teamBuilder #reviewerIcon svg {
+  width: 15px;
+  height: 15px;
+}
+
+#composer #teamBuilder .teamRelation {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 0;
+  max-width: none;
+  padding: 0 1px;
+  color: var(--cp-muted);
+}
+
+#composer #teamBuilder .teamRelationTrack {
+  display: none;
+}
+
+#composer #teamBuilder .teamRelationBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--cp-muted);
+  font-size: 0;
+}
+
+#composer #teamBuilder .teamRelationBadge span {
+  display: none;
+}
+
+#composer #teamBuilder .teamRelationBadge svg {
+  width: 13px;
+  height: 13px;
+  opacity: 0.7;
+  /* Roles stay side by side in this layout until the container is very narrow. */
+  transform: none;
+}
+
+#composer #teamBuilder .teamRoleMeta {
+  display: block;
+  min-height: 0;
+  font-size: 10px;
+  color: var(--cp-muted);
+}
+
+#composer #teamBuilder .teamRoleIssue {
+  flex-basis: 100%;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--team-error, #ff9eab);
+}
+
+/* Keep normal summaries for assistive technology only. Warnings and errors
+   stay visible in single/team mode; parallel validation lives in one place. */
+#composer #teamBuilder:not(.is-parallel) .teamSummary:not(.is-warn):not(.is-error) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+#composer #teamBuilder:not(.is-parallel) .teamSummary.is-warn,
+#composer #teamBuilder:not(.is-parallel) .teamSummary.is-error {
+  flex: 1 1 100%;
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+/* Parallel validation is rendered once in #parallelIssue. */
+#composer #teamBuilder.is-parallel:not(.is-locked) .teamSummary,
+#composer #teamBuilder.is-parallel:not(.is-locked) .teamSummary.is-warn,
+#composer #teamBuilder.is-parallel:not(.is-locked) .teamSummary.is-error {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  flex: none;
+  border: 0;
+}
+
+/* ---------- Parallel modes: mode row + lead on the right ---------- */
+
+#composer #teamBuilder.is-parallel .teamMain {
+  align-items: center;
+  gap: 8px 10px;
+}
+
+#composer #teamBuilder.is-parallel .teamRoles {
+  flex: 1 1 auto;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+#composer #teamBuilder.is-parallel .teamRoleLead {
+  flex: 0 1 auto;
+  max-width: 280px;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+
+#composer #teamBuilder.is-parallel .teamRoleLead .teamRoleLabel {
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--cp-muted);
+}
+
+#composer #teamBuilder.is-parallel .teamRoleLead .teamRoleStep {
+  display: none;
+}
+
+#composer #teamBuilder.is-parallel .teamRoleLead .teamPicker {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 150px;
+  max-width: 230px;
+  padding: 4px 22px 4px 7px;
+  border-radius: 8px;
+}
+
+#composer #teamBuilder.is-parallel .teamRoleLead .teamPicker select {
+  font-size: 12.5px;
+}
+
+#composer #teamBuilder.is-parallel .teamRoleLead .teamRoleMeta {
+  display: none;
+}
+
+/* The pipeline description duplicates the hero summary; keep it available to
+   assistive technology without adding another visual line. */
+#composer .parallelPipeline {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  border: 0;
+  white-space: nowrap;
+}
+
+/* ---------- Parallel panel: one inset surface for all configuration ---------- */
+
+#composer .parallelBuilder {
+  flex: 1 1 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--cp-accent) 16%, var(--cp-border));
+  background: var(--cp-panel);
+  box-shadow: none;
+  animation: none;
+}
+
+#composer .parallelWorkersHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#composer .parallelWorkersLabel {
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--fg);
+}
+
+#composer .parallelCount {
+  flex: none;
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--cp-border);
+  background: transparent;
+  color: var(--cp-muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+#composer .parallelCount.is-ready {
+  border-color: color-mix(in srgb, var(--cp-accent) 44%, transparent);
+  background: var(--cp-accent-soft);
+  color: var(--cp-accent-text);
+}
+
+/* Worker chips read as selectable cards with an explicit checkbox mark. */
+#composer .parallelWorkers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+#composer #teamBuilder .parallelChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 6px 9px 6px 7px;
+  border-radius: 10px;
+  border: 1px solid var(--cp-border);
+  background: color-mix(in srgb, var(--fg) 3%, transparent);
+  color: var(--fg);
+  text-align: left;
+  justify-content: flex-start;
+  cursor: pointer;
+  box-shadow: none;
+  transform: none;
+  transition:
+    border-color 0.18s,
+    background 0.18s;
+}
+
+#composer #teamBuilder .parallelChip:hover:not(:disabled) {
+  border-color: var(--cp-accent-line);
+  background: color-mix(in srgb, var(--cp-accent) 8%, transparent);
+  transform: none;
+}
+
+#composer #teamBuilder .parallelChip:active:not(:disabled) {
+  transform: none;
+}
+
+#composer #teamBuilder .parallelChip[aria-pressed='true'] {
+  border-color: var(--cp-accent-line);
+  background: var(--cp-accent-soft);
+  box-shadow: none;
+}
+
+#composer #teamBuilder .parallelChip:focus-visible {
+  outline: 2px solid var(--cp-accent);
+  outline-offset: 2px;
+}
+
+#composer #teamBuilder .parallelChip:disabled {
+  opacity: 0.48;
+  cursor: default;
+  transform: none;
+}
+
+#composer #teamBuilder .parallelChip.has-issue {
+  border-color: color-mix(in srgb, var(--team-error, #ff9eab) 46%, transparent);
+}
+
+#composer #teamBuilder .parallelChipIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+}
+
+#composer #teamBuilder .parallelChipText {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+#composer #teamBuilder .parallelChipName {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#composer #teamBuilder .parallelChipMeta {
+  display: block;
+  margin: 0;
+  max-width: 210px;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--cp-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#composer #teamBuilder .parallelChipCheck {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-left: 2px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--fg) 26%, transparent);
+  color: transparent;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  background: transparent;
+}
+
+#composer #teamBuilder .parallelChip[aria-pressed='true'] .parallelChipCheck {
+  border-color: transparent;
+  background: var(--cp-accent);
+  color: #08131f;
+}
+
+#composer .parallelEmpty {
+  padding: 0;
+  font-size: 12px;
+  color: var(--cp-muted);
+}
+
+/* One inline validation line, no filled alert box repeated elsewhere. */
+#composer .parallelIssue {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--team-error, #ff9eab);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#composer .parallelIssue::before {
+  content: '!';
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  margin-top: 1px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+/* A missing worker count is a requirement while assembling the team, not a
+   failure. Keep it calm until the user tries to start without enough. */
+#composer .parallelIssue.is-hint {
+  color: #f0c57c;
+}
+
+/* ---------- Parallel coding extras: budget, scope, access, destinations ---------- */
+
+#composer .parallelBudget {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 7px 0 0;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, var(--fg) 7%, transparent);
+  border-radius: 0;
+  background: none;
+}
+
+#composer .parallelBudgetDetails {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+#composer .parallelBudgetHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 2px 8px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+#composer .parallelBudgetHead strong {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--cp-muted);
+}
+
+#composer .parallelBudgetSummary {
+  margin-left: auto;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--cp-muted);
+}
+
+#composer .parallelBudgetSummary.has-limits,
+#composer .parallelBudgetSummary.is-invalid {
+  color: var(--cp-accent-text);
+}
+
+#composer .parallelBudgetHead::after {
+  content: '▾';
+  flex: none;
+  font-size: 10px;
+  color: var(--cp-muted);
+  opacity: 0.7;
+}
+
+#composer .parallelBudgetDetails[open] .parallelBudgetHead::after {
+  transform: rotate(180deg);
+}
+
+#composer .parallelBudgetNotes {
+  gap: 3px;
+  padding: 5px 0 0;
+}
+
+#composer .parallelBudgetNote {
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--cp-muted);
+}
+
+#composer .parallelBudgetFields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+#composer .parallelBudgetField {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--cp-muted);
+}
+
+#composer .parallelBudgetField input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--cp-border);
+  background: color-mix(in srgb, #0a0e18 50%, transparent);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+#composer .parallelBudgetField input::placeholder {
+  color: var(--cp-muted);
+  opacity: 0.7;
+}
+
+#composer .parallelBudgetField input:focus-visible {
+  outline: 2px solid var(--cp-accent);
+  outline-offset: 1px;
+  border-color: var(--cp-accent-line);
+}
+
+#composer .parallelBudgetField input[aria-invalid='true'] {
+  border-color: color-mix(in srgb, var(--team-error, #ff9eab) 65%, transparent);
+}
+
+#composer .parallelBudgetField input:disabled {
+  opacity: 0.55;
+}
+
+/* Quiet disclosure lines for scope and access notes. */
+#composer .parallelScopeNotice,
+#composer .parallelDisclosure {
+  display: block;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--cp-muted);
+  font-size: 11px;
+  line-height: 1.45;
+  max-height: none;
+  overflow: visible;
+}
+
+#composer .parallelScopeNotice > summary,
+#composer .parallelDisclosure > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  list-style: none;
+  cursor: pointer;
+  color: color-mix(in srgb, var(--fg) 70%, var(--cp-muted));
+  font-size: 11px;
+  font-weight: 500;
+}
+
+#composer .parallelScopeNotice > summary::-webkit-details-marker,
+#composer .parallelDisclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+#composer .parallelScopeNotice > summary::before {
+  content: '▸';
+  flex: none;
+  font-size: 9px;
+  color: var(--cp-muted);
+  transition: transform 0.15s;
+}
+
+#composer .parallelScopeNotice[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+#composer .parallelDisclosure > summary::after {
+  content: '▸';
+  flex: none;
+  margin-left: 1px;
+  font-size: 9px;
+  color: var(--cp-muted);
+  opacity: 0.75;
+  transition: transform 0.15s;
+}
+
+#composer .parallelDisclosure[open] > summary::after {
+  transform: rotate(90deg);
+}
+
+#composer .parallelScopeNotice > span,
+#composer .parallelDisclosure > span:not([hidden]) {
+  display: block;
+  margin-top: 4px;
+}
+
+#composer .parallelScopeNotice strong {
+  display: inline;
+  font-size: 11px;
+  font-weight: 500;
+  color: inherit;
+}
+
+#composer .parallelDisclosureMark {
+  display: inline-flex;
+  flex: none;
+  color: color-mix(in srgb, var(--cp-accent) 80%, var(--fg));
+}
+
+#composer .parallelDisclosureMark svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* API destinations are important but should read like a footnote. */
+#composer .parallelNotice {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: none;
+  overflow: visible;
+  padding: 7px 0 0;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, var(--fg) 7%, transparent);
+  border-radius: 0;
+  background: none;
+}
+
+#composer .parallelNoticeHead {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+#composer .parallelNoticeHead strong {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--cp-muted);
+}
+
+#composer .parallelDest {
+  gap: 4px 6px;
+  padding-top: 2px;
+  border-top: 0;
+}
+
+#composer .parallelDestRole {
+  padding: 0 5px;
+  font-size: 9px;
+}
+
+#composer .parallelDestText strong {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+#composer .parallelDestMeta {
+  font-size: 10px;
+  color: var(--cp-muted);
+}
+
+/* ---------- Running / locked states keep the same structure, just quieter ---------- */
+
+#composer #teamBuilder.is-locked .teamPicker {
+  padding: 3px 20px 3px 6px;
+}
+
+#composer #teamBuilder.is-locked .teamPicker select {
+  font-size: 12px;
+}
+
+#composer #teamBuilder.is-parallel.is-locked .parallelBuilder {
+  gap: 6px;
+  padding: 8px 10px;
+}
+
+#composer #teamBuilder.is-parallel.is-locked .parallelBudget {
+  padding-top: 6px;
+}
+
+/* ---------- Active chat: same hierarchy in a shorter card ---------- */
+
+.active #composer {
+  padding: 11px 12px 9px;
+  border-radius: 15px;
+  background:
+    linear-gradient(116deg, #151b29, #121722) padding-box,
+    linear-gradient(110deg, #3c4d72, #2a3146 55%, #463f62) border-box;
+  box-shadow: 0 8px 30px #0003;
+}
+
+.active #composer textarea#task {
+  height: auto;
+  min-height: 40px;
+  margin-bottom: 6px;
+  padding: 2px 4px;
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+.active #composer #route {
+  padding: 6px 0 4px;
+}
+
+.active #composer #teamBuilder {
+  padding-top: 7px;
+}
+
+.active #composer .parallelBuilder {
+  gap: 6px;
+  padding: 9px 10px;
+}
+
+/* ---------- Narrow composer widths ---------- */
+
+@media (max-width: 560px) {
+  #hero {
+    --mascot-size: clamp(84px, 22vw, 104px);
+    padding-right: calc(var(--mascot-size) + 14px);
+  }
+
+  #hero #heroMascot .mascotBubble {
+    top: 0;
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+}
+
+@container composer (max-width: 640px) {
+  #composer #teamBuilder .teamModeOption {
+    padding: 4px 9px;
+    font-size: 11.5px;
+  }
+
+  #composer #teamBuilder.is-parallel .teamRoleLead .teamPicker {
+    min-width: 120px;
+  }
+}
+
+@container composer (max-width: 520px) {
+  #composer #teamBuilder {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #composer #teamBuilder .teamActions {
+    justify-self: end;
+  }
+
+  #composer #teamBuilder .teamModeSwitch {
+    flex-wrap: wrap;
+  }
+
+  #composer #teamBuilder .teamRoles {
+    flex-basis: 100%;
+  }
+
+  #composer #teamBuilder .teamRole {
+    max-width: none;
+  }
+
+  #composer #teamBuilder.is-parallel .teamRoles {
+    justify-content: flex-start;
+  }
+
+  #composer #teamBuilder.is-parallel .teamRoleLead {
+    max-width: none;
+  }
+
+  #composer #teamBuilder.is-parallel .teamRoleLead .teamPicker {
+    flex: 1 1 auto;
+    max-width: none;
+  }
+
+  #composer #teamBuilder .parallelChip {
+    flex: 1 1 calc(50% - 3px);
+  }
+
+  #composer #teamBuilder .parallelChipMeta {
+    max-width: 120px;
+  }
+
+  #composer .parallelBudgetFields {
+    grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  }
+}
+
+@container composer (max-width: 380px) {
+  #composer #teamBuilder .parallelChip {
+    flex-basis: 100%;
+  }
+
+  #composer #teamBuilder .teamRole,
+  #composer #teamBuilder .teamRoleLabel {
+    flex-basis: 100%;
+    max-width: none;
+  }
+
+  #composer #teamBuilder .teamRole {
+    flex-wrap: wrap;
+  }
+
+  #composer #teamBuilder .teamPicker {
+    flex: 1 1 100%;
+  }
+}
+
+@media (max-height: 720px) {
+  #hero {
+    --hero-gap: 12px;
+    margin-bottom: var(--hero-gap);
+  }
+
+  #stage:has(#composer) #dock,
+  #stage:has(#composer.parallel-active) #dock {
+    padding-bottom: 16px;
+  }
+}
