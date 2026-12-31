@@ -180,12 +180,105 @@ fn record_contributor(contributors: &mut BTreeMap<String, Vec<String>>, path: &s
     }
 }
 
+/// Run one lead file-selection call for project-scope planning.
+async fn run_lead_selection(
+    index: &discover::Index,
+    hub: &HubConfig,
+    task: &str,
+    lead: &Profile,
+    lead_select_turn: usize,
+    parent_budget: Option<crate::runtime::budget::Budget>,
+    sink: &EventSink,
+) -> Result<(Vec<ApprovedFile>, String)> {
+    emit_turn_started(sink, lead_select_turn, &lead.id);
+    let started = Instant::now();
+    let goal = prompts::selection_goal(task, None);
+    let (selected, context, (searches, hits, opened)) = select_project_files(
+        index,
+        hub,
+        lead,
+        &goal,
+        lead_select_turn,
+        parent_budget,
+        sink,
+    )
+    .await
+    .map_err(|err| err.context(format!("Lead '{}' file selection failed", lead.id)))?;
+    let duration = started.elapsed();
+    let paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
+    let trace = prompts::selection_trace_summary_with_counts(
+        &format!("Lead {}", lead.id),
+        &paths,
+        searches,
+        hits,
+        opened,
+    );
+    emit_turn_finished(sink, lead_select_turn, &lead.id, &trace, duration);
+    Ok((selected, context))
+}
+
+/// Run only the lead exploration and planning phase for plan review.
+///
+/// The caller provides a disposable snapshot of the project HEAD in
+/// `hub.workspace`. No worker is invoked, no worker worktree is created and no
+/// test baseline is acquired. Returns the validated assignments.
+pub(crate) async fn prepare_plan(
+    hub: &HubConfig,
+    task: &str,
+    lead: &Profile,
+    workers: &[Profile],
+    sink: EventSink,
+) -> Result<Vec<Assignment>> {
+    let sink = super::serialize_sink(sink);
+    if !hub.project_scope {
+        bail!("review_plan requires project_scope parallel coding");
+    }
+    validate_coding_inputs(hub, task, lead, workers, &[])?;
+    let task = task.trim();
+    let index = discover::Index::build(&hub.workspace, task)
+        .context("Cannot build the project file index")?;
+    let parent_budget = crate::runtime::budget::current();
+    let lead_select_turn = 1;
+    let plan_turn = 2;
+    let (selected_files, lead_context) = run_lead_selection(
+        &index,
+        hub,
+        task,
+        lead,
+        lead_select_turn,
+        parent_budget.clone(),
+        &sink,
+    )
+    .await?;
+    let planner_prompt = prompts::project_review_planner_prompt(
+        lead,
+        workers,
+        task,
+        &selected_files,
+        &lead_context,
+        index.manifest(),
+    );
+    run_plan_prompt(
+        hub,
+        lead,
+        workers,
+        task,
+        planner_prompt,
+        plan_turn,
+        parent_budget,
+        &sink,
+        true,
+    )
+    .await
+}
+
 /// Run one parallel coding turn against the candidate workspace in `hub`.
 ///
 /// `files` are the digest-pinned approved files for every participant (CLI and
-/// API). Returns the lead's plain-text change summary together with merged
-/// path attribution without emitting `Finished`; delivery handles verification
-/// and completion.
+/// API). When `approved` is supplied the lead selections and planning call are
+/// skipped and those validated assignments drive the workers instead. Returns
+/// the lead's plain-text change summary together with merged path attribution
+/// without emitting `Finished`; delivery handles verification and completion.
 pub(crate) async fn implement(
     hub: &HubConfig,
     task: &str,
@@ -193,6 +286,7 @@ pub(crate) async fn implement(
     workers: &[Profile],
     files: &[ApprovedFile],
     sink: EventSink,
+    approved: Option<&[Assignment]>,
 ) -> Result<ImplementOutcome> {
     // Spawned workers emit through the same serialized sink as the lead.
     let sink = super::serialize_sink(sink);
@@ -200,6 +294,17 @@ pub(crate) async fn implement(
     let task = task.trim();
     let project_scope = hub.project_scope;
     let candidate = hub.workspace.clone();
+    // Approved plans are only produced for project-scope parallel coding and
+    // are validated against the current stored worker order before dispatch.
+    let approved_plan = match approved {
+        Some(plan) => {
+            if !project_scope {
+                bail!("Approved plan execution requires project_scope parallel coding");
+            }
+            Some(planner::validate_assignments(plan, workers).map_err(anyhow::Error::msg)?)
+        }
+        None => None,
+    };
     // Build the filtered safe manifest once for the whole run.
     let project_index_base = if project_scope {
         Some(
@@ -222,86 +327,87 @@ pub(crate) async fn implement(
         .collect();
 
     // Project mode adds one selection call for the lead and one before each
-    // worker edit, so every actual call gets its own unique turn.
+    // worker edit, so every actual call gets its own unique turn. Approved
+    // plans skip the lead calls, so worker turns start at one.
+    let skip_lead = approved_plan.is_some();
     let lead_select_turn = 1;
     let plan_turn = if project_scope { 2 } else { 1 };
-    let worker_select_turn = |index: usize| (plan_turn + 1) + index * 2;
+    let worker_select_turn = |index: usize| {
+        if skip_lead {
+            1 + index * 2
+        } else {
+            (plan_turn + 1) + index * 2
+        }
+    };
     let worker_edit_turn = |index: usize| {
         if project_scope {
             worker_select_turn(index) + 1
+        } else if skip_lead {
+            index + 1
         } else {
             index + 2
         }
     };
-    let mut next_turn = if project_scope {
+    let mut next_turn = if skip_lead {
+        if project_scope {
+            1 + workers.len() * 2
+        } else {
+            workers.len() + 1
+        }
+    } else if project_scope {
         (plan_turn + 1) + workers.len() * 2
     } else {
         workers.len() + 2
     };
 
-    // Project mode: the lead independently selects the files it wants to read
-    // from the filtered manifest before planning. This extra call is metered
-    // and budgeted like any other agent call.
-    let (selected_files, lead_context): (Vec<ApprovedFile>, String) =
-        if let Some(index) = project_index_base.as_ref() {
-            emit_turn_started(&sink, lead_select_turn, &lead.id);
-            let started = Instant::now();
-            let goal = prompts::selection_goal(task, None);
-            let (selected, context, (searches, hits, opened)) = select_project_files(
-                index,
-                hub,
+    // Phase 1: approved plans reuse the stored assignments without any extra
+    // lead call. Direct mode keeps the original lead selection and planning.
+    let plan: Vec<Assignment> = if let Some(approved_plan) = approved_plan {
+        approved_plan
+    } else {
+        let (selected_files, lead_context): (Vec<ApprovedFile>, String) =
+            if let Some(index) = project_index_base.as_ref() {
+                run_lead_selection(
+                    index,
+                    hub,
+                    task,
+                    lead,
+                    lead_select_turn,
+                    parent_budget.clone(),
+                    &sink,
+                )
+                .await?
+            } else {
+                (files.to_vec(), String::new())
+            };
+        let planner_prompt = if project_scope {
+            prompts::project_planner_prompt(
                 lead,
-                &goal,
-                lead_select_turn,
-                parent_budget.clone(),
-                &sink,
+                workers,
+                task,
+                &selected_files,
+                &lead_context,
+                project_index_base
+                    .as_ref()
+                    .map(discover::Index::manifest)
+                    .unwrap_or(""),
             )
-            .await
-            .map_err(|err| err.context(format!("Lead '{}' file selection failed", lead.id)))?;
-            let duration = started.elapsed();
-            let paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
-            let trace = prompts::selection_trace_summary_with_counts(
-                &format!("Lead {}", lead.id),
-                &paths,
-                searches,
-                hits,
-                opened,
-            );
-            emit_turn_finished(&sink, lead_select_turn, &lead.id, &trace, duration);
-            (selected, context)
         } else {
-            (files.to_vec(), String::new())
+            prompts::planner_prompt(lead, workers, task, files)
         };
-
-    // Phase 1: the lead plans one task per worker from the exact selected
-    // files, its bounded exploration observations (if any) and, in project
-    // scope, the filtered manifest.
-    let planner_prompt = if project_scope {
-        prompts::project_planner_prompt(
+        run_plan_prompt(
+            hub,
             lead,
             workers,
             task,
-            &selected_files,
-            &lead_context,
-            project_index_base
-                .as_ref()
-                .map(discover::Index::manifest)
-                .unwrap_or(""),
+            planner_prompt,
+            plan_turn,
+            parent_budget.clone(),
+            &sink,
+            false,
         )
-    } else {
-        prompts::planner_prompt(lead, workers, task, files)
+        .await?
     };
-    let plan = run_plan_prompt(
-        hub,
-        lead,
-        workers,
-        task,
-        planner_prompt,
-        plan_turn,
-        parent_budget.clone(),
-        &sink,
-    )
-    .await?;
 
     // Queue every worker in deterministic request order before spawning.
     for (index, (worker, assignment)) in workers.iter().zip(plan.iter()).enumerate() {
@@ -330,6 +436,7 @@ pub(crate) async fn implement(
         let select_turn = worker_select_turn(index);
         let label = labels[index].clone();
         let subtask = assignment.task.clone();
+        let acceptance = assignment.acceptance.clone();
         let event_task = worker_meta[index].task.clone();
         let task_text = task.to_string();
         let project_index = project_index_base.clone();
@@ -359,6 +466,7 @@ pub(crate) async fn implement(
                         &project_index,
                         &task_text,
                         &subtask,
+                        acceptance.as_deref(),
                         &label,
                         select_turn,
                         edit_turn,
@@ -366,8 +474,14 @@ pub(crate) async fn implement(
                     )
                     .await
                 } else {
-                    let worker_prompt =
-                        prompts::worker_prompt(&worker, &task_text, &subtask, &label, &files);
+                    let worker_prompt = prompts::worker_prompt_with_acceptance(
+                        &worker,
+                        &task_text,
+                        &subtask,
+                        acceptance.as_deref(),
+                        &label,
+                        &files,
+                    );
                     emit_turn_started(&sink, edit_turn, &id);
                     match run_worker(&hub, &candidate, &worker, worker_prompt, &files).await {
                         Ok((contents, changed, duration)) => {
@@ -802,6 +916,7 @@ async fn run_plan_prompt(
     turn: usize,
     budget: Option<crate::runtime::budget::Budget>,
     sink: &EventSink,
+    review: bool,
 ) -> Result<Vec<Assignment>> {
     emit_parallel(sink, PHASE_PLAN, STATE_QUEUED, lead, task, turn);
     emit_parallel(sink, PHASE_PLAN, STATE_RUNNING, lead, task, turn);
@@ -833,7 +948,11 @@ async fn run_plan_prompt(
                         crate::runtime::budget::can_start_call()
                             .map_err(PlanPromptFailure::Call)?;
                         retried = true;
-                        attempt_prompt = prompts::project_planner_retry_prompt(&planner_prompt);
+                        attempt_prompt = if review {
+                            prompts::project_review_planner_retry_prompt(&planner_prompt)
+                        } else {
+                            prompts::project_planner_retry_prompt(&planner_prompt)
+                        };
                     }
                 }
             }
@@ -909,6 +1028,7 @@ async fn run_project_worker(
     index: &discover::Index,
     task: &str,
     subtask: &str,
+    acceptance: Option<&str>,
     label: &str,
     select_turn: usize,
     edit_turn: usize,
@@ -917,7 +1037,7 @@ async fn run_project_worker(
     let id = worker.id.clone();
     emit_turn_started(sink, select_turn, &id);
     let select_started = Instant::now();
-    let goal = prompts::selection_goal(task, Some(subtask));
+    let goal = prompts::selection_goal_with_acceptance(task, Some(subtask), acceptance);
     let (selected, context, (searches, hits, opened)) =
         select_project_files(index, hub, worker, &goal, select_turn, None, sink)
             .await
@@ -935,7 +1055,9 @@ async fn run_project_worker(
 
     let tree = Tree::create(candidate, &selected)
         .with_context(|| format!("Cannot create worktree for worker '{}'", worker.id))?;
-    let prompt = prompts::project_worker_prompt(worker, task, subtask, label, &selected, &context);
+    let prompt = prompts::project_worker_prompt_with_acceptance(
+        worker, task, subtask, acceptance, label, &selected, &context,
+    );
     emit_turn_started(sink, edit_turn, &id);
     // Both the initial call and an eligible retry belong to the same edit turn,
     // so the turn is started once and its elapsed time covers every attempt.

@@ -1,5 +1,6 @@
 //! Verified delivery: an agent response alone never completes a checked task.
 pub mod api_patch;
+pub(crate) mod attribution;
 mod baseline;
 pub mod context;
 pub mod diagnose;
@@ -236,6 +237,9 @@ struct Run<'a> {
 pub(crate) struct ParallelCoding {
     pub lead: Profile,
     pub workers: Vec<Profile>,
+    /// Reviewed assignments approved by the user; when present the lead
+    /// selection and planning calls are skipped.
+    pub approved_assignments: Option<Vec<crate::parallel::Assignment>>,
 }
 
 /// Validate a parallel coding delivery before any paid model call.
@@ -281,6 +285,28 @@ fn validate_parallel_coding(
         bail!("Parallel coding requires at least one approved file");
     }
     Ok(())
+}
+
+/// Persist the bounded file-to-contributor map for the current project session.
+///
+/// Attribution is review metadata only: a failed write is logged and never
+/// changes the delivery outcome. Session-less runs keep their prior behavior.
+fn persist_parallel_attribution(
+    hub: &HubConfig,
+    session_id: Option<&str>,
+    attribution: &crate::parallel::coding::ProjectAttribution,
+) {
+    let Some(session_id) = session_id else {
+        return;
+    };
+    if let Err(error) = attribution::persist(
+        &hub.data_dir,
+        session_id,
+        &attribution.paths,
+        &attribution.contributors,
+    ) {
+        eprintln!("navo: could not persist parallel coding attribution: {error:#}");
+    }
 }
 
 /// Raw provider output plus metadata for one model turn.
@@ -602,6 +628,7 @@ pub(crate) async fn deliver_parallel_coding(
     expected: Option<&str>,
     lead: Profile,
     workers: Vec<Profile>,
+    approved_assignments: Option<Vec<crate::parallel::Assignment>>,
 ) -> Result<()> {
     deliver_with_prompt(
         hub,
@@ -609,7 +636,11 @@ pub(crate) async fn deliver_parallel_coding(
         FirstPrompt {
             prompt: None,
             phase: "implement",
-            coding: Some(ParallelCoding { lead, workers }),
+            coding: Some(ParallelCoding {
+                lead,
+                workers,
+                approved_assignments,
+            }),
         },
         plan,
         sink,
@@ -718,6 +749,13 @@ async fn execute(
 ) -> Result<()> {
     validate_parallel_coding(run.hub, plan, run.coding.as_ref())?;
     let coding = run.coding.take();
+    // Project-scope parallel coding installs the recovery scope around the
+    // whole delivery, exposing the owning session id for attribution storage.
+    let attribution_session = if coding.is_some() {
+        crate::app::current_recovery_scope().map(|scope| scope.session_id)
+    } else {
+        None
+    };
     let lead = run.hub.lead_agent.clone();
     let exe = executable(plan.suite.command().0)?;
     run.stage("snapshot", None)?;
@@ -835,9 +873,15 @@ async fn execute(
                     &coding.workers,
                     &files,
                     sink,
+                    coding.approved_assignments.as_deref(),
                 )
                 .await?;
                 run.note(&format!("## Parallel coding\n\n{}", outcome.summary))?;
+                persist_parallel_attribution(
+                    run.hub,
+                    attribution_session.as_deref(),
+                    &outcome.attribution,
+                );
                 parallel_attribution = Some(outcome.attribution);
                 outcome.summary
             } else {
@@ -864,6 +908,9 @@ async fn execute(
                     run.sink.clone(),
                 )
                 .await?;
+                // Repairs record their own contributors in the shared map, so
+                // refresh the persisted session attribution after every round.
+                persist_parallel_attribution(run.hub, attribution_session.as_deref(), attribution);
                 let edited = if outcome.edited_paths.is_empty() {
                     "none".to_string()
                 } else {
@@ -1288,6 +1335,41 @@ mod tests {
         assert_ne!(first, workspace_fingerprint(dir.path()).unwrap());
     }
 
+    #[test]
+    fn parallel_attribution_persists_only_final_paths_for_session() {
+        let data = tempfile::tempdir().unwrap();
+        let mut hub = HubConfig::new(data.path());
+        hub.data_dir = data.path().to_path_buf();
+        let attribution = crate::parallel::coding::ProjectAttribution {
+            paths: vec!["shipping.js".to_string()],
+            contributors: [
+                ("shipping.js".to_string(), vec!["w1".to_string()]),
+                ("dropped.js".to_string(), vec!["w2".to_string()]),
+            ]
+            .into_iter()
+            .collect(),
+            next_turn: 0,
+        };
+        persist_parallel_attribution(&hub, Some("session-1"), &attribution);
+        let loaded = attribution::load(
+            data.path(),
+            "session-1",
+            &["shipping.js".to_string(), "dropped.js".to_string()],
+        )
+        .unwrap();
+        assert_eq!(loaded.len(), 1, "{loaded:?}");
+        assert_eq!(loaded.get("shipping.js"), Some(&vec!["w1".to_string()]));
+        assert!(!loaded.contains_key("dropped.js"));
+
+        // Runs without a session context keep the previous behavior.
+        persist_parallel_attribution(&hub, None, &attribution);
+        let entries: Vec<String> = std::fs::read_dir(data.path().join("attributions"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["session-1.json".to_string()]);
+    }
+
     #[tokio::test]
     async fn repeated_unchanged_failure_stops_without_extra_attempt() {
         let Ok(node) = executable("node") else {
@@ -1561,10 +1643,12 @@ mod tests {
         let cli_coding = |lead_edits: bool, worker_edits: bool| ParallelCoding {
             lead: coding_profile("lead", lead_edits),
             workers: vec![coding_profile("worker", worker_edits)],
+            approved_assignments: None,
         };
         let api_coding = |lead_edits: bool, worker_edits: bool| ParallelCoding {
             lead: coding_api_profile("lead", lead_edits),
             workers: vec![coding_api_profile("worker", worker_edits)],
+            approved_assignments: None,
         };
         let error =
             validate_parallel_coding(&hub, plan, Some(&cli_coding(true, true))).unwrap_err();
@@ -1580,6 +1664,7 @@ mod tests {
         let mixed = ParallelCoding {
             lead: coding_profile("lead", false),
             workers: vec![coding_api_profile("worker", true)],
+            approved_assignments: None,
         };
         assert!(validate_parallel_coding(&hub, plan, Some(&mixed)).is_ok());
         let error =
@@ -1637,6 +1722,7 @@ mod tests {
         let coding = ParallelCoding {
             lead: coding_profile("lead", false),
             workers: vec![coding_profile("worker", false)],
+            approved_assignments: None,
         };
         assert!(validate_parallel_coding(&hub, plan, Some(&coding)).is_ok());
 
@@ -1653,6 +1739,7 @@ mod tests {
         let read_only = ParallelCoding {
             lead: coding_api_profile("lead", true),
             workers: vec![coding_api_profile("worker", false)],
+            approved_assignments: None,
         };
         let error = validate_parallel_coding(&hub, plan, Some(&read_only)).unwrap_err();
         assert!(error.to_string().contains("edits"), "{error:#}");
@@ -1681,6 +1768,7 @@ mod tests {
             None,
             lead,
             vec![worker],
+            None,
         )
         .await
         .expect_err("read-only API lead must fail before any model call");

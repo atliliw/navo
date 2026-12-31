@@ -50,7 +50,13 @@ Click **Add project folder** beside **Projects**. The Windows picker opens near 
 - Each folder shows five conversations initially. Use **Show more**, search, pin, archive, or restore to organize them. Each conversation appears once. **Recents** keeps conversations from folders outside the project list accessible. Opening a conversation restores its project.
 - The overview, board, activity, file browser, and delivery history follow the current project. All projects share profiles, workflows, and the desktop task queue.
 - Removing a folder from the sidebar preserves local files and history. Add it again before continuing work there. The startup workspace stays registered.
-- Folder selection, pins, archives, and collapsed sections are browser preferences. Drafts stay in the current page and are separate for each project or conversation.
+- Folder selection, pins, archives, and collapsed sections are browser preferences. Unsent drafts are separate for each project or conversation and persist in the current browser profile when local saving is on. See [Local drafts](#local-drafts).
+
+### Local drafts
+
+Navo saves unsent composer drafts in IndexedDB in this browser profile by default, so they survive refresh, tab close and local service restart. Use **Save drafts on this device**, **Clear local drafts** (removes all saved browser drafts), and **Saved drafts** in the composer's draft panel. A draft keeps the exact message text, cursor selection and scroll position, plus the selected mode, team, runner, repair and budget options; restoring never sends or reads project files. If multiple versions exist or the editor already contains different text, choose which version to restore. Saved team and tool choices are revalidated; missing agents, tools or references are flagged, and references must be selected again. Approved files, handoff snapshots, reference bodies, connection keys and execution authorization are not stored. A failed or unconfirmed send keeps the draft; a confirmed send removes only the submitted version and keeps text typed while waiting.
+
+Local saving is tied to this browser profile, the workbench origin (scheme, host and port) and the local Navo data directory. Turning it off keeps new drafts in memory only. Private or restricted windows, another browser profile or port, clearing site data, changing the data directory, or exiting before a pending write completes can prevent or lose saved drafts. Saved drafts can include sensitive message text; protect access to the browser profile.
 
 ## Manage agents and workflows
 
@@ -98,7 +104,15 @@ Navo temporarily stores the task, selected profiles, budget, pending requests an
 
 **Repair a failed check.** For automatic project selection, choose a repair limit from 0 to 3 before sending. The default is 0. When a check fails, Navo uses the diagnostic and the merged patch history to identify the worker responsible for the affected files. The lead handles ambiguous ownership and failures across modules. A repair edits the current candidate and keeps the other changes. Navo reruns verification against the original baseline. The trace shows each repair attempt and its outcome. Invalid edits, an exhausted budget or a failed final check leave the candidate for review.
 
-Review the combined diff, including new files, and test results before choosing **Apply**. Invalid edits, unresolved conflicts or failed verification block acceptance. Verification runs project code locally, so only use repositories and test commands you trust.
+Review the combined diff, including new files, and test results in **Review changes** before choosing **Apply patch**. Invalid edits, unresolved conflicts, failed verification, a moved base commit, conflicting local changes or an incomplete diff block Apply. Verification runs project code locally, so only use repositories and test commands you trust.
+
+### Reviewed plans (optional)
+
+In **New task → Parallel coding**, turn on **Review plan first** (off by default). **Generate plan** runs only the lead's exploration and planning on a disposable snapshot of the project commit, using the shared budget; workers and their worktrees start only after approval. The **Work plan** card shows each member's task and optional acceptance criteria. Edit **Task** and **Acceptance criteria** only (team membership and order stay fixed), then choose **Save changes** to create a revision, **Reset changes**, **Cancel plan**, or **Start execution**. Tasks cannot be blank, unsaved edits block approval, and a conflict from another window requires **Reload latest plan**.
+
+**Start execution** approves the saved revision once; repeated clicks or tabs reuse that execution. The project lock is acquired at approval, so other tasks can run while a plan waits; if the project is busy, the plan remains awaiting review. Approval rechecks the pinned commit, team and permissions, connection revisions, test baseline and budget; changed prerequisites, an expired deadline or an exhausted budget require a new plan. Planning calls and reported tokens stay counted, and a time limit continues running while the plan waits. The card shows calls used, reported tokens, remaining budget and time left; missing provider usage is shown as unknown, and with a token limit, unverified usage blocks approval. Limits count reported tokens only, and a call in progress can exceed the remaining allowance.
+
+Awaiting-review plans are saved under `plans/` in the local data directory and return after refresh, tab close or a local service restart without calling a model. You can continue editing or approve them if the project commit, team, permissions, connections and baseline still match. If planning was interrupted by a restart, the plan is invalidated; start a new request unless you are resuming a paused API request through recovery. If approval dispatch was in progress when the service stopped, Navo marks the dispatch unknown and does not resubmit it. Approval never applies files: review the isolated candidate's full diff and test results in **Review changes**, then confirm **Apply patch**.
 
 ### Custom API agents
 
@@ -124,7 +138,7 @@ Limits: only existing UTF-8 text files (at most 32 files, 1 MiB each, 2 MiB tota
 
 Use **Hand off** on a completed reply to start a separate draft with another agent. For example, let Claude Code investigate an intermittent failure, then ask Codex or a Custom API agent to write a regression test using that investigation. Review the selected agent, quoted text and verification settings before sending. Creating a draft does not start a model call.
 
-Use **Project memory** in the composer to find previous questions and answers in this project. Expand a result to inspect the excerpt, attach up to three different replies, and remove any unwanted references before sending. After submission, the reference count opens the saved excerpts and links back to the original conversations. Unsent drafts live in the current tab until a reload.
+Use **Project memory** in the composer to find previous questions and answers in this project. Expand a result to inspect the excerpt, attach up to three different replies, and remove any unwanted references before sending. After submission, the reference count opens the saved excerpts and links back to the original conversations. Unsent drafts use the same local browser storage as other composer drafts; see [Local drafts](#local-drafts).
 
 Search uses LangChainRust's `lc_memory::LexicalScorer` locally, with exact phrase matching and adjacent Han character pairs. No embedding service is required. A query ranks the latest 300 completed nonempty replies, including archived conversations. It checks the first 320 characters of each question and the first 24,000 characters of each reply, returning up to 12 results with one excerpt of up to 1,400 characters each. Direct handoff uses the first excerpt. Historical answers may be outdated.
 
@@ -185,9 +199,9 @@ The agent card is at `/.well-known/agent-card.json`. Configure a bearer token wi
 
 ## Storage and trust
 
-The default data directory is `%USERPROFILE%\.agent-hub-desktop`. Override it with `--data-dir`. The service stores projects in `projects.json`, profiles and workflows in `registry.json`, Custom API connection metadata in `connections.json`, and session snapshots in `sessions/<id>.json`. On Windows, API keys are stored separately under `connection-secrets/`, encrypted for the current Windows user with DPAPI; other platforms cannot save connection keys. Each project stores transcripts, mailbox files, and final results under `.agent-hub/runs/<run-id>/`.
+The default data directory is `%USERPROFILE%\.agent-hub-desktop`. Override it with `--data-dir`. The service stores projects in `projects.json`, profiles and workflows in `registry.json`, Custom API connection metadata in `connections.json`, session snapshots in `sessions/<id>.json`, and reviewed plans as versioned JSON files in `plans/<session-id>.json`. Typical plan files contain the task, assignments, team profile snapshots, reference excerpts and budget details. The stable local instance ID is stored in `instance_id`. On Windows, API keys are stored separately under `connection-secrets/`, encrypted for the current Windows user with DPAPI; other platforms cannot save connection keys. Each project stores transcripts, mailbox files, and final results under `.agent-hub/runs/<run-id>/`.
 
-Use trusted projects only. Claude Code and Codex agents can run shell commands and modify files; Custom API agents receive only text and explicitly approved file contents and never receive terminal or arbitrary file access. Verification executes project code on your machine. Settings and logs are plain text, and repair or review prompts may include log excerpts. Keep credentials out of prompts, role instructions, messages, and test output.
+Use trusted projects only. Claude Code and Codex agents can run shell commands and modify files; Custom API agents receive only text and explicitly approved file contents and never receive terminal or arbitrary file access. Verification executes project code on your machine. Settings, logs and reviewed-plan files are plain text, and repair, review or plan prompts may include log or reference excerpts. Browser drafts are stored locally in the browser profile. Keep credentials out of prompts, role instructions, messages, and test output.
 
 ## Development
 

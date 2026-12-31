@@ -5,7 +5,7 @@
 //! live in `crate::workspace`. Session lookups always resolve paths from
 //! server-side state, never from client input.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use axum::extract::{Path as AxumPath, Query, State};
@@ -43,6 +43,13 @@ pub(super) struct ChangeFile {
     pub diff_truncated: bool,
 }
 
+/// Per-path contributor ids for the reviewed candidate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct AttributionView {
+    /// Project-relative final changed path to ordered contributor profile ids.
+    pub contributors: BTreeMap<String, Vec<String>>,
+}
+
 /// Response of `GET /api/sessions/{id}/changes`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ChangesView {
@@ -53,6 +60,9 @@ pub(super) struct ChangesView {
     pub files: Vec<ChangeFile>,
     pub blocked_reasons: Vec<String>,
     pub diff_truncated: bool,
+    /// Optional bounded file attribution, filtered to final actual changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<AttributionView>,
 }
 
 /// Body of apply, undo and discard requests.
@@ -337,7 +347,10 @@ pub(super) async fn changes(
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(map_workspace_error)?;
     match view {
-        Some(changes) => Ok(Json(to_changes_view(changes))),
+        Some(changes) => {
+            let view = to_changes_view(changes);
+            Ok(Json(attach_attribution(view, &state.data_dir, &record.id)))
+        }
         // The isolated session is still queued or preparing its worktree.
         None if matches!(
             record.status,
@@ -359,6 +372,7 @@ pub(super) async fn changes(
                 files: Vec::new(),
                 blocked_reasons: Vec::new(),
                 diff_truncated: false,
+                attribution: None,
             }))
         }
         None => Err(ApiError::not_found("No candidate changes for this session")),
@@ -383,7 +397,24 @@ fn to_changes_view(changes: crate::workspace::WorkspaceChanges) -> ChangesView {
             .collect(),
         blocked_reasons: changes.blocked_reasons,
         diff_truncated: changes.diff_truncated,
+        attribution: None,
     }
+}
+
+/// Attach persisted attribution filtered to the candidate's actual changed
+/// paths so dropped or stale contributor entries never receive credit.
+fn attach_attribution(mut view: ChangesView, data_dir: &Path, session_id: &str) -> ChangesView {
+    let final_paths: Vec<String> = view.files.iter().map(|file| file.path.clone()).collect();
+    match crate::delivery::attribution::load(data_dir, session_id, &final_paths) {
+        Ok(contributors) if !contributors.is_empty() => {
+            view.attribution = Some(AttributionView { contributors });
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("navo: could not load session attribution: {error:#}");
+        }
+    }
+    view
 }
 
 async fn action_permit(state: &DesktopState) -> Result<tokio::sync::SemaphorePermit<'_>, ApiError> {
@@ -424,7 +455,7 @@ pub(super) async fn apply(
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(map_workspace_error)?;
-    finish_changes(&record).await
+    finish_changes(&record, &state.data_dir).await
 }
 
 /// POST /api/sessions/{id}/undo
@@ -449,7 +480,7 @@ pub(super) async fn undo(
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(map_workspace_error)?;
-    finish_changes(&record).await
+    finish_changes(&record, &state.data_dir).await
 }
 
 /// POST /api/sessions/{id}/discard
@@ -467,10 +498,13 @@ pub(super) async fn discard(
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(map_workspace_error)?;
-    finish_changes(&record).await
+    finish_changes(&record, &state.data_dir).await
 }
 
-async fn finish_changes(record: &SessionRecord) -> Result<Json<ChangesView>, ApiError> {
+async fn finish_changes(
+    record: &SessionRecord,
+    data_dir: &Path,
+) -> Result<Json<ChangesView>, ApiError> {
     let project = PathBuf::from(&record.workspace);
     let id = record.id.clone();
     let view = tokio::task::spawn_blocking(move || WorkspaceManager::changes(&project, &id))
@@ -478,7 +512,8 @@ async fn finish_changes(record: &SessionRecord) -> Result<Json<ChangesView>, Api
         .map_err(|error| ApiError::internal(error.to_string()))?
         .map_err(map_workspace_error)?
         .ok_or_else(|| ApiError::not_found("No candidate changes for this session"))?;
-    Ok(Json(to_changes_view(view)))
+    let view = to_changes_view(view);
+    Ok(Json(attach_attribution(view, data_dir, &record.id)))
 }
 
 /// Check isolation availability before accepting an isolated session and
@@ -908,5 +943,80 @@ mod tests {
         let view = to_changes_view(changes);
         assert!(view.diff_truncated);
         assert!(view.files[0].diff_truncated);
+    }
+
+    fn changes_with_files(files: &[&str]) -> crate::workspace::WorkspaceChanges {
+        let files: Vec<serde_json::Value> = files
+            .iter()
+            .map(|path| {
+                json!({
+                    "path": path, "status": "modified", "test": false,
+                    "diff": "preview", "diff_truncated": false
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "status": "review_ready",
+            "base_commit": "abc",
+            "fingerprint": "fp",
+            "diff": "preview",
+            "files": files,
+            "blocked_reasons": [],
+            "candidate_id": "00000000-0000-0000-0000-000000000001",
+            "project": "C:/repo",
+            "execution": "C:/exec",
+            "state": "review_ready",
+            "can_apply": true,
+            "can_undo": false,
+            "can_discard": true,
+            "manual_inspection_required": false,
+            "patch_bytes": 7,
+            "diff_truncated": false
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn changes_view_attribution_filters_to_final_actual_paths() {
+        let data = tempfile::tempdir().unwrap();
+        let session_id = "session-attribution";
+        let final_paths = vec![
+            "shipping.js".to_string(),
+            "cart.js".to_string(),
+            "dropped.js".to_string(),
+        ];
+        let contributors = BTreeMap::from([
+            ("shipping.js".to_string(), vec!["w1".to_string()]),
+            ("cart.js".to_string(), vec!["w2".to_string()]),
+            ("dropped.js".to_string(), vec!["w1".to_string()]),
+        ]);
+        crate::delivery::attribution::persist(data.path(), session_id, &final_paths, &contributors)
+            .unwrap();
+
+        let view = to_changes_view(changes_with_files(&["shipping.js", "cart.js"]));
+        let view = attach_attribution(view, data.path(), session_id);
+        let attribution = view.attribution.expect("attribution must be attached");
+        assert_eq!(attribution.contributors.len(), 2);
+        assert_eq!(
+            attribution.contributors.get("shipping.js"),
+            Some(&vec!["w1".to_string()])
+        );
+        assert_eq!(
+            attribution.contributors.get("cart.js"),
+            Some(&vec!["w2".to_string()])
+        );
+        assert!(!attribution.contributors.contains_key("dropped.js"));
+
+        // A path absent from the final candidate changes gets no credit.
+        let partial = to_changes_view(changes_with_files(&["shipping.js"]));
+        let partial = attach_attribution(partial, data.path(), session_id);
+        let attribution = partial.attribution.expect("attribution must be attached");
+        assert_eq!(attribution.contributors.len(), 1);
+        assert!(attribution.contributors.contains_key("shipping.js"));
+
+        // Sessions without a record keep attribution omitted.
+        let missing = to_changes_view(changes_with_files(&["shipping.js"]));
+        let missing = attach_attribution(missing, data.path(), "session-missing");
+        assert!(missing.attribution.is_none());
     }
 }

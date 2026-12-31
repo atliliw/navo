@@ -19,6 +19,7 @@ use crate::registry::Profile;
 
 pub(crate) mod coding;
 mod planner;
+pub(crate) use planner::{validate_assignments, Assignment};
 mod prompts;
 mod runner;
 #[cfg(test)]

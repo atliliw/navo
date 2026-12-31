@@ -590,6 +590,7 @@ function sessionRequestExtras(options = {}) {
     limits = null,
     resumeCandidate = false,
     newBaseline = false,
+    planReview = undefined,
   } = options;
   const extras = {};
   if (!suite) return extras;
@@ -609,6 +610,19 @@ function sessionRequestExtras(options = {}) {
   } else if (newBaseline) {
     extras.new_baseline = true;
   }
+  // Plan review is opt-in and only applies to automatic project parallel
+  // coding. Ordinary verified tasks and local checks must never send it.
+  const planRoot = typeof globalThis !== 'undefined' ? globalThis : null;
+  const planEnabled =
+    typeof isPlanReviewEnabled === 'function'
+      ? isPlanReviewEnabled() === true
+      : !!(planRoot && typeof planRoot.isPlanReviewEnabled === 'function' && planRoot.isPlanReviewEnabled() === true);
+  const parallelCoding =
+    typeof isParallelCodingActive === 'function'
+      ? isParallelCodingActive() === true
+      : !!(planRoot && typeof planRoot.isParallelCodingActive === 'function' && planRoot.isParallelCodingActive() === true);
+  const reviewPlan = typeof planReview === 'boolean' ? planReview : planEnabled && parallelCoding;
+  if (!checkOnly && reviewPlan) extras.review_plan = true;
   return extras;
 }
 
@@ -1139,6 +1153,562 @@ function handoffConfirmKey(handoff) {
   return 'Send this repair handoff to {name}? It keeps the task goal, candidate changes, original tests and remaining budget. Nothing has been sent yet.';
 }
 
+// --- Plan evidence (P1-01) ------------------------------------------------
+// Approved assignments are linked only to explicitly associated checks and
+// real contributor/repair records. A passing global suite never proves an
+// individual assignment; missing or unlinked evidence stays pending.
+const planEvidenceStatusKeys = {
+  evidenced: 'Has evidence',
+  unchecked: 'Pending check',
+  failed: 'Failed',
+};
+
+function planEvidenceText(value) {
+  return typeof value === 'string' ? value.trim() : value == null ? '' : String(value).trim();
+}
+
+function planEvidenceStrings(value) {
+  if (Array.isArray(value)) return value.map(planEvidenceText).filter(Boolean);
+  const text = planEvidenceText(value);
+  return text ? [text] : [];
+}
+
+function planEvidencePath(value) {
+  return planEvidenceText(value)
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/^\/+/, '');
+}
+
+function planEvidenceUnique(values) {
+  const seen = new Set();
+  const result = [];
+  for (const raw of Array.isArray(values) ? values : []) {
+    const text = planEvidenceText(raw);
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    result.push(text);
+  }
+  return result;
+}
+
+function planEvidenceRecheck(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  for (const key of [
+    'verified',
+    'rechecked',
+    'retest_passed',
+    'verification_passed',
+    'retested',
+    'passed',
+    'recheck',
+    'retest',
+    'verification',
+  ]) {
+    if (!Object.hasOwn(raw, key) || raw[key] === undefined || raw[key] === null) continue;
+    const value = raw[key];
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'object') {
+      if (typeof value.passed === 'boolean') return value.passed;
+      const summary = planEvidenceText(
+        value.summary || value.message || value.text || value.status || value.detail || '',
+      ).toLowerCase();
+      if (['passed', 'pass', 'ok', 'true', 'success', 'completed', 'green'].includes(summary))
+        return true;
+      if (['failed', 'fail', 'false', 'error', 'rejected', 'red'].includes(summary)) return false;
+      continue;
+    }
+    const text = planEvidenceText(value).toLowerCase();
+    if (['passed', 'pass', 'ok', 'true', 'success', 'completed', 'green'].includes(text))
+      return true;
+    if (['failed', 'fail', 'false', 'error', 'rejected', 'red'].includes(text)) return false;
+  }
+  return null;
+}
+
+function planEvidencePositiveInt(value) {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 ? number : null;
+}
+
+function planEvidenceRoundOf(raw) {
+  for (const key of [
+    'round',
+    'attempt',
+    'repair_round',
+    'repairRound',
+    'iteration',
+    'repair_index',
+    'index',
+  ]) {
+    const value = planEvidencePositiveInt(raw?.[key]);
+    if (value !== null) return value;
+  }
+  const match = /\b(?:round|attempt)\s*#?\s*(\d+)\b/i.exec(planEvidenceText(raw?.task));
+  if (match) return planEvidencePositiveInt(match[1]);
+  return null;
+}
+
+function planEvidenceModel(options = {}) {
+  const plan = options.plan && typeof options.plan === 'object' ? options.plan : null;
+  const record = options.record && typeof options.record === 'object' ? options.record : null;
+  const changes = options.changes && typeof options.changes === 'object' ? options.changes : null;
+  const attribution =
+    (options.attribution && typeof options.attribution === 'object' ? options.attribution : null) ||
+    (changes?.attribution && typeof changes.attribution === 'object' ? changes.attribution : null) ||
+    (record?.attribution && typeof record.attribution === 'object' ? record.attribution : null) ||
+    (plan?.attribution && typeof plan.attribution === 'object' ? plan.attribution : null);
+
+  const names = new Map();
+  const addName = (person) => {
+    if (!person || typeof person !== 'object') return;
+    const id = planEvidenceText(person.id || person.agent_id || person.profile_id);
+    const name = planEvidenceText(person.name);
+    if (id && name && !names.has(id)) names.set(id, name);
+  };
+  addName(record?.assignment?.lead);
+  addName(record?.assignment?.reviewer);
+  for (const key of ['workers', 'parallel', 'participants']) {
+    if (Array.isArray(record?.assignment?.[key])) record.assignment[key].forEach(addName);
+  }
+  if (Array.isArray(record?.workers)) record.workers.forEach(addName);
+  if (Array.isArray(options.profiles)) options.profiles.forEach(addName);
+  if (options.names instanceof Map) {
+    for (const [key, value] of options.names) {
+      const id = planEvidenceText(key);
+      const name = planEvidenceText(value);
+      if (id && name && !names.has(id)) names.set(id, name);
+    }
+  } else if (options.names && typeof options.names === 'object') {
+    for (const [key, value] of Object.entries(options.names)) {
+      const id = planEvidenceText(key);
+      const name = planEvidenceText(value);
+      if (id && name && !names.has(id)) names.set(id, name);
+    }
+  }
+  if (typeof catalog !== 'undefined' && Array.isArray(catalog?.profiles)) {
+    catalog.profiles.forEach(addName);
+  }
+  const fallbackNames = { claude: 'Claude Code', codex: 'Codex', api: 'Custom API' };
+  const resolveName = (id) => {
+    const clean = planEvidenceText(id);
+    if (!clean) return '';
+    if (typeof options.nameFor === 'function') {
+      try {
+        const value = planEvidenceText(options.nameFor(clean));
+        if (value) return value;
+      } catch {
+        // Fall back to recorded profile names.
+      }
+    }
+    if (names.has(clean)) return names.get(clean);
+    if (typeof profile === 'function') {
+      try {
+        const person = profile(clean);
+        if (person && typeof person.name === 'string' && person.name.trim())
+          return person.name.trim();
+      } catch {
+        // The global profile lookup is optional in isolated tests.
+      }
+    }
+    return fallbackNames[clean] || clean;
+  };
+
+  // Final merged files come from the candidate changes or recorded final
+  // attribution paths. Contributor records from dropped files never count.
+  const finalPaths = [];
+  const addFinalFiles = (value) => {
+    const list = typeof value === 'string' ? [value] : Array.isArray(value) ? value : [];
+    for (const item of list) {
+      const raw =
+        typeof item === 'string'
+          ? item
+          : item && typeof item === 'object'
+            ? item.path || item.file || ''
+            : '';
+      const path = planEvidencePath(raw);
+      if (path && !finalPaths.includes(path)) finalPaths.push(path);
+    }
+  };
+  addFinalFiles(changes?.files);
+  addFinalFiles(record?.changes?.files);
+  addFinalFiles(record?.candidate_changes?.files);
+  addFinalFiles(record?.final_files);
+  addFinalFiles(record?.finalFiles);
+  if (attribution) {
+    addFinalFiles(attribution.paths);
+    addFinalFiles(attribution.files);
+    addFinalFiles(attribution.final_files);
+  }
+
+  const contributors = new Map();
+  const addContributor = (path, ids) => {
+    const clean = planEvidencePath(path);
+    if (!clean) return;
+    const list = contributors.get(clean) || [];
+    for (const id of planEvidenceStrings(ids)) {
+      if (!list.includes(id)) list.push(id);
+    }
+    if (list.length) contributors.set(clean, list);
+  };
+  const contributorIdsOf = (raw) =>
+    planEvidenceUnique([
+      ...planEvidenceStrings(raw?.contributors),
+      ...planEvidenceStrings(raw?.agents),
+      ...planEvidenceStrings(raw?.agent_ids),
+      ...planEvidenceStrings(raw?.agent_id),
+      ...planEvidenceStrings(raw?.profile_id),
+    ]);
+  const addContributorSource = (source, fallbackPath = '') => {
+    if (!source) return;
+    if (typeof source === 'string') {
+      if (fallbackPath) addContributor(fallbackPath, [source]);
+      return;
+    }
+    if (Array.isArray(source)) {
+      if (fallbackPath) {
+        for (const item of source) {
+          if (typeof item === 'string') addContributor(fallbackPath, [item]);
+          else if (item && typeof item === 'object')
+            addContributor(fallbackPath, contributorIdsOf(item));
+        }
+        return;
+      }
+      for (const item of source) addContributorSource(item, '');
+      return;
+    }
+    if (typeof source !== 'object') return;
+    if (fallbackPath) {
+      addContributor(fallbackPath, contributorIdsOf(source));
+      return;
+    }
+    if (typeof source.path === 'string' || typeof source.file === 'string') {
+      addContributor(source.path || source.file, contributorIdsOf(source));
+      return;
+    }
+    for (const [key, value] of Object.entries(source)) {
+      if (key === 'contributors' || key === 'paths' || key === 'files') continue;
+      if (typeof value === 'string') addContributor(key, [value]);
+      else if (Array.isArray(value)) addContributor(key, value);
+      else if (value && typeof value === 'object') addContributor(key, contributorIdsOf(value));
+    }
+  };
+  addContributorSource(attribution?.contributors, '');
+  addContributorSource(changes?.attribution?.contributors, '');
+  addContributorSource(plan?.contributors, '');
+  addContributorSource(record?.contributors, '');
+  addContributorSource(changes?.contributors, '');
+  addContributorSource(options.contributors, '');
+  for (const list of [changes?.files, record?.changes?.files, record?.candidate_changes?.files]) {
+    if (!Array.isArray(list)) continue;
+    for (const file of list) {
+      if (!file || typeof file !== 'object') continue;
+      const path = planEvidencePath(file.path || file.file);
+      const ids = contributorIdsOf(file);
+      if (path && ids.length) addContributor(path, ids);
+    }
+  }
+  const addWorkerFiles = (source) => {
+    if (!source) return;
+    if (Array.isArray(source)) {
+      for (const item of source) {
+        if (!item || typeof item !== 'object') continue;
+        const id = planEvidenceText(item.agent_id || item.agent || item.profile_id || item.id);
+        if (!id) continue;
+        for (const path of [
+          ...planEvidenceStrings(item.files),
+          ...planEvidenceStrings(item.file),
+          ...planEvidenceStrings(item.paths),
+        ]) {
+          addContributor(path, [id]);
+        }
+      }
+      return;
+    }
+    if (typeof source === 'object') {
+      for (const [id, value] of Object.entries(source)) {
+        const agentId = planEvidenceText(id);
+        if (!agentId) continue;
+        const list = Array.isArray(value)
+          ? value
+          : value && typeof value === 'object'
+            ? value.files || value.file || value.paths
+            : value;
+        for (const path of planEvidenceStrings(list)) addContributor(path, [agentId]);
+      }
+    }
+  };
+  addWorkerFiles(options.workerFiles);
+  addWorkerFiles(record?.worker_files);
+  addWorkerFiles(record?.workerFiles);
+  addWorkerFiles(plan?.worker_files);
+
+  const events = Array.isArray(record?.events) ? record.events : [];
+  const repairs = [];
+  const repairIndex = new Map();
+  const upsertRepair = (raw, fromEvent, index) => {
+    if (!raw || typeof raw !== 'object') return;
+    const agentId = planEvidenceText(raw.agent || raw.agent_id || raw.profile_id || raw.id);
+    const round = planEvidenceRoundOf(raw);
+    const turn = planEvidencePositiveInt(raw.turn);
+    const task = planEvidenceText(raw.task);
+    let files = planEvidenceUnique(
+      [
+        ...planEvidenceStrings(raw.files),
+        ...planEvidenceStrings(raw.file),
+        ...planEvidenceStrings(raw.paths),
+      ].map(planEvidencePath),
+    );
+    // Parallel repair event tasks end with "; files: a, b" in existing runs.
+    if (fromEvent && !files.length && task) {
+      const match = /files:\s*([^;]+?)(?:;|$)/i.exec(task);
+      if (match) {
+        files = planEvidenceUnique(
+          match[1]
+            .split(',')
+            .map((item) => planEvidencePath(item))
+            .filter((item) => item && item !== '(none)'),
+        );
+      }
+    }
+    let key = '';
+    if (round !== null) key = 'round:' + round + ':' + agentId;
+    else if (turn !== null) key = 'turn:' + turn + ':' + agentId;
+    else if (fromEvent && task) key = 'task:' + agentId + ':' + task;
+    else if (fromEvent) key = 'event:' + agentId + ':' + files.join(',');
+    else key = 'explicit:' + index + ':' + agentId;
+    let entry = repairIndex.get(key);
+    if (!entry) {
+      entry = {
+        key,
+        agent_id: agentId,
+        name: resolveName(agentId),
+        round,
+        files: [],
+        verified: null,
+        failure: '',
+        stop_reason: '',
+        state: '',
+        reason: '',
+      };
+      repairIndex.set(key, entry);
+      repairs.push(entry);
+    }
+    if (round !== null) entry.round = round;
+    if (agentId) entry.agent_id = agentId;
+    if (agentId) entry.name = resolveName(agentId);
+    for (const path of files) if (!entry.files.includes(path)) entry.files.push(path);
+    const verified = planEvidenceRecheck(raw);
+    if (verified !== null) entry.verified = verified;
+    const failure = planEvidenceText(
+      raw.failure || raw.failure_text || raw.problem || raw.diagnostic || raw.error || '',
+    );
+    if (failure) entry.failure = failure;
+    const stopReason = planEvidenceText(raw.stop_reason ?? raw.stopReason ?? '');
+    if (stopReason) entry.stop_reason = stopReason;
+    const state = planEvidenceText(raw.state || raw.status || '').toLowerCase();
+    if (state) entry.state = state;
+    const reason = planEvidenceText(raw.reason || raw.selection_reason || '');
+    if (reason) entry.reason = reason;
+  };
+  events.forEach((event) => {
+    if (!event || typeof event !== 'object') return;
+    if (planEvidenceText(event.type).toLowerCase() !== 'parallel') return;
+    const phase = planEvidenceText(event.phase).toLowerCase();
+    const agentId = planEvidenceText(event.agent || event.agent_id);
+    const eventFiles = planEvidenceUnique(
+      [...planEvidenceStrings(event.files), ...planEvidenceStrings(event.file)].map(
+        planEvidencePath,
+      ),
+    );
+    if (phase === 'repair') {
+      upsertRepair(event, true, 0);
+      if (agentId && planEvidenceRecheck(event) !== false) {
+        for (const path of eventFiles) addContributor(path, [agentId]);
+      }
+      return;
+    }
+    if (
+      agentId &&
+      eventFiles.length &&
+      ['worker', 'merge', 'conflict', 'synthesis'].includes(phase)
+    ) {
+      for (const path of eventFiles) addContributor(path, [agentId]);
+    }
+  });
+  const explicitRepairs = [
+    ...(Array.isArray(options.repairs) ? options.repairs : []),
+    ...(Array.isArray(record?.repairs) ? record.repairs : []),
+    ...(Array.isArray(plan?.repairs) ? plan.repairs : []),
+  ];
+  explicitRepairs.forEach((raw, index) => upsertRepair(raw, false, index));
+  // A completed repair really changed its edited paths; record that authorship
+  // when the backend did not include a separate attribution map.
+  for (const repair of repairs) {
+    if (!repair.agent_id || repair.verified === false || repair.state === 'failed') continue;
+    const completed =
+      repair.verified === true || repair.state === 'completed' || !repair.state;
+    if (!completed) continue;
+    for (const path of repair.files) addContributor(path, [repair.agent_id]);
+  }
+
+  const rawChecks = [];
+  const pushChecks = (list, source) => {
+    if (!Array.isArray(list)) return;
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      rawChecks.push({ raw, event: source === 'event' ? raw : null });
+    }
+  };
+  pushChecks(options.checks, 'options');
+  pushChecks(record?.checks, 'record');
+  pushChecks(plan?.checks, 'plan');
+  let hasEventReport = false;
+  events.forEach((event) => {
+    if (!event || typeof event !== 'object') return;
+    if (planEvidenceText(event.type).toLowerCase() !== 'delivery') return;
+    if (!event.report || typeof event.report !== 'object') return;
+    hasEventReport = true;
+    rawChecks.push({ raw: event.report, event });
+  });
+  if (!hasEventReport && record?.last_check && typeof record.last_check === 'object') {
+    rawChecks.push({ raw: record.last_check, event: null, summary: true });
+  }
+  const associationOf = (raw, event) =>
+    planEvidenceUnique([
+      ...planEvidenceStrings(raw?.agent_ids),
+      ...planEvidenceStrings(raw?.assignment_ids),
+      ...planEvidenceStrings(raw?.requirements),
+      ...planEvidenceStrings(raw?.requirement_ids),
+      ...planEvidenceStrings(raw?.agents),
+      ...planEvidenceStrings(raw?.agent_id),
+      ...planEvidenceStrings(raw?.assignment_id),
+      ...planEvidenceStrings(raw?.requirement_id),
+      ...planEvidenceStrings(event?.agent_ids),
+      ...planEvidenceStrings(event?.assignment_ids),
+      ...planEvidenceStrings(event?.requirements),
+      ...planEvidenceStrings(event?.requirement_ids),
+      ...planEvidenceStrings(event?.agent_id),
+      ...planEvidenceStrings(event?.assignment_id),
+      ...planEvidenceStrings(event?.requirement_id),
+    ]);
+  const checks = rawChecks.map(({ raw, event, summary }) => {
+    const passed =
+      raw.passed === true
+        ? true
+        : raw.passed === false
+          ? false
+          : planEvidenceText(raw.status).toLowerCase() === 'passed'
+            ? true
+            : planEvidenceText(raw.status).toLowerCase() === 'failed'
+              ? false
+              : null;
+    const original = !!raw.original?.replay;
+    const label =
+      planEvidenceText(raw.label || raw.name || (original ? 'Original tests' : 'Check')) ||
+      (original ? 'Original tests' : 'Check');
+    const command = planEvidenceText(raw.command);
+    const associated = associationOf(raw, event);
+    return {
+      label,
+      command,
+      passed,
+      associated,
+      scope: associated.length ? 'assignment' : 'global',
+      failed: passed === false,
+      summary: summary === true,
+      problem: planEvidenceText(raw.problem || raw.error || ''),
+    };
+  });
+
+  const rawAssignments = Array.isArray(options.assignments)
+    ? options.assignments
+    : Array.isArray(plan?.assignments)
+      ? plan.assignments
+      : [];
+  const assignments = rawAssignments
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => ({
+      agent_id: planEvidenceText(item.agent_id || item.agentId || item.profile_id || item.id),
+      id: planEvidenceText(item.id || item.assignment_id),
+      task: typeof item.task === 'string' ? item.task : planEvidenceText(item.task),
+      acceptance: typeof item.acceptance === 'string' ? item.acceptance : '',
+    }))
+    .filter((item) => item.agent_id);
+  const finalSet = new Set(finalPaths);
+  const linkedChecks = new Set();
+  const linkedRepairs = new Set();
+  const results = assignments.map((assignment) => {
+    const contributed = [];
+    for (const [path, ids] of contributors) {
+      if (ids.includes(assignment.agent_id)) contributed.push(path);
+    }
+    const files = [];
+    const droppedFiles = [];
+    for (const path of contributed) {
+      if (finalSet.has(path)) files.push(path);
+      else droppedFiles.push(path);
+    }
+    const fileModels = files.map((path) => {
+      const ids = contributors.get(path) || [];
+      const people = ids.map((id) => ({ id, name: resolveName(id) }));
+      return {
+        path,
+        shared: ids.length > 1,
+        contributors: people,
+      };
+    });
+    const assignmentChecks = checks.filter(
+      (check) =>
+        check.associated.includes(assignment.agent_id) ||
+        (assignment.id && check.associated.includes(assignment.id)),
+    );
+    for (const check of assignmentChecks) linkedChecks.add(check);
+    const assignmentRepairs = repairs.filter((repair) => {
+      if (repair.agent_id && repair.agent_id === assignment.agent_id) return true;
+      return repair.files.some((path) => files.includes(path));
+    });
+    for (const repair of assignmentRepairs) linkedRepairs.add(repair);
+    const failedChecks = assignmentChecks.filter((check) => check.passed === false);
+    const passedChecks = assignmentChecks.filter((check) => check.passed === true);
+    const failedRepairs = assignmentRepairs.filter((repair) => repair.verified === false);
+    let status = 'unchecked';
+    if (failedChecks.length || failedRepairs.length) status = 'failed';
+    else if (passedChecks.length) status = 'evidenced';
+    return {
+      agent_id: assignment.agent_id,
+      name: resolveName(assignment.agent_id),
+      task: assignment.task,
+      acceptance: assignment.acceptance,
+      status,
+      statusKey: planEvidenceStatusKeys[status],
+      files: fileModels,
+      droppedFiles,
+      checks: assignmentChecks,
+      repairs: assignmentRepairs,
+    };
+  });
+  const finalFiles = finalPaths.map((path) => {
+    const ids = contributors.get(path) || [];
+    return {
+      path,
+      shared: ids.length > 1,
+      unattributed: ids.length === 0,
+      contributors: ids.map((id) => ({ id, name: resolveName(id) })),
+    };
+  });
+  return {
+    assignments: results,
+    finalFiles,
+    unattributedFiles: finalPaths.filter((path) => !(contributors.get(path) || []).length),
+    checks,
+    globalChecks: checks.filter((check) => !linkedChecks.has(check)),
+    repairs,
+    unlinkedRepairs: repairs.filter((repair) => !linkedRepairs.has(repair)),
+    hasContributorEvidence: contributors.size > 0,
+  };
+}
+
 if (typeof module !== 'undefined')
   module.exports = {
     verificationCommands,
@@ -1178,4 +1748,6 @@ if (typeof module !== 'undefined')
     deliveryOutcome,
     handoffModel,
     handoffConfirmKey,
+    planEvidenceStatusKeys,
+    planEvidenceModel,
   };

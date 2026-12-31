@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::registry::Profile;
@@ -15,11 +16,18 @@ use crate::registry::Profile;
 use super::prompts::{bound, MAX_SUBTASK_CHARS};
 
 /// One validated planner assignment, ordered like the configured workers.
-pub(super) struct Assignment {
+///
+/// The assignment is also the public plan-review JSON shape: `agent_id`,
+/// `task` and an optional `acceptance` completion criterion.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct Assignment {
     /// Stable worker profile id.
-    pub(super) agent_id: String,
+    pub(crate) agent_id: String,
     /// Bounded, non-empty subtask text.
-    pub(super) task: String,
+    pub(crate) task: String,
+    /// Optional completion criteria supplied by the lead or edited by the user.
+    #[serde(default)]
+    pub(crate) acceptance: Option<String>,
 }
 
 /// Parse and validate the lead planner response for `workers`.
@@ -31,7 +39,8 @@ pub(super) fn parse_plan(raw: &str, workers: &[Profile]) -> Result<Vec<Assignmen
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("Lead planner JSON must contain an 'assignments' array"))?;
     let expected: HashSet<&str> = workers.iter().map(|worker| worker.id.as_str()).collect();
-    let mut tasks: HashMap<String, String> = HashMap::with_capacity(workers.len());
+    let mut tasks: HashMap<String, (String, Option<String>)> =
+        HashMap::with_capacity(workers.len());
 
     for item in assignments {
         let object = item
@@ -49,11 +58,15 @@ pub(super) fn parse_plan(raw: &str, workers: &[Profile]) -> Result<Vec<Assignmen
             .map(str::trim)
             .filter(|task| !task.is_empty())
             .ok_or_else(|| anyhow!("Each planner assignment requires a non-empty 'task'"))?;
+        let acceptance = parse_acceptance(object.get("acceptance"))?;
         if !expected.contains(agent) {
             bail!("Lead planner assigned unknown worker '{agent}'");
         }
         let bounded = bound(task, MAX_SUBTASK_CHARS);
-        if tasks.insert(agent.to_string(), bounded).is_some() {
+        if tasks
+            .insert(agent.to_string(), (bounded, acceptance))
+            .is_some()
+        {
             bail!("Lead planner assigned worker '{agent}' more than once");
         }
     }
@@ -69,15 +82,92 @@ pub(super) fn parse_plan(raw: &str, workers: &[Profile]) -> Result<Vec<Assignmen
 
     let mut ordered = Vec::with_capacity(workers.len());
     for worker in workers {
-        let task = tasks
+        let (task, acceptance) = tasks
             .remove(&worker.id)
             .ok_or_else(|| anyhow!("Lead planner missed worker '{}'", worker.id))?;
         ordered.push(Assignment {
             agent_id: worker.id.clone(),
             task,
+            acceptance,
         });
     }
     Ok(ordered)
+}
+
+/// Parse the optional planner `acceptance` field.
+///
+/// Missing, null and blank strings mean the lead did not identify completion
+/// criteria. A non-string value is rejected instead of being coerced.
+fn parse_acceptance(value: Option<&Value>) -> Result<Option<String>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(bound(trimmed, MAX_SUBTASK_CHARS)))
+            }
+        }
+        Some(_) => bail!("Planner assignment 'acceptance' must be a string"),
+    }
+}
+
+/// Validate and normalize assignments edited by a user or restored from a plan.
+///
+/// The worker order and membership are fixed by the stored team. Only `task`
+/// and `acceptance` may change. Empty tasks are rejected, overlong text is
+/// rejected instead of silently truncated and blank acceptance becomes `None`.
+pub(crate) fn validate_assignments(
+    assignments: &[Assignment],
+    workers: &[Profile],
+) -> std::result::Result<Vec<Assignment>, String> {
+    if assignments.len() != workers.len() {
+        return Err(format!(
+            "Assignments must contain exactly {} saved team member(s)",
+            workers.len()
+        ));
+    }
+    let mut normalized = Vec::with_capacity(assignments.len());
+    for (assignment, worker) in assignments.iter().zip(workers.iter()) {
+        if assignment.agent_id != worker.id {
+            return Err(format!(
+                "Assignments must keep the saved team order; expected '{}'",
+                worker.id
+            ));
+        }
+        let task = assignment.task.trim();
+        if task.is_empty() {
+            return Err(format!(
+                "Assignment task for '{}' must not be empty",
+                worker.id
+            ));
+        }
+        if task.chars().count() > MAX_SUBTASK_CHARS {
+            return Err(format!(
+                "Assignment task for '{}' exceeds {MAX_SUBTASK_CHARS} characters",
+                worker.id
+            ));
+        }
+        let acceptance = match assignment.acceptance.as_deref().map(str::trim) {
+            Some(text) if !text.is_empty() => {
+                if text.chars().count() > MAX_SUBTASK_CHARS {
+                    return Err(format!(
+                        "Acceptance criteria for '{}' exceeds {MAX_SUBTASK_CHARS} characters",
+                        worker.id
+                    ));
+                }
+                Some(text.to_string())
+            }
+            _ => None,
+        };
+        normalized.push(Assignment {
+            agent_id: worker.id.clone(),
+            task: task.to_string(),
+            acceptance,
+        });
+    }
+    Ok(normalized)
 }
 
 /// Locate the first JSON object in `raw`, tolerating markdown fences and
@@ -121,4 +211,92 @@ fn fenced_blocks(text: &str) -> Vec<String> {
         }
     }
     blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn worker(id: &str) -> Profile {
+        Profile {
+            id: id.into(),
+            name: id.into(),
+            engine: "claude".into(),
+            model: String::new(),
+            instructions: String::new(),
+            enabled: true,
+            connection_id: String::new(),
+            allow_edits: true,
+        }
+    }
+
+    #[test]
+    fn parse_plan_reads_optional_acceptance_and_keeps_old_format() {
+        let workers = vec![worker("w1"), worker("w2")];
+        let old =
+            r#"{"assignments":[{"agent":"w1","task":"Edit a"},{"agent":"w2","task":"Edit b"}]}"#;
+        let plan = parse_plan(old, &workers).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].acceptance, None);
+        assert_eq!(plan[1].acceptance, None);
+
+        let with_acceptance = r#"{"assignments":[
+            {"agent":"w1","task":"Edit a","acceptance":"  Tests pass  "},
+            {"agent":"w2","task":"Edit b","acceptance":"   "}
+        ]}"#;
+        let plan = parse_plan(with_acceptance, &workers).unwrap();
+        assert_eq!(plan[0].acceptance.as_deref(), Some("Tests pass"));
+        assert_eq!(plan[1].acceptance, None);
+
+        let invalid = r#"{"assignments":[
+            {"agent":"w1","task":"Edit a","acceptance":7},
+            {"agent":"w2","task":"Edit b"}
+        ]}"#;
+        assert!(parse_plan(invalid, &workers).is_err());
+    }
+
+    #[test]
+    fn validate_assignments_keeps_team_order_and_rejects_invalid_edits() {
+        let workers = vec![worker("w1"), worker("w2")];
+        let assignments = vec![
+            Assignment {
+                agent_id: "w1".into(),
+                task: "  Edit a  ".into(),
+                acceptance: Some("  Added test  ".into()),
+            },
+            Assignment {
+                agent_id: "w2".into(),
+                task: "Edit b".into(),
+                acceptance: Some("   ".into()),
+            },
+        ];
+        let normalized = validate_assignments(&assignments, &workers).unwrap();
+        assert_eq!(normalized[0].task, "Edit a");
+        assert_eq!(normalized[0].acceptance.as_deref(), Some("Added test"));
+        assert_eq!(normalized[1].acceptance, None);
+
+        let swapped = vec![
+            Assignment {
+                agent_id: "w2".into(),
+                task: "Edit a".into(),
+                acceptance: None,
+            },
+            Assignment {
+                agent_id: "w1".into(),
+                task: "Edit b".into(),
+                acceptance: None,
+            },
+        ];
+        assert!(validate_assignments(&swapped, &workers).is_err());
+
+        let mut empty = normalized.clone();
+        empty[0].task = "   ".into();
+        assert!(validate_assignments(&empty, &workers).is_err());
+
+        let mut too_long = normalized.clone();
+        too_long[0].task = "x".repeat(MAX_SUBTASK_CHARS + 1);
+        assert!(validate_assignments(&too_long, &workers).is_err());
+
+        assert!(validate_assignments(&normalized[..1], &workers).is_err());
+    }
 }

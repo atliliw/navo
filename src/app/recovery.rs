@@ -7,7 +7,7 @@
 //! pending recovery descriptor. Journals never contain prompts or credentials
 //! and are never returned directly by an HTTP handler.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -408,6 +408,48 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
     crate::workspace::is_link_metadata(meta)
 }
 
+/// Structural journal validation used at load time so malformed durable
+/// recovery entries fail closed instead of being advertised as recoverable.
+fn valid_loaded_journal(journal: &RecoveryJournal) -> bool {
+    if journal.version != JOURNAL_VERSION
+        || !safe_session_id(&journal.session_id)
+        || journal.workspace.trim().is_empty()
+        || journal.project_head.trim().is_empty()
+        || journal.team.is_empty()
+        || !journal.request.is_object()
+        || validate_snapshot_request(journal).is_err()
+    {
+        return false;
+    }
+    let Some(budget) = &journal.budget else {
+        return false;
+    };
+    if validate_prior_budget(budget).is_err() {
+        return false;
+    }
+    if journal.pending.is_empty() {
+        return false;
+    }
+    let mut pending_ids = HashSet::new();
+    for pending in &journal.pending {
+        if pending.id.is_empty()
+            || pending.id.len() > 200
+            || !safe_session_id(&pending.agent_id)
+            || pending.options.is_empty()
+            || !pending_ids.insert(pending.id.as_str())
+        {
+            return false;
+        }
+        let mut option_ids = HashSet::new();
+        for option in &pending.options {
+            if !safe_session_id(&option.id) || !option_ids.insert(option.id.as_str()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl RecoveryManager {
     /// Load persisted journals from `<data_dir>/recoveries/`.
     pub(crate) fn load(data_dir: &Path) -> Self {
@@ -437,11 +479,7 @@ impl RecoveryManager {
                 let Ok(journal) = serde_json::from_slice::<RecoveryJournal>(&bytes) else {
                     continue;
                 };
-                if journal.version != JOURNAL_VERSION
-                    || journal.session_id != stem
-                    || !safe_session_id(&journal.session_id)
-                    || journal.pending.is_empty()
-                {
+                if journal.session_id != stem || !valid_loaded_journal(&journal) {
                     continue;
                 }
                 journals.insert(journal.session_id.clone(), journal);
@@ -652,7 +690,7 @@ pub(crate) fn sanitize_request_json(raw: &Value) -> Result<Value, ApiError> {
     let Some(object) = raw.as_object() else {
         return Err(ApiError::bad_request("Invalid request body"));
     };
-    const FIELDS: [&str; 18] = [
+    const FIELDS: [&str; 19] = [
         "references",
         "task",
         "lead_agent",
@@ -671,6 +709,7 @@ pub(crate) fn sanitize_request_json(raw: &Value) -> Result<Value, ApiError> {
         "api_files",
         "project_scope",
         "connection_revisions",
+        "review_plan",
     ];
     let mut clean = serde_json::Map::new();
     for field in FIELDS {
@@ -684,7 +723,7 @@ pub(crate) fn sanitize_request_json(raw: &Value) -> Result<Value, ApiError> {
     Ok(Value::Object(clean))
 }
 
-fn same_profile(left: &Profile, right: &Profile) -> bool {
+pub(crate) fn same_profile(left: &Profile, right: &Profile) -> bool {
     left.id == right.id
         && left.name == right.name
         && left.engine == right.engine

@@ -85,6 +85,43 @@
   let parallelRepairs = DEFAULT_PARALLEL_REPAIRS;
   let selectedWorkers = [];
   let uiSyncing = false;
+  // Plan review state is shared with plan-review.js through a single object
+  // so either module can be loaded first in tests or the bundled workbench.
+  let planReviewControl = null;
+
+  function planReviewState() {
+    const root = typeof globalThis !== 'undefined' ? globalThis : null;
+    if (!root) return { enabled: false };
+    if (!root.__navoPlanReviewState || typeof root.__navoPlanReviewState !== 'object') {
+      root.__navoPlanReviewState = { enabled: false };
+    }
+    return root.__navoPlanReviewState;
+  }
+
+  function planReviewEnabled() {
+    const root = typeof globalThis !== 'undefined' ? globalThis : null;
+    if (root && typeof root.isPlanReviewEnabled === 'function') {
+      try {
+        return root.isPlanReviewEnabled() === true;
+      } catch {
+        // Fall back to the shared state below.
+      }
+    }
+    return planReviewState().enabled === true;
+  }
+
+  function writePlanReviewEnabled(value) {
+    const root = typeof globalThis !== 'undefined' ? globalThis : null;
+    if (root && typeof root.setPlanReviewEnabled === 'function') {
+      try {
+        root.setPlanReviewEnabled(value === true);
+        return;
+      } catch {
+        // Fall back to the shared state below.
+      }
+    }
+    planReviewState().enabled = value === true;
+  }
 
   // --- Pure helpers -------------------------------------------------------
 
@@ -507,6 +544,18 @@
     const tokenRetryEntry = coding
       ? { key: consentTemplate('tokenBudgetRetry', true), values: {} }
       : null;
+    const planReviewEntry =
+      coding && planReviewEnabled()
+        ? {
+            key:
+              typeof t === 'function'
+                ? t(
+                    'Review plan first: the lead reads the project and uses budget to draft assignments. Workers are not called until you approve.',
+                  )
+                : 'Review plan first: the lead reads the project and uses budget to draft assignments. Workers are not called until you approve.',
+            values: {},
+          }
+        : null;
     const entries = [
       { key: consentTemplate('header', coding), values: headerValues },
       ...participants.map((participant) => ({
@@ -520,6 +569,7 @@
       ...(repairEntry ? [repairEntry] : []),
       ...(retryEntry ? [retryEntry] : []),
       ...(tokenRetryEntry ? [tokenRetryEntry] : []),
+      ...(planReviewEntry ? [planReviewEntry] : []),
       { key: consentTemplate('footer', coding), values: {} },
     ];
     return { required: true, participants, entries, reasons };
@@ -782,6 +832,83 @@
     }
   }
 
+  function ensurePlanReviewControl() {
+    if (planReviewControl) return planReviewControl;
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null;
+    const wrap = document.createElement('div');
+    wrap.id = 'planReviewControl';
+    wrap.className = 'planReviewControl';
+    wrap.hidden = true;
+    const label = document.createElement('label');
+    label.className = 'planReviewToggle';
+    wrap.append(label);
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.id = 'planReviewEnabled';
+    label.append(input);
+    const track = document.createElement('span');
+    track.className = 'planReviewSwitch';
+    track.setAttribute('aria-hidden', 'true');
+    label.append(track);
+    const copy = document.createElement('span');
+    copy.className = 'planReviewCopy';
+    label.append(copy);
+    const title = document.createElement('strong');
+    title.className = 'planReviewTitle';
+    copy.append(title);
+    const desc = document.createElement('small');
+    desc.className = 'planReviewDesc';
+    copy.append(desc);
+    input.addEventListener('change', () => {
+      if (input.disabled || composerLocked()) {
+        input.checked = planReviewEnabled();
+        return;
+      }
+      writePlanReviewEnabled(!!input.checked);
+      refreshParallelComposer();
+      if (typeof refreshSendButton === 'function') refreshSendButton();
+    });
+    planReviewControl = { wrap, input, title, desc };
+    return planReviewControl;
+  }
+
+  function placePlanReviewControl(control) {
+    if (!control || !control.wrap) return;
+    const wrap = control.wrap;
+    if (wrap.parentNode) return;
+    const builder = el('parallelBuilder');
+    if (!builder) return;
+    const workersHead =
+      typeof builder.querySelector === 'function' ? builder.querySelector('.parallelWorkersHead') : null;
+    if (workersHead && typeof builder.insertBefore === 'function')
+      builder.insertBefore(wrap, workersHead);
+    else builder.append(wrap);
+  }
+
+  function syncPlanReviewControl() {
+    const control = ensurePlanReviewControl();
+    if (!control) return;
+    const coding = parallelActive && parallelCoding;
+    if (!coding) {
+      control.wrap.hidden = true;
+      return;
+    }
+    placePlanReviewControl(control);
+    const enabled = planReviewEnabled();
+    control.wrap.hidden = false;
+    control.wrap.dataset.enabled = enabled ? 'true' : 'false';
+    control.input.checked = enabled;
+    control.input.disabled = composerLocked();
+    control.title.textContent = t('Review plan first');
+    control.desc.textContent = enabled
+      ? t(
+          'The lead reads the project and uses budget to draft assignments. Other members are not called until you approve.',
+        )
+      : t(
+          'Off: the team starts in one step. Turn on to review the split before workers are called.',
+        );
+  }
+
   function syncParallelTeam() {
     if (uiSyncing) return;
     uiSyncing = true;
@@ -829,6 +956,7 @@
       if (scopeNotice) scopeNotice.hidden = !parallelCoding;
       const budgetBox = el('parallelBudget');
       if (budgetBox) budgetBox.hidden = !(parallelActive && parallelCoding);
+      syncPlanReviewControl();
       if (!parallelActive) {
         const issueBox = el('parallelIssue');
         if (issueBox) {
@@ -839,6 +967,7 @@
         }
         const noticeBox = el('parallelNotice');
         if (noticeBox) noticeBox.replaceChildren();
+        if (typeof syncPlanReviewSendButton === 'function') syncPlanReviewSendButton();
         return;
       }
       if (parallelActive && parallelCoding) captureParallelRepairs();
@@ -859,6 +988,7 @@
           syncParallelBudget({ locked: composerLocked() });
         autoSelectParallelSuite();
       }
+      if (typeof syncPlanReviewSendButton === 'function') syncPlanReviewSendButton();
     } finally {
       uiSyncing = false;
     }
@@ -1017,6 +1147,8 @@
     parallelRepairs = DEFAULT_PARALLEL_REPAIRS;
     autoSuite = null;
     manualSuite = false;
+    // Fresh tasks and unseeded sessions return to the default one-step flow.
+    planReviewState().enabled = false;
   }
 
   function restoreParallelTeamDraft(draft) {

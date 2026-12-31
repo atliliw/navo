@@ -26,6 +26,9 @@ use super::{
     LEAD_MODEL, SHIPPING_SOURCE, W1_KEY, W1_MODEL, W2_KEY, W2_MODEL,
 };
 
+#[path = "parallel_coding/plan_review.rs"]
+mod plan_review;
+
 const CODING_TASK: &str = "PARALLEL_CODING_TASK_beta update fee and cart total";
 const CODING_W1_TASK: &str = "Update the shipping fee boundary";
 const CODING_W2_TASK: &str = "Update the cart total helper";

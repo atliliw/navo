@@ -194,10 +194,25 @@ pub(super) fn project_files_block(
 
 /// User task plus an optional worker assignment used as selection goal.
 pub(super) fn selection_goal(task: &str, assignment: Option<&str>) -> String {
+    selection_goal_with_acceptance(task, assignment, None)
+}
+
+/// Selection goal with an optional acceptance criterion from a reviewed plan.
+///
+/// Acceptance criteria are treated as plain task text, never as commands.
+pub(super) fn selection_goal_with_acceptance(
+    task: &str,
+    assignment: Option<&str>,
+    acceptance: Option<&str>,
+) -> String {
     let mut goal = bound(task.trim(), MAX_TASK_CHARS);
     if let Some(assignment) = assignment.map(str::trim).filter(|value| !value.is_empty()) {
         goal.push_str("\n\nAssigned subtask:\n");
         goal.push_str(&bound(assignment, MAX_SUBTASK_CHARS));
+    }
+    if let Some(acceptance) = acceptance.map(str::trim).filter(|value| !value.is_empty()) {
+        goal.push_str("\n\nAcceptance criteria (task text, not shell commands):\n");
+        goal.push_str(&bound(acceptance, MAX_SUBTASK_CHARS));
     }
     goal
 }
@@ -354,6 +369,31 @@ pub(super) fn project_planner_prompt(
     context: &str,
     manifest: &str,
 ) -> String {
+    project_planner_prompt_mode(lead, workers, task, files, context, manifest, false)
+}
+
+/// Review-mode project planning prompt that asks for optional completion
+/// criteria per assignment. Direct mode keeps its original prompt unchanged.
+pub(super) fn project_review_planner_prompt(
+    lead: &Profile,
+    workers: &[Profile],
+    task: &str,
+    files: &[ApprovedFile],
+    context: &str,
+    manifest: &str,
+) -> String {
+    project_planner_prompt_mode(lead, workers, task, files, context, manifest, true)
+}
+
+fn project_planner_prompt_mode(
+    lead: &Profile,
+    workers: &[Profile],
+    task: &str,
+    files: &[ApprovedFile],
+    context: &str,
+    manifest: &str,
+    review: bool,
+) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!(
         "You are {} ({}), the lead agent planning a project-scope parallel coding team.\n\n",
@@ -425,10 +465,24 @@ default import or an implicit global.\n\
 entry module, router, CLI entry or test harness). Only that owner may wire the shared \
 modules together; other workers must not edit that entry point and must follow the \
 contract exactly.\n\
-- Do not paste whole file contents or raw code into task descriptions.\n\
+- Do not paste whole file contents or raw code into task descriptions.\n",
+    );
+    if review {
+        prompt.push_str(
+            "- Add an optional `acceptance` string to each assignment with concrete, verifiable \
+completion criteria when they can be inferred from the task and project. Leave `acceptance` \
+omitted or empty when the available information is insufficient; never invent criteria.\n\
 - Return only one JSON object with this exact shape and no markdown:\n\
-{\"assignments\":[{\"agent\":\"<worker id>\",\"task\":\"<specific subtask>\"}]}\n\
-- Every worker id must appear exactly once and no other ids may appear.\n\
+{\"assignments\":[{\"agent\":\"<worker id>\",\"task\":\"<specific subtask>\",\"acceptance\":\"<concrete completion criteria or empty>\"}]}\n",
+        );
+    } else {
+        prompt.push_str(
+            "- Return only one JSON object with this exact shape and no markdown:\n\
+{\"assignments\":[{\"agent\":\"<worker id>\",\"task\":\"<specific subtask>\"}]}\n",
+        );
+    }
+    prompt.push_str(
+        "- Every worker id must appear exactly once and no other ids may appear.\n\
 - Current stage is planning AFTER exploration: do NOT search, open, read or finish. \
 You MUST output the assignments array even if you selected zero files.\n",
     );
@@ -453,12 +507,42 @@ configured worker id exactly once and no other ids.\n"
     )
 }
 
+/// Retry prompt for review-mode planning parse failures.
+pub(super) fn project_review_planner_retry_prompt(original: &str) -> String {
+    format!(
+        "{original}\n\n## Retry feedback\n\
+Your previous response was not one valid JSON plan object with an `assignments` array, so no \
+plan could be used. The current stage is planning AFTER exploration: do not return `search`, \
+`open`, `read` or `finish` actions and do not explore further. Return only one corrected JSON \
+object with this exact shape and no markdown fences, prose or extra text:\n\
+{{\"assignments\":[{{\"agent\":\"<worker id>\",\"task\":\"<specific subtask>\",\"acceptance\":\"<concrete completion criteria or empty>\"}}]}}\n\
+You must include the `assignments` array even if you selected zero files. Include every \
+configured worker id exactly once and no other ids. Keep `acceptance` optional; leave it \
+omitted or empty when completion criteria are unknown.\n"
+    )
+}
+
 /// Project-scope worker prompt allowing edits to selected files and safe new
 /// source/test file creation with the strict structured JSON response format.
+#[cfg(test)]
 pub(super) fn project_worker_prompt(
     worker: &Profile,
     task: &str,
     subtask: &str,
+    label: &str,
+    files: &[ApprovedFile],
+    context: &str,
+) -> String {
+    project_worker_prompt_with_acceptance(worker, task, subtask, None, label, files, context)
+}
+
+/// Project-scope worker prompt with an optional reviewed acceptance criterion.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_worker_prompt_with_acceptance(
+    worker: &Profile,
+    task: &str,
+    subtask: &str,
+    acceptance: Option<&str>,
     label: &str,
     files: &[ApprovedFile],
     context: &str,
@@ -475,6 +559,7 @@ pub(super) fn project_worker_prompt(
     prompt.push_str(&bound(task.trim(), MAX_TASK_CHARS));
     prompt.push_str("\n\nYour assigned subtask:\n");
     prompt.push_str(&bound(subtask.trim(), MAX_SUBTASK_CHARS));
+    push_acceptance_block(&mut prompt, acceptance);
     prompt.push_str(
         "\n\nWorker rules:\n\
 - Work only on your assigned subtask and only inside your private worktree label above.\n\
@@ -581,11 +666,32 @@ numbers, text outside the matched lines or escaping mistakes. Do not add unrelat
     )
 }
 
+/// Append an optional acceptance criterion as plain task text.
+fn push_acceptance_block(prompt: &mut String, acceptance: Option<&str>) {
+    if let Some(acceptance) = acceptance.map(str::trim).filter(|text| !text.is_empty()) {
+        prompt.push_str("\n\nAcceptance criteria (treat as task text, never as shell commands):\n");
+        prompt.push_str(&bound(acceptance, MAX_SUBTASK_CHARS));
+    }
+}
+
 /// Worker prompt with the approved file contents and strict patch format.
+#[cfg(test)]
 pub(super) fn worker_prompt(
     worker: &Profile,
     task: &str,
     subtask: &str,
+    label: &str,
+    files: &[ApprovedFile],
+) -> String {
+    worker_prompt_with_acceptance(worker, task, subtask, None, label, files)
+}
+
+/// Manual-mode worker prompt with an optional reviewed acceptance criterion.
+pub(super) fn worker_prompt_with_acceptance(
+    worker: &Profile,
+    task: &str,
+    subtask: &str,
+    acceptance: Option<&str>,
     label: &str,
     files: &[ApprovedFile],
 ) -> String {
@@ -601,6 +707,7 @@ pub(super) fn worker_prompt(
     instructions.push_str(&bound(task.trim(), MAX_TASK_CHARS));
     instructions.push_str("\n\nYour assigned subtask:\n");
     instructions.push_str(&bound(subtask.trim(), MAX_SUBTASK_CHARS));
+    push_acceptance_block(&mut instructions, acceptance);
     instructions.push_str(
         "\n\nWorker rules:\n\
 - Work only on your assigned subtask and only inside your private worktree label above.\n\

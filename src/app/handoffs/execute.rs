@@ -156,7 +156,7 @@ pub(super) fn spawn(state: DesktopState, spec: ExecuteSpec) {
                     }
                 }
             }
-            let _permit = sessions.lane.acquire().await.unwrap();
+            let _permit = sessions.lane.clone().acquire_owned().await.unwrap();
             // Revalidate the preview binding inside the lane permit before any
             // model call starts. A queued handoff may outlive its preview or
             // its candidate, profile, baseline or references may have changed

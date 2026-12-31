@@ -1,0 +1,257 @@
+/* Local draft recovery layer (P0-03, loaded last).
+   The panel lives inside the composer and follows the same compact visual
+   language as composer.css: muted status text, a calm disclosure strip and a
+   bordered preview list for conflicting versions. All draft text is rendered
+   as text nodes, so previews preserve whitespace without interpreting markup. */
+
+#composer .draftPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0 0 7px;
+  padding: 7px 9px;
+  border: 1px solid var(--cp-border, rgba(255, 255, 255, 0.12));
+  border-radius: 12px;
+  background: color-mix(in srgb, #0b101b 34%, transparent);
+  color: var(--cp-muted, #959fb6);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+#composer .draftPanel[hidden],
+#composer .draftPanel [hidden] {
+  display: none !important;
+}
+
+#composer .draftRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+#composer .draftStatus {
+  margin-right: auto;
+  color: var(--cp-muted, #959fb6);
+  font-variant-numeric: tabular-nums;
+}
+
+#composer .draftStatus[data-state='saved'] {
+  color: var(--cp-accent-text, #e6f0ff);
+}
+
+#composer .draftStatus[data-state='saving'] {
+  color: #cfd8ee;
+}
+
+#composer .draftStatus[data-state='error'] {
+  color: #ffb4a8;
+}
+
+#composer .draftLink {
+  appearance: none;
+  border: 0;
+  border-radius: 7px;
+  padding: 2px 6px;
+  background: transparent;
+  color: var(--cp-accent-text, #e6f0ff);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+  text-underline-offset: 2px;
+}
+
+#composer .draftLink:hover {
+  background: var(--cp-accent-soft, rgba(143, 184, 255, 0.16));
+  text-decoration-color: currentColor;
+}
+
+#composer .draftLink:focus-visible,
+#composer .draftPrimary:focus-visible,
+#composer .draftToggle input:focus-visible {
+  outline: 2px solid var(--cp-accent, #8fb8ff);
+  outline-offset: 2px;
+}
+
+#composer .draftLink.draftDanger {
+  color: #ffc9bf;
+}
+
+#composer .draftToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--cp-muted, #959fb6);
+  cursor: pointer;
+  user-select: none;
+}
+
+#composer .draftToggle input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--cp-accent, #8fb8ff);
+}
+
+#composer .draftDisclosure {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 9px;
+  border-left: 2px solid var(--cp-accent-line, rgba(143, 184, 255, 0.52));
+  border-radius: 0 8px 8px 0;
+  background: linear-gradient(90deg, var(--cp-accent-soft, rgba(143, 184, 255, 0.16)), transparent 82%);
+  color: #c7d2e8;
+}
+
+#composer .draftDisclosureText {
+  flex: 1 1 auto;
+}
+
+#composer .draftRecovery {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--cp-border-strong, rgba(255, 255, 255, 0.22));
+  border-radius: 12px;
+  background:
+    radial-gradient(120% 120% at 0% 0%, rgba(143, 184, 255, 0.14), transparent 46%),
+    color-mix(in srgb, #0b101b 68%, transparent);
+}
+
+#composer .draftRecoveryTitle {
+  color: #eef3ff;
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+#composer .draftRecoveryHint {
+  color: var(--cp-muted, #959fb6);
+}
+
+#composer .draftVersion {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 9px;
+  border: 1px solid var(--cp-border, rgba(255, 255, 255, 0.12));
+  border-radius: 9px;
+  background: color-mix(in srgb, #0b101b 46%, transparent);
+}
+
+#composer .draftVersionHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+  color: #e6ecfb;
+}
+
+#composer .draftVersionTime {
+  color: var(--cp-muted, #959fb6);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+#composer .draftVersionPreview {
+  max-height: 150px;
+  margin: 0;
+  padding: 7px 8px;
+  overflow: auto;
+  border-radius: 7px;
+  background: rgba(2, 6, 14, 0.55);
+  color: #dbe4f7;
+  font-family: ui-monospace, 'SFMono-Regular', Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  /* Preserve exact line breaks, indentation, trailing spaces and emoji. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+}
+
+#composer .draftVersionMeta {
+  color: var(--cp-muted, #959fb6);
+  font-size: 10.5px;
+}
+
+#composer .draftVersionActions,
+#composer .draftRecoveryFoot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+#composer .draftPrimary {
+  appearance: none;
+  border: 1px solid var(--cp-accent-line, rgba(143, 184, 255, 0.52));
+  border-radius: 8px;
+  padding: 4px 10px;
+  background: var(--cp-accent-soft, rgba(143, 184, 255, 0.16));
+  color: var(--cp-accent-text, #e6f0ff);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms ease;
+}
+
+#composer .draftPrimary:hover {
+  background: color-mix(in srgb, var(--cp-accent, #8fb8ff) 26%, transparent);
+  border-color: var(--cp-accent, #8fb8ff);
+}
+
+#composer .draftPrimary:active {
+  transform: translateY(1px);
+}
+
+#composer .draftNotice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: color-mix(in srgb, #8a5a2b 26%, transparent);
+  color: #ffe1b8;
+}
+
+#composer .draftNoticeText {
+  flex: 1 1 220px;
+}
+
+@media (max-width: 560px) {
+  #composer .draftPanel {
+    padding: 6px 8px;
+  }
+
+  #composer .draftRow {
+    gap: 5px 8px;
+  }
+
+  #composer .draftStatus {
+    flex-basis: 100%;
+    margin-right: 0;
+  }
+
+  #composer .draftDisclosure {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  #composer .draftVersionPreview {
+    max-height: 120px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #composer .draftPrimary {
+    transition: none;
+  }
+}

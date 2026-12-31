@@ -13,8 +13,11 @@ mod example;
 mod files;
 mod handoffs;
 mod history;
+mod instance;
 #[cfg(windows)]
 mod originals;
+mod plan_review;
+mod plan_store;
 mod project_policy;
 mod recall;
 pub(crate) mod recovery;
@@ -212,6 +215,9 @@ pub struct SessionSummary {
     pub budget: Option<BudgetReport>,
     #[serde(default)]
     pub isolate: bool,
+    /// Effective reviewed-plan status for this session or its linked plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_status: Option<String>,
     pub workspace: String,
 }
 
@@ -500,13 +506,17 @@ pub struct SessionStore {
     data_dir: PathBuf,
     projects: crate::projects::Projects,
     registry: Mutex<Result<Registry, String>>,
-    lane: tokio::sync::Semaphore,
+    lane: Arc<tokio::sync::Semaphore>,
     stops: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     budgets: Mutex<HashMap<String, Arc<Budget>>>,
     /// Active Codex app-server turn handles keyed by session id.
     steers: Mutex<HashMap<String, crate::codex::SteerHandle>>,
     handoffs: Mutex<handoffs::HandoffStore>,
     recoveries: Arc<RecoveryBroker>,
+    /// Durable reviewed-plan state and per-plan operation locks.
+    plans: Arc<plan_review::PlanManager>,
+    /// Stable per-data-directory service instance identifier.
+    instance_id: String,
     sessions: Mutex<History>,
 }
 
@@ -561,19 +571,106 @@ impl SessionStore {
                 .get(id)
                 .is_some_and(|record| record.status == SessionStatus::Failed)
         });
+        let plans = Arc::new(plan_review::PlanManager::load(&data_dir));
+        // Fail closed on interrupted executions without a valid recovery
+        // journal while preserving plans whose bound session can still resume.
+        plans.reconcile_startup(
+            |id| sessions.get(id).map(|record| record.status.clone()),
+            |id| recoveries.has_journal(id),
+        );
+        let instance_id = instance::load_or_create(&data_dir);
         Arc::new(Self {
             baselines: crate::delivery::Baselines::desktop(&data_dir),
             projects: crate::projects::Projects::new(&data_dir),
             registry: Mutex::new(Registry::load(&data_dir)),
             data_dir,
-            lane: tokio::sync::Semaphore::new(1),
+            lane: Arc::new(tokio::sync::Semaphore::new(1)),
             stops: Mutex::new(HashMap::new()),
             budgets: Mutex::new(HashMap::new()),
             steers: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(handoffs::HandoffStore::default()),
             recoveries,
+            plans,
+            instance_id,
             sessions: Mutex::new(History::restore(sessions)),
         })
+    }
+
+    /// Resolve the reviewed plan owned by or explicitly linked to one session
+    /// id: plan owner, approved execution id or bound recovery continuation id.
+    /// Arbitrary session ancestry is intentionally never consulted.
+    pub(crate) fn plan_for_session(&self, id: &str) -> Option<plan_store::PlanRecord> {
+        self.plans.store().find_direct(id)
+    }
+
+    /// Current status of one session without cloning its record.
+    pub(crate) fn session_status(&self, id: &str) -> Option<SessionStatus> {
+        self.lock().get(id).map(|record| record.status.clone())
+    }
+
+    /// Mark a planning session complete before its approval child is appended
+    /// to the conversation thread.
+    pub(crate) fn complete_planning_session(&self, id: &str) {
+        let updated = {
+            let mut map = self.lock();
+            if let Some(record) = map.get_mut(id) {
+                if matches!(
+                    record.status,
+                    SessionStatus::Running | SessionStatus::Queued
+                ) {
+                    record.status = SessionStatus::Completed;
+                    record.live.clear();
+                    record.updated_at_ms = now_ms();
+                    Some(record.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(record) = updated {
+            self.persist(&record);
+        }
+    }
+
+    /// Build bounded conversation context for a follow-up while skipping the
+    /// plan-preparation parent turn. The planning session repeats the original
+    /// task without a user-facing answer, and its internal plan data must not
+    /// leak into later chat context.
+    fn conversation_prompt(
+        &self,
+        parent: Option<&str>,
+        workspace: &str,
+        task: &str,
+    ) -> Result<String, ApiError> {
+        // Snapshot plan owner ids before locking history. Plan store
+        // reconciliation calls back into session statuses while holding its
+        // own lock, so querying the plan store under the history lock would
+        // invert that lock order. Only the bounded ancestor chain can be
+        // skipped, and is_owner runs while no history lock is held.
+        let candidates = {
+            let history = self.lock();
+            let mut ids = Vec::new();
+            let mut cursor = parent.map(str::to_owned);
+            while ids.len() < history::MAX_PRIOR_TURNS {
+                let Some(id) = cursor.take() else { break };
+                let Some(record) = history.get(&id) else {
+                    break;
+                };
+                cursor = record.parent_id.clone();
+                ids.push(id);
+            }
+            ids
+        };
+        let owner_ids: HashSet<String> = candidates
+            .into_iter()
+            .filter(|id| self.plans.store().is_owner(id))
+            .collect();
+        // Plan preparation is represented by its plan card, not as a completed
+        // chat exchange, and its internal plan data must not leak into context.
+        self.lock()
+            .prompt_filtered(parent, workspace, task, |id| owner_ids.contains(id))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, History> {
@@ -714,6 +811,7 @@ impl SessionStore {
                     }),
                     workspace: record.workspace.clone(),
                     id: record.id.clone(),
+                    plan_status: None,
                     steerable: record.steerable,
                     task: record.task.clone(),
                     status: record.status.clone(),
@@ -892,6 +990,10 @@ pub struct CreateSessionRequest {
     /// profiles, none equal to the lead). Omitted for normal sessions.
     #[serde(default)]
     pub parallel_ids: Option<Vec<String>>,
+    /// Whether automatic project-scope parallel coding must first generate a
+    /// reviewed plan and wait for explicit approval before dispatching workers.
+    #[serde(default)]
+    pub review_plan: bool,
 }
 
 /// Maximum number of parallel worker profiles allowed in one chat.
@@ -967,6 +1069,20 @@ fn validate_parallel_options(
         .api_files
         .as_ref()
         .is_some_and(|files| !files.is_empty());
+    if request.review_plan {
+        let automatic_coding = request.delivery.is_some_and(|plan| !plan.check_only)
+            && request.project_scope
+            && request.isolate;
+        if !automatic_coding {
+            return Err(
+                "review_plan requires isolated project_scope parallel coding without digest-pinned api_files"
+                    .into(),
+            );
+        }
+        if has_api_files {
+            return Err("review_plan cannot include api_files".into());
+        }
+    }
     match request.delivery {
         None => {
             if request.project_scope {
@@ -1220,6 +1336,14 @@ pub fn build_router(mut state: DesktopState) -> Router {
             get(project_policy::get).put(project_policy::put),
         )
         .route("/api/sessions/{id}/cancel", post(cancel_session))
+        .route(
+            "/api/sessions/{id}/plan",
+            get(plan_review::get_plan).patch(plan_review::patch_plan),
+        )
+        .route(
+            "/api/sessions/{id}/plan/approve",
+            post(plan_review::approve_plan),
+        )
         .route("/api/sessions/{id}/recover", post(recover_session))
         .route("/api/sessions/{id}/steer", post(steer_session))
         .route("/api/sessions/{id}/changes", get(workspaces::changes))
@@ -1245,6 +1369,11 @@ async fn cancel_session(
     State(state): State<DesktopState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
+    // A reviewed plan can be cancelled before dispatch (awaiting review) or
+    // through either its planning session id or linked execution id.
+    if let Some(plan) = state.sessions.plan_for_session(&id) {
+        return plan_review::cancel_plan_session(&state, &id, &plan.session_id).await;
+    }
     let tx = state.sessions.stops.lock().unwrap().remove(&id);
     let Some(tx) = tx else {
         // A restarted failed session has no live task, but cancelling its
@@ -1366,7 +1495,13 @@ async fn recover_session(
         .map_err(ApiError::conflict)?;
     let raw_request = journal.request.clone();
     // Box the large continuation future for the same stack reason as create_session.
-    let record = Box::pin(create_session_inner(state, raw_request, Some(continuation))).await?;
+    let record = Box::pin(create_session_inner(
+        state,
+        raw_request,
+        Some(continuation),
+        None,
+    ))
+    .await?;
     Ok(Json(json!({ "session_id": record.id })))
 }
 
@@ -1789,11 +1924,23 @@ async fn get_config(State(state): State<DesktopState>) -> Json<serde_json::Value
         "turn_timeout_secs": state.hub.turn_timeout.as_secs(),
         "claude_program": state.hub.claude.program,
         "codex_program": state.hub.codex.program,
+        "instance_id": state.sessions.instance_id.clone(),
     }))
 }
 
 async fn list_sessions(State(state): State<DesktopState>) -> Json<Vec<SessionSummary>> {
-    Json(state.sessions.list())
+    let mut items = state.sessions.list();
+    let hints = state.sessions.plans.store().status_hints();
+    for item in &mut items {
+        if let Some(hint) = hints.get(&item.id) {
+            item.plan_status = Some(
+                plan_review::hint_status(hint, &item.status)
+                    .as_str()
+                    .to_string(),
+            );
+        }
+    }
+    Json(items)
 }
 
 async fn create_session(
@@ -1802,15 +1949,27 @@ async fn create_session(
 ) -> Result<(StatusCode, Json<SessionRecord>), ApiError> {
     // Box the large session creation future so debug builds do not overflow
     // the worker stack while polling it.
-    let record = Box::pin(create_session_inner(state, raw_request, None)).await?;
+    let record = Box::pin(create_session_inner(state, raw_request, None, None)).await?;
     Ok((StatusCode::CREATED, Json(record)))
 }
 
-/// Shared validated session creation used by HTTP and restart continuations.
+/// Approved plan context used while validating an execution session.
+struct ApprovedPlanBinding {
+    plan_session_id: String,
+    assignments: Vec<crate::parallel::Assignment>,
+    team: Vec<Profile>,
+    budget: BudgetReport,
+    project_head: String,
+    workspace: String,
+}
+
+/// Shared validated session creation used by HTTP, plan approval and restart
+/// continuations.
 async fn create_session_inner(
     state: DesktopState,
     raw_request: serde_json::Value,
     continuation: Option<recovery::RecoveryContinuation>,
+    mut plan_approval: Option<plan_review::PlanApproval>,
 ) -> Result<SessionRecord, ApiError> {
     let snapshot_request = recovery::sanitize_request_json(&raw_request)?;
     let mut request: CreateSessionRequest = serde_json::from_value(raw_request)
@@ -1823,7 +1982,17 @@ async fn create_session_inner(
         request.revision = Some(cont.registry_revision);
         request.connection_revisions = Some(cont.connection_revisions.clone());
     }
+    if let Some(approval) = &plan_approval {
+        request.project = Some(PathBuf::from(&approval.workspace));
+        request.revision = Some(approval.registry_revision);
+        request.connection_revisions = Some(approval.connection_revisions.clone());
+    }
     let plan = request.delivery;
+    if request.review_plan && request.parallel_ids.is_none() {
+        return Err(ApiError::bad_request(
+            "review_plan requires parallel coding",
+        ));
+    }
     if request.parallel_ids.is_some() {
         validate_parallel_options(&request, state.hub.peer_review)
             .map_err(ApiError::bad_request)?;
@@ -1836,6 +2005,87 @@ async fn create_session_inner(
         return Err(ApiError::bad_request(
             "project_scope requires isolated parallel coding",
         ));
+    }
+    let review_plan = request.review_plan && parallel_coding;
+    if request.review_plan && !review_plan {
+        return Err(ApiError::bad_request(
+            "review_plan requires isolated project_scope parallel coding",
+        ));
+    }
+    if plan_approval.is_some() && !review_plan {
+        return Err(ApiError::internal(
+            "Approved plan execution requires review_plan",
+        ));
+    }
+    // Resolve whether this validated run prepares a reviewable plan, executes
+    // an approved plan, or resumes planning after an interrupted recovery.
+    let mut prep_plan = false;
+    let mut plan_binding: Option<ApprovedPlanBinding> = None;
+    if let Some(approval) = &plan_approval {
+        plan_binding = Some(ApprovedPlanBinding {
+            plan_session_id: approval.plan_session_id.clone(),
+            assignments: approval.assignments.clone(),
+            team: approval.team.clone(),
+            budget: approval.budget.clone(),
+            project_head: approval.project_head.clone(),
+            workspace: approval.workspace.clone(),
+        });
+    } else if let Some(cont) = &continuation {
+        // A recovery continuation of a plan-backed session must always resolve
+        // its plan: execution recovery reuses approved assignments while
+        // planning recovery explicitly creates a new reviewable plan.
+        if let Some(record) = state.sessions.plan_for_session(&cont.original_session_id) {
+            if !review_plan {
+                return Err(ApiError::conflict(
+                    "Plan-backed recovery requires review_plan",
+                ));
+            }
+            let approved_child = record.execution_id.as_deref()
+                == Some(cont.original_session_id.as_str())
+                || record
+                    .continuation_ids
+                    .iter()
+                    .any(|id| id == &cont.original_session_id);
+            if approved_child {
+                if matches!(
+                    record.status,
+                    plan_store::PlanStatus::Starting | plan_store::PlanStatus::Running
+                ) {
+                    plan_binding = Some(ApprovedPlanBinding {
+                        plan_session_id: record.session_id.clone(),
+                        assignments: record.assignments.clone(),
+                        team: record.team.clone(),
+                        budget: cont.budget.clone(),
+                        project_head: record.project_head.clone(),
+                        workspace: record.workspace.clone(),
+                    });
+                } else {
+                    return Err(ApiError::conflict(format!(
+                        "Approved plan is no longer executable (status {}).",
+                        record.status.as_str()
+                    )));
+                }
+            } else if record.status == plan_store::PlanStatus::Planning
+                || (record.status == plan_store::PlanStatus::Invalidated
+                    && record.revision == 0
+                    && record.reason.as_deref() == Some(plan_store::PLANNING_INTERRUPTED_REASON))
+            {
+                // Planning recovery always creates a new plan record that
+                // must pass through review again before execution.
+                prep_plan = true;
+            } else {
+                return Err(ApiError::conflict(format!(
+                    "Approved plan is no longer executable (status {}).",
+                    record.status.as_str()
+                )));
+            }
+        } else if review_plan {
+            return Err(ApiError::conflict(
+                "Approved plan is unavailable for recovery",
+            ));
+        }
+    } else if review_plan {
+        prep_plan = true;
     }
     let parallel_ids = request.parallel_ids.take().unwrap_or_default();
     let check_only = plan.is_some_and(|p| p.check_only);
@@ -1910,6 +2160,21 @@ async fn create_session_inner(
             ));
         }
     }
+    if let Some(binding) = &plan_binding {
+        if workspace != binding.workspace {
+            return Err(ApiError::conflict(
+                "Approved plan workspace changed since approval",
+            ));
+        }
+        let current_head = crate::workspace::discover_repository(&project)
+            .map(|repo| repo.head)
+            .map_err(|_| ApiError::conflict("Workspace is unavailable for recovery"))?;
+        if current_head != binding.project_head {
+            return Err(ApiError::conflict(
+                "Workspace HEAD changed since the plan was approved",
+            ));
+        }
+    }
     // A fresh verified task with no explicit choice uses the project's saved
     // implementer. Explicit profile, workflow and lead choices stay manual,
     // and projects without a policy keep the original global default.
@@ -1969,6 +2234,11 @@ async fn create_session_inner(
         recovery::verify_team(&cont.team, assignment.as_ref(), &parallel_workers)
             .map_err(ApiError::conflict)?;
         recovery::validate_prior_budget(&cont.budget).map_err(ApiError::conflict)?;
+    }
+    if let Some(binding) = &plan_binding {
+        recovery::verify_team(&binding.team, assignment.as_ref(), &parallel_workers)
+            .map_err(ApiError::conflict)?;
+        recovery::validate_prior_budget(&binding.budget).map_err(ApiError::conflict)?;
     }
     if parallel_coding {
         let lead = assignment
@@ -2135,11 +2405,15 @@ async fn create_session_inner(
     }
     let references = if let Some(cont) = &continuation {
         cont.references.clone()
+    } else if let Some(approval) = &plan_approval {
+        approval.references.clone()
     } else {
         recall::resolve(&state.sessions.lock(), &workspace, &request.references)?
     };
     let project_head = if let Some(cont) = &continuation {
         cont.project_head.clone()
+    } else if let Some(binding) = &plan_binding {
+        binding.project_head.clone()
     } else if project_scope && parallel_coding {
         crate::workspace::discover_repository(&project)
             .map(|repo| repo.head)
@@ -2163,17 +2437,33 @@ async fn create_session_inner(
     } else {
         None
     };
+    let record_id = plan_approval
+        .as_ref()
+        .map(|approval| approval.execution_id.clone())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if !plan_store::safe_plan_id(&record_id) {
+        return Err(ApiError::internal("Invalid execution session id"));
+    }
     let mut record = SessionRecord {
         references: references.clone(),
-        id: uuid::Uuid::new_v4().to_string(),
+        id: record_id,
         task: task.clone(),
-        parent_id: continuation
+        parent_id: plan_approval
             .as_ref()
-            .map(|cont| cont.original_session_id.clone())
+            .map(|approval| approval.plan_session_id.clone())
+            .or_else(|| {
+                continuation
+                    .as_ref()
+                    .map(|cont| cont.original_session_id.clone())
+            })
             .or(request.parent_id),
         live: String::new(),
         usage: None,
-        delivery: plan,
+        // A planning parent only prepares a reviewable plan and must not carry a
+        // delivery record: otherwise the completed planning session would be
+        // labeled as verified before any worker executed. The plan is preserved
+        // on the PlanRecord and on the actual execution child instead.
+        delivery: if prep_plan { None } else { plan },
         assignment: assignment.clone(),
         status: SessionStatus::Queued,
         created_at_ms: now,
@@ -2194,8 +2484,93 @@ async fn create_session_inner(
         idempotency_key: None,
         steerable: codex_app_chat,
     };
+    // Persist the initial planning record before the session is exposed so a
+    // failed save forbids any planning or dispatch work.
+    if prep_plan {
+        let team = {
+            let mut team = Vec::new();
+            if let Some(assignment) = assignment.as_ref() {
+                team.push(assignment.lead.clone());
+            }
+            team.extend(parallel_workers.iter().cloned());
+            team
+        };
+        let delivery = plan.ok_or_else(|| ApiError::internal("Plan delivery missing"))?;
+        let initial_budget = continuation.as_ref().map(|cont| cont.budget.clone());
+        let initial = plan_review::initial_plan_record(
+            &record.id,
+            &record.workspace,
+            &project_head,
+            &task,
+            delivery,
+            references.clone(),
+            team,
+            registry_revision,
+            validated_revisions.clone(),
+            new_baseline,
+            initial_budget,
+        );
+        if let Err(error) = state.sessions.plans.store().insert(initial) {
+            return Err(ApiError::internal(format!(
+                "Cannot save reviewed plan: {error:#}"
+            )));
+        }
+        if let Some(cont) = &continuation {
+            if cont.original_session_id != record.id {
+                let due = now_ms();
+                let original_id = cont.original_session_id.clone();
+                if let Err(error) = state.sessions.plans.store().update(&original_id, |old| {
+                    if old.status == plan_store::PlanStatus::Planning {
+                        old.status = plan_store::PlanStatus::Invalidated;
+                        old.reason = Some("Planning resumed in a new session.".to_string());
+                        old.updated_at_ms = due;
+                    }
+                    Ok(())
+                }) {
+                    eprintln!("navo: cannot mark previous plan superseded: {error:#}");
+                }
+            }
+        }
+    }
+    // Bind an approved recovery continuation explicitly to its plan before the
+    // session is exposed, so only this child id (not arbitrary ancestry) can
+    // resolve or cancel the plan.
+    let bound_plan_continuation = if continuation.is_some() {
+        plan_binding
+            .as_ref()
+            .map(|binding| binding.plan_session_id.clone())
+    } else {
+        None
+    };
+    if let Some(plan_session_id) = bound_plan_continuation.as_deref() {
+        if let Err(error) = state
+            .sessions
+            .plans
+            .store()
+            .bind_continuation(plan_session_id, &record.id)
+        {
+            return Err(ApiError::conflict(format!(
+                "Approved plan is no longer executable: {error:#}"
+            )));
+        }
+    }
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
-    let wait_for = state.sessions.append(&mut record, stop)?;
+    let wait_for = match state.sessions.append(&mut record, stop) {
+        Ok(wait_for) => wait_for,
+        Err(error) => {
+            if prep_plan {
+                state.sessions.plans.store().remove(&record.id);
+            }
+            if let Some(plan_session_id) = bound_plan_continuation.as_deref() {
+                state
+                    .sessions
+                    .plans
+                    .store()
+                    .unbind_continuation(plan_session_id, &record.id);
+            }
+            return Err(error);
+        }
+    };
     let parent_id = record.parent_id.clone();
 
     let session_id = record.id.clone();
@@ -2207,7 +2582,7 @@ async fn create_session_inner(
     hub.data_dir = data_dir.clone();
     hub.api_files.clear();
     hub.project_scope = project_scope;
-    hub.connection_revisions = validated_revisions;
+    hub.connection_revisions = validated_revisions.clone();
     let parallel_lead = if parallel_requested {
         assignment.as_ref().map(|a| a.lead.clone())
     } else {
@@ -2241,9 +2616,32 @@ async fn create_session_inner(
     } else {
         Vec::new()
     };
-    let recovery_continuation = continuation.is_some();
-    let continuation_prior_budget = continuation.as_ref().map(|cont| cont.budget.clone());
-    let continuation_limits = continuation.as_ref().map(|cont| cont.budget.limits);
+    let recovery_continuation = continuation.is_some() || plan_approval.is_some();
+    let continuation_prior_budget = continuation
+        .as_ref()
+        .map(|cont| cont.budget.clone())
+        .or_else(|| {
+            plan_approval
+                .as_ref()
+                .map(|approval| approval.budget.clone())
+        });
+    let continuation_limits = continuation_prior_budget
+        .as_ref()
+        .map(|budget| budget.limits);
+    let mut approval_permit = plan_approval
+        .as_mut()
+        .and_then(|approval| approval.permit.take());
+    let approved_assignments = plan_binding
+        .as_ref()
+        .map(|binding| binding.assignments.clone());
+    let execution_plan_session = if prep_plan {
+        None
+    } else {
+        plan_binding
+            .as_ref()
+            .map(|binding| binding.plan_session_id.clone())
+    };
+    let prep_project_head = project_head.clone();
     if project_scope && parallel_coding {
         let snapshot = recovery::RecoverySnapshot {
             workspace: record.workspace.clone(),
@@ -2350,9 +2748,7 @@ async fn create_session_inner(
             let prompt = if check_only || recovery_continuation {
                 Ok(task.clone())
             } else {
-                sessions
-                    .lock()
-                    .prompt(parent_id.as_deref(), &prompt_workspace, &task)
+                sessions.conversation_prompt(parent_id.as_deref(), &prompt_workspace, &task)
             };
             let prompt = match prompt {
                 Ok(prompt) => recall::with_context(prompt, &references),
@@ -2361,7 +2757,10 @@ async fn create_session_inner(
                     return;
                 }
             };
-            let _permit = sessions.lane.acquire().await.unwrap();
+            let _permit = match approval_permit.take() {
+                Some(permit) => permit,
+                None => sessions.lane.clone().acquire_owned().await.unwrap(),
+            };
             let (steer_handle, mut steer_rx) = if codex_app_chat {
                 let (handle, receiver) = crate::codex::SteerHandle::channel();
                 sessions
@@ -2375,6 +2774,9 @@ async fn create_session_inner(
             };
             if let Some(r) = sessions.lock().get_mut(&session_id) {
                 r.status = SessionStatus::Running;
+            }
+            if let Some(plan_session_id) = execution_plan_session.as_ref() {
+                plan_review::mark_plan_running(&sessions, plan_session_id);
             }
             // Recovery continuations inherit the exact cumulative prior budget
             // validated with the journal snapshot. Other turns keep the existing
@@ -2405,6 +2807,9 @@ async fn create_session_inner(
             let budget = match Budget::new(limits, prior) {
                 Ok(budget) => Arc::new(budget),
                 Err(err) => {
+                    if let Some(plan_session_id) = execution_plan_session.as_ref() {
+                        plan_review::cancel_active_plan(&sessions, plan_session_id);
+                    }
                     sessions.mark_failed_if_running(&session_id, format!("{err:#}"));
                     return;
                 }
@@ -2419,6 +2824,26 @@ async fn create_session_inner(
                     .insert(session_id.clone(), budget.clone());
             }
             let work = Box::pin(async {
+                if prep_plan {
+                    let lead = parallel_lead
+                        .clone()
+                        .ok_or_else(|| anyhow!("Parallel coding requires a lead profile"))?;
+                    plan_review::run_preparation(plan_review::PreparationInput {
+                        plans: sessions.plans.clone(),
+                        data_dir: data_dir.clone(),
+                        session_id: session_id.clone(),
+                        project: project_path.clone(),
+                        project_head: prep_project_head.clone(),
+                        task: task.clone(),
+                        lead,
+                        workers: parallel_workers.clone(),
+                        hub: hub.clone(),
+                        sink: sink.clone(),
+                        budget: (*budget).clone(),
+                    })
+                    .await?;
+                    return Ok(());
+                }
                 let mut execution_hub = hub.clone();
                 if isolated {
                     let prepared = workspaces::prepare(
@@ -2504,6 +2929,7 @@ async fn create_session_inner(
                                 expected.as_deref(),
                                 lead.clone(),
                                 parallel_workers.clone(),
+                                approved_assignments.clone(),
                             ))
                             .await
                         }
@@ -2588,19 +3014,52 @@ async fn create_session_inner(
                 stable_workspace_path(&project_path),
                 budget.scope(with_recovery_scope(recovery_scope, work)),
             );
-            if let Err(err) = crate::runtime::PROGRESS
+            let execution_result = crate::runtime::PROGRESS
                 .scope(stream, crate::runtime::METER.scope(meter, future))
-                .await
-            {
-                let message = format!("{err:#}");
-                if isolated
-                    && sessions
-                        .get(&session_id)
-                        .is_some_and(|r| r.status == SessionStatus::Completed)
-                {
-                    sessions.fail_session(&session_id, message);
-                } else {
-                    sessions.mark_failed_if_running(&session_id, message);
+                .await;
+            match &execution_result {
+                Ok(()) => {
+                    if prep_plan {
+                        // Preparation finished with a durably saved awaiting
+                        // plan; mark the planning session complete so it no
+                        // longer looks active or blocks shutdown.
+                        let updated = {
+                            let mut map = sessions.lock();
+                            if let Some(r) = map.get_mut(&session_id) {
+                                if matches!(
+                                    r.status,
+                                    SessionStatus::Running | SessionStatus::Queued
+                                ) {
+                                    r.status = SessionStatus::Completed;
+                                    r.live.clear();
+                                    r.updated_at_ms = now_ms();
+                                    Some(r.clone())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(r) = updated {
+                            sessions.persist(&r);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    if prep_plan {
+                        plan_review::mark_planning_failed(&sessions, &session_id, &message);
+                    }
+                    if isolated
+                        && sessions
+                            .get(&session_id)
+                            .is_some_and(|r| r.status == SessionStatus::Completed)
+                    {
+                        sessions.fail_session(&session_id, message);
+                    } else {
+                        sessions.mark_failed_if_running(&session_id, message);
+                    }
                 }
             }
             // Persist the final budget before the lane permit is released so
@@ -2644,6 +3103,18 @@ async fn create_session_inner(
         } else {
             None
         };
+        if prep_plan {
+            if cancelled {
+                plan_review::cancel_active_plan(&sessions, &session_id);
+            }
+        } else if let Some(plan_session_id) = execution_plan_session.as_ref() {
+            plan_review::finish_plan_execution(
+                &sessions,
+                plan_session_id,
+                cancelled,
+                report.clone(),
+            );
+        }
         if isolated && !candidate_handled {
             // An interrupted, cancelled or timed-out candidate must not stay
             // in the running state.
@@ -2703,6 +3174,9 @@ async fn get_session(
             serde_json::to_value(pending).map_err(|err| ApiError::internal(err.to_string()))?,
         );
         object.insert("restart_recoverable".into(), json!(restart_recoverable));
+        if let Some(status) = plan_review::plan_status_for_session(&state, &id, &record.status) {
+            object.insert("plan_status".into(), json!(status));
+        }
     }
     Ok(Json(value))
 }
@@ -3037,6 +3511,7 @@ mod tests {
             project_scope: false,
             connection_revisions: None,
             parallel_ids: Some(workers.iter().map(|id| (*id).to_owned()).collect()),
+            review_plan: false,
         }
     }
 
@@ -3262,7 +3737,29 @@ mod tests {
         }))
         .unwrap();
         assert!(!request.project_scope);
+        assert!(!request.review_plan);
         assert!(!HubConfig::new(".").project_scope);
+    }
+
+    #[test]
+    fn review_plan_requires_automatic_isolated_project_scope_coding() {
+        let mut request = parallel_coding_request();
+        request.api_files = None;
+        request.project_scope = true;
+        request.review_plan = true;
+        assert!(validate_parallel_options(&request, true).is_ok());
+
+        let mut legacy = parallel_coding_request();
+        legacy.review_plan = true;
+        assert!(validate_parallel_options(&legacy, true)
+            .unwrap_err()
+            .contains("review_plan"));
+
+        let mut chat = parallel_request(Some("lead"), &["a", "b"]);
+        chat.review_plan = true;
+        assert!(validate_parallel_options(&chat, true)
+            .unwrap_err()
+            .contains("review_plan"));
     }
 
     #[test]

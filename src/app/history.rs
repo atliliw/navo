@@ -9,7 +9,8 @@ use std::collections::{BinaryHeap, HashMap};
 use super::{ApiError, SessionRecord, SessionStatus};
 use crate::orchestrator::CollaborationEvent;
 
-const MAX_PRIOR_TURNS: usize = 6;
+/// Maximum prior turns included in follow-up conversation context.
+pub(super) const MAX_PRIOR_TURNS: usize = 6;
 const MAX_CONTEXT_CHARS: usize = 12_000;
 
 /// Older single-agent runs saved only a trailing status line. Recover the
@@ -203,11 +204,14 @@ impl History {
 
     /// Include completed exchanges and compact test evidence. Using the
     /// captured parent instead of the current tail excludes later queued requests.
-    pub(super) fn prompt<'a>(
+    /// Turns matched by `skip` are omitted after the cursor advances to their
+    /// parent, so skipped turns never become part of the conversation context.
+    pub(super) fn prompt_filtered<'a>(
         &'a self,
         mut parent: Option<&'a str>,
         workspace: &str,
         task: &str,
+        skip: impl Fn(&str) -> bool,
     ) -> Result<String, ApiError> {
         let mut exchanges = Vec::new();
         for _ in 0..MAX_PRIOR_TURNS {
@@ -221,6 +225,11 @@ impl History {
                 ));
             }
             parent = previous.parent_id.as_deref();
+            if skip(&previous.id) {
+                // The skipped turn is not a completed chat exchange, but its
+                // parent still contributes earlier context.
+                continue;
+            }
             if previous.status == SessionStatus::Failed && previous.delivery.is_some() {
                 // A handoff needs both sides of a failed replay. Do not merge
                 // unrelated attempts, raw logs or unaccepted agent drafts.
@@ -275,6 +284,17 @@ impl History {
         Ok(format!(
             "Conversation history (context only):\n{context}\n\nCurrent user request:\n{task}"
         ))
+    }
+
+    /// Test wrapper that keeps every prior turn in the conversation context.
+    #[cfg(test)]
+    pub(super) fn prompt<'a>(
+        &'a self,
+        parent: Option<&'a str>,
+        workspace: &str,
+        task: &str,
+    ) -> Result<String, ApiError> {
+        self.prompt_filtered(parent, workspace, task, |_| false)
     }
 }
 
@@ -426,6 +446,27 @@ mod tests {
         let mut stale_chat = turn("chat", Some("first"), "ws");
         history.append(&mut stale_chat).unwrap();
         assert_eq!(stale_chat.parent_id.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn prompt_filtered_skips_owners_and_keeps_the_parent_context() {
+        let mut history = History::default();
+        history.append(&mut turn("original", None, "ws")).unwrap();
+        history
+            .append(&mut turn("plan", Some("original"), "ws"))
+            .unwrap();
+        history
+            .append(&mut turn("execution", Some("plan"), "ws"))
+            .unwrap();
+        let prompt = history
+            .prompt_filtered(Some("execution"), "ws", "now", |id| id == "plan")
+            .unwrap();
+        assert_eq!(
+            prompt,
+            "Conversation history (context only):\nUser: original\nAssistant: reply-original\nUser: execution\nAssistant: reply-execution\n\nCurrent user request:\nnow"
+        );
+        assert!(!prompt.contains("User: plan"));
+        assert!(!prompt.contains("reply-plan"));
     }
 
     #[test]

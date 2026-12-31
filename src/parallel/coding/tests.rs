@@ -228,10 +228,12 @@ fn labels_prompts_and_tasks_include_worktree_content_and_merge_context() {
         Assignment {
             agent_id: "w1".into(),
             task: "Update alpha in src/a.js".into(),
+            acceptance: None,
         },
         Assignment {
             agent_id: "w2".into(),
             task: "Update beta in src/b.js".into(),
+            acceptance: None,
         },
     ];
     let ours = "export const alpha = 2;\n";
@@ -1075,10 +1077,12 @@ async fn project_merge_combines_sparse_edits_and_new_files_then_applies_final() 
         Assignment {
             agent_id: "w1".into(),
             task: "Update alpha".into(),
+            acceptance: None,
         },
         Assignment {
             agent_id: "w2".into(),
             task: "Update beta and add test".into(),
+            acceptance: None,
         },
     ];
     let labels = vec![
@@ -1167,4 +1171,32 @@ async fn project_merge_combines_sparse_edits_and_new_files_then_applies_final() 
         fs::read_to_string(dir.path().join("tests").join("new.test.js")).unwrap(),
         "test('ok', () => {});\n"
     );
+}
+
+#[test]
+fn review_plan_prompt_requests_acceptance_without_changing_direct_prompt() {
+    let (dir, files) = temp_project();
+    let hub = HubConfig::new(dir.path());
+    let _ = hub;
+    let lead = cli_profile("lead", true);
+    let workers = vec![cli_profile("w1", true), cli_profile("w2", true)];
+    let direct = prompts::project_planner_prompt(&lead, &workers, "Task", &files, "", "src/a.js\n");
+    let review =
+        prompts::project_review_planner_prompt(&lead, &workers, "Task", &files, "", "src/a.js\n");
+    assert!(review.contains("\"acceptance\""));
+    assert!(direct.contains("\"assignments\""));
+    assert!(!direct.contains("\"acceptance\""));
+    let retry = prompts::project_review_planner_retry_prompt(&review);
+    assert!(retry.contains("acceptance"));
+    let worker_prompt = prompts::project_worker_prompt_with_acceptance(
+        &workers[0],
+        "Task",
+        "Edit a",
+        Some("Add a regression test"),
+        "worktree-1-w1",
+        &files,
+        "",
+    );
+    assert!(worker_prompt.contains("Add a regression test"));
+    assert!(worker_prompt.contains("never as shell commands"));
 }

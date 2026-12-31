@@ -21,6 +21,28 @@
   };
   const ROLE_KEYS = { lead: 'Lead agent', reviewer: 'Reviewer' };
   const HANDOFF_KEYS = ['Diagnosis handoff', 'Repair handoff'];
+  const PLAN_STATUS_KEYS = {
+    planning: 'Planning assignments',
+    awaiting_review: 'Plan awaiting review',
+    starting: 'Starting approved plan',
+    running: 'Running approved plan',
+    approved: 'Plan approved',
+    expired: 'Plan expired',
+    invalidated: 'Plan invalidated',
+    cancelled: 'Plan cancelled',
+    failed: 'Plan failed',
+  };
+  const PLAN_DETAIL_KEYS = {
+    planning: 'The lead is drafting assignments.',
+    awaiting_review: 'Workers start only after you approve this plan.',
+    starting: 'Starting the approved assignments.',
+    running: 'Running the approved assignments.',
+    approved: 'The plan was approved.',
+    expired: 'The plan expired before approval.',
+    invalidated: 'The plan was invalidated.',
+    cancelled: 'The plan was cancelled.',
+    failed: 'Planning did not produce an approvable plan.',
+  };
   const TONE_COUNT = 6;
 
   function text(value) {
@@ -248,6 +270,86 @@
     return translate(key, key);
   }
 
+  function planStatusOf(value) {
+    const status = lower(value);
+    return Object.hasOwn(PLAN_STATUS_KEYS, status) ? status : '';
+  }
+
+  function planStatusLabelFor(status) {
+    const key = PLAN_STATUS_KEYS[planStatusOf(status)];
+    return key ? translate(key, key) : detailOf(status);
+  }
+
+  function planDetailFor(status, reason) {
+    const key = PLAN_DETAIL_KEYS[planStatusOf(status)];
+    const base = key ? translate(key, key) : '';
+    const extra = detailOf(reason);
+    if (base && extra) return base + ' · ' + extra;
+    return base || extra;
+  }
+
+  // Plan statuses are shown as Navo timeline steps. Explicit plan events win;
+  // the current record.plan_status fills in a synthetic status step after a
+  // refresh when only the latest state survived.
+  function planStepsFor(record, sessionId) {
+    if (!record || typeof record !== 'object') return [];
+    const steps = [];
+    const seen = [];
+    const push = (status, reason) => {
+      if (!status) return;
+      if (seen.length && seen[seen.length - 1] === status) {
+        if (reason && steps.length) steps[steps.length - 1].detail = planDetailFor(status, reason);
+        return;
+      }
+      seen.push(status);
+      steps.push({
+        lane: SYSTEM_LANE,
+        kind: 'plan',
+        title: planStatusLabelFor(status),
+        detail: planDetailFor(status, reason),
+        durationMs: null,
+        turn: null,
+        live: false,
+        failed: status === 'expired' || status === 'invalidated' || status === 'failed',
+        target: null,
+        sessionId: detailOf(sessionId),
+        sessionIndex: null,
+        sessionLabel: '',
+        planStatus: status,
+      });
+    };
+    for (const event of eventsOf(record)) {
+      if (!event || typeof event !== 'object') continue;
+      const type = lower(event.type);
+      if (type === 'plan' || type === 'plan_review' || type === 'plan_status') {
+        push(planStatusOf(event.status || event.state || event.phase), detailOf(event.reason));
+        continue;
+      }
+      if (type === 'parallel') {
+        const phase = lower(event.phase);
+        if (phase === 'plan_review' || phase === 'review_plan' || phase === 'approval') {
+          push(planStatusOf(event.status || event.state), detailOf(event.reason));
+        }
+      }
+    }
+    const history = Array.isArray(record.plan_history)
+      ? record.plan_history
+      : Array.isArray(record.plan_events)
+        ? record.plan_events
+        : [];
+    for (const entry of history) {
+      if (!entry || typeof entry !== 'object') continue;
+      push(planStatusOf(entry.status || entry.state || entry.phase), detailOf(entry.reason));
+    }
+    const current = planStatusOf(record.plan_status || record.plan_review?.status || record.plan?.status);
+    if (current)
+      push(
+        current,
+        detailOf(record.plan_reason || record.plan_review?.reason || record.plan?.reason),
+      );
+    return steps;
+  }
+
   function roleLabelFor(role) {
     const key = ROLE_KEYS[role];
     return key ? translate(key, key) : '';
@@ -368,7 +470,7 @@
   function stepBrief(step, live) {
     const title = detailOf(step.title);
     if (step.kind === 'message' || step.kind === 'start' || step.kind === 'queue') return title;
-    if (step.kind === 'end' || step.kind === 'error') return title;
+    if (step.kind === 'end' || step.kind === 'error' || step.kind === 'plan') return title;
     const raw = detailOf(step.detail);
     if (!raw) return title;
     const lines = raw
@@ -743,7 +845,10 @@
     const systemNeeded =
       human.length === 0 ||
       systemActive ||
-      systemSteps.some((step) => step.kind === 'check' || step.kind === 'error' || step.failed);
+      systemSteps.some(
+        (step) =>
+          step.kind === 'plan' || step.kind === 'check' || step.kind === 'error' || step.failed,
+      );
     if (!systemNeeded) return { agents: human, systemActive };
 
     const latestSession = sessions[sessions.length - 1] || null;
@@ -875,6 +980,9 @@
       steps: [],
       errors: [],
       loadError: '',
+      planStatus: '',
+      planStatusLabel: '',
+      planReason: '',
     };
   }
 
@@ -961,6 +1069,30 @@
     const active = status === 'running' || status === 'queued';
     const elapsed = elapsedForSession(leafSession, trace, now);
     const systemActive = systemCheckActive(leafSession);
+    const planRecord = leafSession?.record || record || {};
+    const planRow = leafSession?.row || {};
+    const planSource = {
+      ...planRecord,
+      plan_status:
+        planRecord.plan_status ||
+        planRecord.plan_review?.status ||
+        planRecord.plan?.status ||
+        planRow.plan_status ||
+        record?.plan_status ||
+        '',
+      plan_reason:
+        planRecord.plan_reason ||
+        planRecord.plan_review?.reason ||
+        planRecord.plan?.reason ||
+        planRow.plan_reason ||
+        record?.plan_reason ||
+        '',
+    };
+    const planSteps = planStepsFor(planSource, leafSession?.id || detailOf(record?.id));
+    if (planSteps.length) trace.steps = [...planSteps, ...trace.steps];
+    let planStatus = planStatusOf(planSource.plan_status);
+    if (!planStatus && planSteps.length) planStatus = planSteps[planSteps.length - 1].planStatus;
+    const planReason = detailOf(planSource.plan_reason);
     const steps = deriveSteps(trace, sessions, laneNames, roleByLane, systemActive);
     const edges = deriveEdges(trace, sessions, laneNames, sessionById);
     const { agents } = deriveAgents(
@@ -1006,6 +1138,9 @@
       steps,
       errors: collectErrors(sessions, trace),
       loadError: detailOf(options.loadError),
+      planStatus,
+      planStatusLabel: planStatus ? planStatusLabelFor(planStatus) : '',
+      planReason,
     };
   }
 
@@ -1215,6 +1350,15 @@
     statusChip.dataset.status = derived.status || '';
     el('i', 'chatTraceStatusDot', '', statusChip);
     statusChip.append(document.createTextNode(derived.statusLabel || derived.status || ''));
+    if (derived.planStatus) {
+      const planChip = el(
+        'span',
+        'chatTracePlanStatus',
+        derived.planStatusLabel || planStatusLabelFor(derived.planStatus),
+        sub,
+      );
+      planChip.dataset.planStatus = derived.planStatus;
+    }
     if (derived.active) {
       const live = el('span', 'chatTraceLive', '', sub);
       el('i', 'chatTraceLiveDot', '', live);
@@ -1383,6 +1527,9 @@
       derived.steps,
       derived.errors,
       derived.loadError,
+      derived.planStatus,
+      derived.planStatusLabel,
+      derived.planReason,
       translate('Execution', 'Execution'),
       translate('Show {n} earlier steps', 'Show {n} earlier steps'),
     ]);

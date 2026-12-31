@@ -154,11 +154,13 @@ function preferences() {
   // the composer next to the control that resolves them.
   const issue = teamIssue();
   const planProblem = typeof planIssue === 'function' ? planIssue() : '';
-  el('send').disabled = busy || !config || !!issue || !!planProblem;
+  el('send').disabled =
+    busy || !config || !!issue || !!planProblem || draftConfirmationPending();
   if (typeof renderApiNotice === 'function') renderApiNotice();
   if (typeof renderPlan === 'function') renderPlan();
   if (typeof syncTeamBuilder === 'function') syncTeamBuilder();
   else if (typeof syncParallelTeam === 'function') syncParallelTeam();
+  if (typeof onDraftPreferencesChanged === 'function') onDraftPreferencesChanged();
 }
 function teamIssue() {
   if (!config) return '';
@@ -238,6 +240,26 @@ function translate() {
 let epoch = 0;
 let steerNoticeState = null;
 const drafts = new Map();
+// P0-03 local draft recovery state. The existing drafts Map stays the
+// immediate in-memory cache; draftController mirrors it to IndexedDB.
+let draftController = null;
+let draftWriterId = '';
+let draftInstanceId = '';
+let draftRestoring = false;
+let draftLoadTicket = 0;
+let draftLastNext = null;
+let draftRecoveryVisible = false;
+let draftDisclosed = false;
+let draftUiReady = false;
+let draftWrappedRenderReferences = false;
+const draftTargetRevisions = new Map();
+const draftLastContent = new Map();
+const draftLastFull = new Map();
+const draftLastScheduled = new Map();
+const draftStatusByTarget = new Map();
+const draftRecoveryByTarget = new Map();
+const draftNoticesByTarget = new Map();
+const draftNeedsConfirm = new Set();
 // The queued response has no events yet and SessionRecord does not persist
 // parallel_ids. Remember submitted workers by record id until history is
 // available from the persisted parallel events.
@@ -370,7 +392,23 @@ function budgetHasValues(values) {
     )
   );
 }
+function draftsAvailable() {
+  return typeof NavoDrafts !== 'undefined' && !!NavoDrafts;
+}
+
+
+function draftConfirmationPending() {
+  if (!draftsAvailable() || !config) return false;
+  const meta = typeof draftStorageMeta === 'function' ? draftStorageMeta() : null;
+  return !!meta && draftNeedsConfirm.has(meta.targetKey);
+}
+
 function saveDraft() {
+  if (draftsAvailable() && config && typeof commitEditorDraft === 'function') {
+    commitEditorDraft({ immediate: true });
+    return;
+  }
+  // Legacy in-memory cache when the draft storage bundle is not loaded.
   const key = draftKey();
   if (task.value || references.length)
     drafts.set(key, {
@@ -393,10 +431,11 @@ function saveDraft() {
     });
   else drafts.delete(key);
 }
-function restoreDraft(next = null) {
-  const draft = drafts.get(draftKey());
+
+// Apply the existing configuration rules for an in-memory or recovered draft.
+function applyDraftToComposer(draft, next = null, { skipCheck = false } = {}) {
   task.value = draft?.text || '';
-  references = draft?.references || [];
+  references = Array.isArray(draft?.references) ? draft.references.map((ref) => ({ ...ref })) : [];
   renderReferences();
   const draftParallel = draft?.parallel === true && !draft?.workflow;
   // A handoff is addressed to a particular agent. Browsing another chat
@@ -415,21 +454,155 @@ function restoreDraft(next = null) {
     selectors(draft.lead, draft.reviewer, draft.workflow);
     if (typeof restoreParallelTeamDraft === 'function')
       restoreParallelTeamDraft(draftParallel ? draft : { parallel: false, parallelWorkers: [] });
-    el('suite').value = draft.suite;
-    el('repairs').value = draftParallel && isParallelCodingActive()
-      ? typeof normalizeParallelRepairs === 'function'
-        ? normalizeParallelRepairs(draft.repairs)
-        : draft.repairs
-      : draft.repairs;
-    if (typeof restorePlanDraft === 'function') restorePlanDraft(draft);
-    if (typeof restoreApiFiles === 'function') restoreApiFiles(draft.apiFiles);
+    el('suite').value = draft.suite || '';
+    const repairsValue = draft.repairs ?? '';
+    el('repairs').value =
+      draftParallel && isParallelCodingActive()
+        ? typeof normalizeParallelRepairs === 'function'
+          ? normalizeParallelRepairs(repairsValue)
+          : repairsValue
+        : repairsValue;
+    if (typeof restorePlanDraft === 'function')
+      restorePlanDraft({ ...draft, handoff: null, apiFiles: null });
+    // Approved files and handoffs are never restored as execution authority.
+    if (typeof resetApiFiles === 'function') resetApiFiles();
+    if (typeof setPlanReviewEnabled === 'function' && typeof draft.reviewPlan === 'boolean')
+      setPlanReviewEnabled(draft.reviewPlan);
     preferences();
   } else {
     if (draft && !active(next))
       warn(t('Previous configuration unavailable. Check the team before sending.'));
     configureSession(next);
   }
-  checkNotice();
+  if (!skipCheck) checkNotice();
+}
+
+function restoreDraft(next = null, { revealOnOverview = false } = {}) {
+  draftLastNext = next;
+  const draft = drafts.get(draftKey());
+  draftRestoring = true;
+  try {
+    applyDraftToComposer(draft || null, next);
+  } finally {
+    draftRestoring = false;
+  }
+  if (typeof initializeDraftTarget === 'function')
+    initializeDraftTarget(next, { revealOnOverview });
+}
+
+// --- Send snapshot protection --------------------------------------------
+
+function allowDraftEditingWhileSending() {
+  // The composer textarea stays editable while a send is awaiting the server
+  // so newly typed text is never lost; submit itself is still guarded by busy.
+  if (task && 'readOnly' in task) task.readOnly = false;
+}
+
+function beginDraftSend() {
+  const meta = draftsAvailable() && config ? draftStorageMeta() : null;
+  let revision = null;
+  if (meta) {
+    // Cancel any in-flight draft load so a late restore cannot race the send.
+    draftLoadTicket += 1;
+    // Capture the exact revision that is about to be submitted and enqueue its
+    // durable write before waiting on preflight or the server response.
+    commitEditorDraft({ immediate: true });
+    revision = draftTargetRevisions.get(meta.targetKey) || 0;
+  }
+  return {
+    key: draftKey(),
+    text: task.value,
+    references: references.map((ref) => ({ id: ref.id, part: ref.part })),
+    targetKey: meta?.targetKey || '',
+    writerId: meta?.writerId || '',
+    project: meta?.project || config?.workspace || '',
+    scope: meta?.scope || '',
+    revision,
+    page: typeof page !== 'undefined' ? page : 'chat',
+    contentSignature: meta ? NavoDrafts.draftContentSignature(captureDraftSnapshot()) : '',
+    referencesFull: references.map((ref) => ({ id: ref.id, part: ref.part })),
+    meta,
+  };
+}
+
+function draftMatchesSendSnapshot(sent) {
+  if (!sent) return false;
+  if (draftKey() !== sent.key) return false;
+  if (typeof page !== 'undefined' && sent.page && page !== sent.page) return false;
+  if (sent.meta) {
+    const meta = draftStorageMeta();
+    if (!meta || meta.targetKey !== sent.targetKey) return false;
+    if (sent.revision !== null && (draftTargetRevisions.get(sent.targetKey) || 0) !== sent.revision)
+      return false;
+  }
+  return (
+    task.value === sent.text &&
+    references.length === sent.references.length &&
+    references.every(
+      (ref, index) =>
+        ref &&
+        ref.id === sent.references[index].id &&
+        ref.part === sent.references[index].part,
+    )
+  );
+}
+
+function clearComposerAfterSubmit() {
+  task.value = '';
+  references = [];
+  renderReferences();
+  if (typeof pendingHandoff !== 'undefined') pendingHandoff = null;
+  if (typeof resetApiFiles === 'function') resetApiFiles();
+  if (typeof renderPlan === 'function') renderPlan();
+}
+
+function clearComposerAfterSteer() {
+  task.value = '';
+  references = [];
+  renderReferences();
+  if (typeof resetApiFiles === 'function') resetApiFiles();
+  if (typeof renderPlan === 'function') renderPlan();
+}
+
+function finishDraftSend(sent, { sameDraft = false } = {}) {
+  if (!sent || !sent.meta || !draftsAvailable()) return;
+  const meta = sent.meta;
+  if (draftController) {
+    // Delete only the submitted revision; newer edits typed while waiting are
+    // preserved and a tombstone stops queued old writes from resurrecting it.
+    draftController.deleteVersion({
+      targetKey: sent.targetKey,
+      writerId: sent.writerId,
+      revision: sent.revision ?? 0,
+      reason: 'sent',
+    });
+  }
+  if (sameDraft) {
+    drafts.delete(sent.key);
+    draftNoticesByTarget.delete(sent.targetKey);
+    const currentMeta = currentDraftMeta();
+    if (currentMeta && currentMeta.targetKey === sent.targetKey) {
+      const empty = captureDraftSnapshot();
+      draftLastContent.set(sent.targetKey, NavoDrafts.draftContentSignature(empty));
+      draftLastFull.set(sent.targetKey, NavoDrafts.draftFullSignature(empty));
+      draftLastScheduled.set(sent.targetKey, NavoDrafts.draftFullSignature(empty));
+      draftStatusByTarget.set(sent.targetKey, { status: 'idle' });
+    }
+  } else if (currentDraftMeta()?.targetKey === sent.targetKey) {
+    // New content typed while the response was pending must remain saved.
+    commitEditorDraft({ immediate: true });
+  }
+  renderDraftUi();
+}
+
+function noteDraftSendUnconfirmed() {
+  if (!draftsAvailable()) return;
+  const meta = currentDraftMeta();
+  if (!meta) return;
+  showDraftNotice(
+    t('Send was not confirmed. Check the conversation before sending again.'),
+    { confirm: false },
+  );
 }
 
 function configureSession(next) {
@@ -483,7 +656,10 @@ function configureSession(next) {
   restoreParallelHistory(next);
 }
 
-async function openSession(requested, { record = null, background = false, folder = null } = {}) {
+async function openSession(
+  requested,
+  { record = null, background = false, folder = null, revealDraftOnOverview = false } = {},
+) {
   if (busy && !record) return;
   const ticket = ++epoch;
   try {
@@ -504,7 +680,7 @@ async function openSession(requested, { record = null, background = false, folde
     liveParent = null;
     activateProject(next?.workspace || folder || config.workspace);
     if (next) collapsed.delete(next.workspace);
-    restoreDraft(next);
+    restoreDraft(next, { revealOnOverview: revealDraftOnOverview && !id });
     if (!background && innerWidth <= 800) document.body.classList.remove('fold');
     lastRender = '';
     sidebar();
@@ -547,8 +723,16 @@ async function initializeWorkbench(ticket) {
   if (folders.includes(previous)) config.workspace = previous;
   indexSessions(rows);
   const resume = conversation(sessionStorage.getItem('navo.thread')).at(-1);
+  // A reload with no resumed session starts on the overview shell. Let the
+  // new-task draft loader reveal chat once it finds a draft or recovery
+  // versions, unless the user has navigated away by then.
+  const revealDraftOnOverview =
+    !resume &&
+    (typeof page === 'undefined' || page === 'overview') &&
+    !selected &&
+    !current;
   connection(true);
-  await openSession(resume?.id || '', { background: true });
+  await openSession(resume?.id || '', { background: true, revealDraftOnOverview });
 }
 
 async function refreshCurrentTurn(ticket) {
@@ -746,47 +930,39 @@ async function steerRun(record, text) {
   const runId = record.id;
   // Remember the submitted draft and how many events were already visible so
   // a late response only clears this exact draft and ignores older outcomes.
-  const sent = {
-    key: draftKey(),
-    text: task.value,
-    references: references.map((ref) => ({ id: ref.id, part: ref.part })),
-  };
+  const sent = beginDraftSend();
   const baseline = Array.isArray(record.events) ? record.events.length : 0;
   busy = true;
   render();
+  allowDraftEditingWhileSending();
   // The host has not acknowledged the POST yet; wait for its response or a
   // persisted steer event before reporting acceptance or runner confirmation.
   showSteerNotice(runId, 'sending', {}, baseline);
   try {
     const result = await api('sessions/' + runId + '/steer', { text });
-    // Navigation or another epoch makes this response stale for the composer.
-    if (ticket !== epoch || current?.id !== runId) return;
     const status = result && typeof result.status === 'string' ? result.status : 'unknown';
-    const sameDraft =
-      draftKey() === sent.key &&
-      task.value === sent.text &&
-      references.length === sent.references.length &&
-      references.every(
-        (ref, index) =>
-          ref &&
-          ref.id === sent.references[index].id &&
-          ref.part === sent.references[index].part,
-      );
-    if ((status === 'delivered' || status === 'unknown') && sameDraft) {
-      task.value = '';
-      references = [];
-      renderReferences();
-      if (typeof resetApiFiles === 'function') resetApiFiles();
-      if (typeof renderPlan === 'function') renderPlan();
+    // Navigation or another epoch makes this response stale for the composer,
+    // but a confirmed delivery still clears only its submitted stored version.
+    if (ticket !== epoch || current?.id !== runId) {
+      if (status === 'delivered' && sent.meta) finishDraftSend(sent, { sameDraft: false });
+      return;
+    }
+    const sameDraft = draftMatchesSendSnapshot(sent);
+    if (status === 'delivered') {
+      if (sameDraft) clearComposerAfterSteer();
+      finishDraftSend(sent, { sameDraft });
+      warn(t('Codex confirmed delivery to the running turn.'));
+    } else if (status === 'unknown') {
+      // Delivery is not confirmed: keep the draft and ask the user to check.
+      noteDraftSendUnconfirmed();
+      warn(t('Navo could not confirm whether the running turn received the instruction.'));
     }
     showSteerNotice(runId, status, result || {});
-    if (status === 'delivered') warn(t('Codex confirmed delivery to the running turn.'));
-    else if (status === 'unknown')
-      warn(t('Navo could not confirm whether the running turn received the instruction.'));
   } catch (e) {
     // Ignore failures that arrived after the user navigated away.
     if (ticket === epoch && current?.id === runId) {
       showSteerNotice(runId, 'rejected', { error: e.message });
+      noteDraftSendUnconfirmed();
       warn(e);
     }
   } finally {
@@ -797,6 +973,9 @@ async function steerRun(record, text) {
 
 async function submitRun(checkSuite = null, parent = null, options = {}) {
   if (busy || !config) return;
+  // A restored draft with unavailable members or references requires explicit
+  // confirmation even when a keyboard shortcut bypasses the disabled button.
+  if (!checkSuite && draftConfirmationPending()) return;
   const text = checkSuite ? runners[checkSuite] : task.value.trim();
   if (!text) {
     task.focus();
@@ -811,11 +990,15 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
     task.focus();
     return;
   }
-  ++epoch;
+  const ticket = ++epoch;
   busy = true;
   render();
+  allowDraftEditingWhileSending();
   let submittedRequest = null;
   let preservedLimits = null;
+  let draftSendSnapshot = null;
+  let draftSendAttempted = false;
+  let sameDraft = false;
   try {
     let request;
     if (checkSuite) {
@@ -828,6 +1011,9 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
       };
       if (options.newBaseline) request.new_baseline = true;
     } else {
+      // Capture page, project, conversation, exact text and revision before
+      // any await so edits made during preflight or response wait are kept.
+      draftSendSnapshot = beginDraftSend();
       const suite = el('suite').value;
       if (suite && typeof ensurePreflight === 'function') await ensurePreflight();
       request = sessionRequest(text);
@@ -897,6 +1083,7 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
     }
     submittedRequest = request;
     if (!checkSuite && typeof planLimitValues === 'function') preservedLimits = planLimitValues();
+    draftSendAttempted = true;
     const record = await api('sessions', request);
     if (!checkSuite) {
       if (Array.isArray(request.parallel_ids))
@@ -906,12 +1093,9 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
           typeof isParallelCodingActive === 'function' && isParallelCodingActive(),
           request.delivery?.repairs ?? 0,
         );
-      task.value = '';
-      references = [];
-      renderReferences();
-      if (typeof pendingHandoff !== 'undefined') pendingHandoff = null;
-      if (typeof resetApiFiles === 'function') resetApiFiles();
-      if (typeof renderPlan === 'function') renderPlan();
+      sameDraft = draftMatchesSendSnapshot(draftSendSnapshot);
+      if (sameDraft) clearComposerAfterSubmit();
+      finishDraftSend(draftSendSnapshot, { sameDraft });
     }
     // A second window may have appended a turn since our last poll.
     if (record.parent_id && record.parent_id !== request.parent_id) {
@@ -922,13 +1106,20 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
       }
     }
     if (!threadIndex.byTurn.has(record.id)) indexSessions([record, ...allSessions]);
-    await openSession(record.id, { record });
-    if (!checkSuite && budgetHasValues(preservedLimits)) {
-      // Opening the new turn resets composer defaults; keep the user's shared
-      // budget so a follow-up cannot silently run without its limits.
-      if (typeof applyPlanLimits === 'function') applyPlanLimits(preservedLimits);
-      if (typeof validatePlanLimits === 'function') validatePlanLimits();
-      if (typeof preferences === 'function') preferences();
+    // Follow the new turn only while the request is still current and, for a
+    // draft submission, the composer still matches the submitted snapshot.
+    // A late response must not navigate away from a fresh draft or a newer
+    // selection made while the request was in flight.
+    const followSubmitted = ticket === epoch && (checkSuite || sameDraft);
+    if (followSubmitted) {
+      await openSession(record.id, { record });
+      if (!checkSuite && budgetHasValues(preservedLimits)) {
+        // Opening the new turn resets composer defaults; keep the user's shared
+        // budget so a follow-up cannot silently run without its limits.
+        if (typeof applyPlanLimits === 'function') applyPlanLimits(preservedLimits);
+        if (typeof validatePlanLimits === 'function') validatePlanLimits();
+        if (typeof preferences === 'function') preferences();
+      }
     }
   } catch (e) {
     if (
@@ -952,6 +1143,16 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
         // Keep the original submission error visible.
       }
     }
+    if (!checkSuite && draftSendAttempted && draftSendSnapshot) {
+      // Failure or unknown outcome keeps the draft in the editor and in local
+      // storage; never resend automatically.
+      if (
+        typeof commitEditorDraft === 'function' &&
+        draftMatchesSendSnapshot(draftSendSnapshot)
+      )
+        commitEditorDraft({ immediate: true });
+      noteDraftSendUnconfirmed();
+    }
     warn(e);
   } finally {
     busy = false;
@@ -962,11 +1163,13 @@ async function submitRun(checkSuite = null, parent = null, options = {}) {
 el('query').oninput = sidebar;
 el('new').onclick = () => {
   if (config && !busy) {
-    if (!selected && page === 'chat') {
-      task.value = '';
-      references = [];
-    }
     el('query').value = '';
+    if (!selected && page === 'chat') {
+      // Already composing a new task: keep the unsent draft instead of
+      // clearing the composer and deleting its saved version.
+      task.focus();
+      return;
+    }
     openSession('');
   }
 };
@@ -1029,3 +1232,4 @@ el('quit').onclick = async () => {
     }
   }
 };
+if (typeof initDraftIntegration === 'function') initDraftIntegration();

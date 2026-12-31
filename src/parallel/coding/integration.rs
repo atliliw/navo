@@ -608,10 +608,12 @@ mod tests {
             Assignment {
                 agent_id: "w1".into(),
                 task: "Update discount export".into(),
+                acceptance: None,
             },
             Assignment {
                 agent_id: "w2".into(),
                 task: "Add checkout importer".into(),
+                acceptance: None,
             },
         ];
         let labels = vec!["worktree-1-w1".into(), "worktree-2-w2".into()];
@@ -664,6 +666,7 @@ mod tests {
         let plan = vec![Assignment {
             agent_id: "w1".into(),
             task: "Update files".into(),
+            acceptance: None,
         }];
         let labels = vec!["worktree-1-w1".into()];
         let big = "a".repeat(MAX_PROMPT_CONTENT_BYTES);

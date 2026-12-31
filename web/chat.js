@@ -9,6 +9,28 @@ function chatParallelApi(name) {
   return root && typeof root[name] === 'function' ? root[name] : null;
 }
 
+// Plan review helpers are optional so isolated chat tests and older bundles
+// keep rendering without the plan modules.
+function chatPlanReviewApi(name) {
+  const root = typeof globalThis !== 'undefined' ? globalThis : null;
+  return root && typeof root[name] === 'function' ? root[name] : null;
+}
+
+// Session detail may omit plan_status while the session list still carries
+// the effective status; include both in the article rebuild key.
+function chatPlanRowStatus(id) {
+  if (!id) return '';
+  try {
+    if (typeof allSessions !== 'undefined' && Array.isArray(allSessions)) {
+      const row = allSessions.find((item) => item && item.id === id);
+      if (row && typeof row.plan_status === 'string') return row.plan_status;
+    }
+  } catch {
+    // Isolated chat tests have no session list.
+  }
+  return '';
+}
+
 function chatIsParallelRecord(r) {
   const check = chatParallelApi('parallelTraceIsParallel');
   if (!check || !r) return false;
@@ -872,6 +894,14 @@ function renderHistoryTurn(turn) {
   node('div', turn.task, 'question content', row);
   showSources(turn, row);
   renderRecoveries(turn, row);
+  const mountPlanReview = chatPlanReviewApi('planReviewMount');
+  if (mountPlanReview) {
+    try {
+      mountPlanReview(turn, row);
+    } catch (error) {
+      warn(error);
+    }
+  }
   const leadProfile = turn.assignment?.lead || null;
   const engine = leadProfile?.engine || turn.lead_engine || turn.lead_agent || turn.lead_id;
   const name = turn.lead_name || leadProfile?.name || agent(engine);
@@ -1011,6 +1041,14 @@ function renderLatestTurn(r) {
   showSources(r, article);
   renderSteerEvents(r, article);
   renderRecoveries(r, article);
+  const mountPlanReview = chatPlanReviewApi('planReviewMount');
+  if (mountPlanReview) {
+    try {
+      mountPlanReview(r, article);
+    } catch (error) {
+      warn(error);
+    }
+  }
   // The right-hand execution rail owns the full trace. Chat only keeps one
   // compact status link by the latest answer; expandable run details remain
   // inline for sequential runs.
@@ -1123,6 +1161,14 @@ function render() {
   // Keep the right-hand inspector and its single link in sync on every poll,
   // including while the article itself stays untouched.
   syncExecutionRail(r);
+  const syncPlanReview = chatPlanReviewApi('planReviewSync');
+  if (syncPlanReview && r?.id) {
+    try {
+      syncPlanReview(r);
+    } catch (error) {
+      warn(error);
+    }
+  }
   // Live output can change between two events. Avoid rebuilding the article
   // on every poll, but keep the running parent visible above queued follow-ups.
   const key = JSON.stringify([
@@ -1138,14 +1184,23 @@ function render() {
     r?.implementer_id,
     r?.restart_recoverable,
     r?.pending_recoveries,
+    r?.plan_status || chatPlanRowStatus(r?.id),
+    r?.plan_revision,
+    r?.plan_execution_id,
+    r?.plan_review?.status,
     recoveryStateSignature(),
     busy,
-    history.map((x) => [x.id, x.status, x.updated_at_ms]),
+    history.map((x) => [x.id, x.status, x.updated_at_ms, x.plan_status]),
     liveParent?.live,
   ]);
   if (lastRender === key) {
     // syncExecutionRail already updated the trace in place without rebuilding
     // the article or moving the reader's scroll position.
+    return;
+  }
+  // Editing a pending plan must not lose focus or text to a background poll.
+  if (chatPlanReviewApi('planReviewIsEditing')?.(r?.id) && r?.id && article.dataset.id === r.id) {
+    updateComposer(r, turns);
     return;
   }
   lastRender = key;

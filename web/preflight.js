@@ -258,6 +258,9 @@ function refreshSendButton() {
   if (!button) return;
   const issue = (typeof teamIssue === 'function' ? teamIssue() : '') || planIssue();
   button.disabled = !!(typeof busy !== 'undefined' && busy) || !config || !!issue;
+  // The composer button label follows the plan-review toggle for automatic
+  // project parallel coding without changing the base send behavior.
+  if (typeof syncPlanReviewSendButton === 'function') syncPlanReviewSendButton();
 }
 
 function renderPlanFacts(facts, model, state) {
