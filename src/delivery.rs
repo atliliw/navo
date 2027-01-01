@@ -5,9 +5,11 @@ mod baseline;
 pub mod context;
 pub mod diagnose;
 mod diagnostics;
+mod example_case;
+pub(crate) mod local_check;
 mod node_events;
 pub mod regression;
-mod scratch;
+pub(crate) mod scratch;
 pub mod targets;
 pub mod verification;
 use self::targets::VerificationSpec;
@@ -199,7 +201,9 @@ async fn check(
     };
     let mut command = tokio::process::Command::new(exe);
     command
-        .current_dir(path)
+        // Strip any Windows verbatim `\\?\` prefix from canonical paths before
+        // handing them to child tools; MinGW linkers reject such paths.
+        .current_dir(crate::workspace::git::git_path(path))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -220,11 +224,14 @@ async fn check(
                 // rustup selects the toolchain from the launch directory.
                 // Cargo itself runs each test from the copied package.
                 command
-                    .current_dir(root)
+                    .current_dir(crate::workspace::git::git_path(root))
                     .arg("--manifest-path")
-                    .arg(path.join("Cargo.toml"));
+                    .arg(crate::workspace::git::git_path(&path.join("Cargo.toml")));
                 if isolated_cargo_scratch.is_none() {
-                    command.env("CARGO_TARGET_DIR", path.join("target"));
+                    command.env(
+                        "CARGO_TARGET_DIR",
+                        crate::workspace::git::git_path(&path.join("target")),
+                    );
                 }
             }
             Suite::Node => {
@@ -246,8 +253,13 @@ async fn check(
             .env("CARGO_BUILD_JOBS", cargo_jobs().to_string());
     }
     if let Some(scratch) = &isolated_cargo_scratch {
+        // Only the child environment receives the de-verbatim path; the
+        // Scratch guard keeps its canonical root for ownership cleanup.
         command
-            .env("CARGO_TARGET_DIR", scratch.path().join("target"))
+            .env(
+                "CARGO_TARGET_DIR",
+                crate::workspace::git::git_path(&scratch.path().join("target")),
+            )
             .env("CARGO_INCREMENTAL", "0");
     }
     // Scoped Cargo/Node runs guard both the temporary and candidate volumes

@@ -89,6 +89,10 @@ const APP_JS: &str = concat!(
     "\n",
     include_str!("../../web/delivery.js"),
     "\n",
+    include_str!("../../web/local-checks-model.js"),
+    "\n",
+    include_str!("../../web/local-checks.js"),
+    "\n",
     include_str!("../../web/originals.js"),
     "\n",
     include_str!("../../web/projects.js"),
@@ -145,7 +149,9 @@ const STYLE_CSS: &str = concat!(
     "\n",
     include_str!("../../web/plan-review.css"),
     "\n",
-    include_str!("../../web/verification.css")
+    include_str!("../../web/verification.css"),
+    "\n",
+    include_str!("../../web/local-checks.css")
 );
 
 fn asset(content_type: &'static str, bytes: &'static [u8]) -> impl IntoResponse {

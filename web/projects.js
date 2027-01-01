@@ -262,6 +262,25 @@ function sidebar() {
       name.title = path;
       const tools = node('div', '', 'treeTools', header);
       smallButton(tools, 'plus', 'New task here', () => chooseProject(path, true));
+      smallButton(
+        tools,
+        'test',
+        'Verify local changes',
+        async () => {
+          if (!config || busy) return;
+          if (config.workspace !== path) await chooseProject(path);
+          if (!config || config.workspace !== path) return;
+          const tab = el('tab-delivery');
+          if (tab) tab.click();
+          if (
+            typeof globalThis !== 'undefined' &&
+            globalThis.LocalChecks &&
+            typeof globalThis.LocalChecks.requestPreview === 'function'
+          )
+            globalThis.LocalChecks.requestPreview();
+        },
+        'localChecksShortcut',
+      );
       if (path !== folders[0])
         smallButton(tools, 'close', 'Remove project', () => forgetFolder(path));
       if (open) {

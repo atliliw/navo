@@ -30,6 +30,7 @@ pub mod evidence;
 pub mod git;
 pub mod journal;
 pub mod lifecycle;
+pub(crate) mod local_snapshot;
 pub mod patch;
 pub mod service;
 

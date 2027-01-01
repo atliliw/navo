@@ -921,6 +921,14 @@ function localRunner() {
   return suite;
 }
 function deliveryPage(top) {
+  // The primary local-changes check runs before the existing full-suite runner
+  // so both operations stay visible and clearly scoped.
+  if (
+    typeof globalThis !== 'undefined' &&
+    globalThis.LocalChecks &&
+    typeof globalThis.LocalChecks.mount === 'function'
+  )
+    globalThis.LocalChecks.mount(manager);
   const runner = localRunner();
   savedOriginals();
   const guide = node('div', '', 'box deliveryGuide', manager);

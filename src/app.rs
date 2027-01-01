@@ -14,6 +14,8 @@ mod files;
 mod handoffs;
 mod history;
 mod instance;
+mod local_checks;
+mod local_reports;
 #[cfg(windows)]
 mod originals;
 mod plan_review;
@@ -527,6 +529,8 @@ pub struct SessionStore {
     plans: Arc<plan_review::PlanManager>,
     /// Stable per-data-directory service instance identifier.
     instance_id: String,
+    /// Local pre-commit checks, previews and persisted minimal reports.
+    local_checks: Arc<local_checks::LocalChecks>,
     sessions: Mutex<History>,
 }
 
@@ -589,6 +593,7 @@ impl SessionStore {
             |id| recoveries.has_journal(id),
         );
         let instance_id = instance::load_or_create(&data_dir);
+        let local_checks = local_checks::LocalChecks::load(data_dir.clone());
         Arc::new(Self {
             baselines: crate::delivery::Baselines::desktop(&data_dir),
             projects: crate::projects::Projects::new(&data_dir),
@@ -602,6 +607,7 @@ impl SessionStore {
             recoveries,
             plans,
             instance_id,
+            local_checks,
             sessions: Mutex::new(History::restore(sessions)),
         })
     }
@@ -1551,6 +1557,7 @@ pub fn build_router(mut state: DesktopState) -> Router {
         .route("/api/sessions/{id}/transcript", get(files::read_transcript))
         .route("/api/shutdown", post(shutdown))
         .merge(connections_api::routes())
+        .merge(local_checks::routes())
         .with_state(state)
 }
 

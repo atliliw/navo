@@ -1,0 +1,733 @@
+/* Local change checks: preview, scoped target form, result card and history. */
+
+.localChecks {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  margin: 0 0 18px;
+  padding: 18px 20px;
+  border: 1px solid #344c70;
+  border-radius: 15px;
+  background:
+    radial-gradient(120% 140% at 100% 0%, #1d3354 0%, transparent 55%),
+    linear-gradient(135deg, #152238, #111828);
+}
+.localChecksHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+  min-width: 0;
+}
+.localChecksTitleWrap {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+.localChecksTitle {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.2px;
+  color: #f2f6ff;
+}
+.localChecksBadges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.localChecksBadge {
+  padding: 1px 8px;
+  border: 1px solid color-mix(in srgb, #79baff 38%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, #79baff 13%, transparent);
+  color: #d2e9ff;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.localChecksBadgeMuted {
+  border-color: #ffffff1f;
+  background: #ffffff08;
+  color: #a9b8d3;
+}
+.localChecksSub {
+  margin: 0;
+  color: #a9b8d3;
+  font-size: 12.5px;
+  line-height: 1.5;
+  max-width: 72ch;
+}
+.localChecksHeadActions,
+.localChecksActions,
+.localChecksResultActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.localChecks button {
+  padding: 8px 13px;
+  border-radius: 9px;
+  font-size: 12.5px;
+}
+.localChecks .localChecksPrimary {
+  background: #9dbfff;
+  color: #0d1c35;
+  font-weight: 650;
+  border: 1px solid #b9d2ff;
+}
+.localChecks .localChecksPrimary:hover:not(:disabled) {
+  background: #b8d1ff;
+}
+.localChecks .subtle {
+  background: #ffffff0c;
+  border: 1px solid #ffffff1c;
+  color: #d7e2f5;
+}
+.localChecks .subtle:hover:not(:disabled) {
+  background: #ffffff17;
+}
+.localChecks button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.localChecks code {
+  font:
+    11.5px/1.5 Consolas,
+    monospace;
+  color: #9cd6ff;
+  overflow-wrap: anywhere;
+}
+.localChecksLoading,
+.localChecksHistoryEmpty {
+  color: #a9b8d3;
+  font-size: 12px;
+  padding: 6px 0;
+}
+.localChecksPreview,
+.localChecksForm,
+.localChecksResult {
+  display: grid;
+  gap: 11px;
+  min-width: 0;
+  padding: 13px;
+  border: 1px solid #ffffff17;
+  border-radius: 12px;
+  background: #ffffff05;
+}
+.localChecksPreviewHead,
+.localChecksGuardsHead,
+.localChecksHistoryHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  color: #e8efff;
+  font-size: 12.5px;
+}
+.localChecksSnapshot {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.localChecksCell {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid #ffffff12;
+  border-radius: 10px;
+  background: #0b111d;
+}
+.localChecksCellLabel {
+  color: #8f9db8;
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+.localChecksCell strong,
+.localChecksCell code {
+  color: #ecf3ff;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.localChecksStagingNote,
+.localChecksSaveNote,
+.localChecksGuardsNote,
+.localChecksSampleNote,
+.localChecksCargoNote,
+.localChecksTrustNote,
+.localChecksRunNote,
+.localChecksMarkdownNote {
+  margin: 0;
+  color: #9fadc7;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.localChecksPartial,
+.localChecksBlocked,
+.localChecksStale,
+.localChecksCleanupError,
+.localChecksProtectedWarning,
+.localChecksSpaceWarning {
+  display: grid;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.localChecksPartial {
+  border: 1px solid color-mix(in srgb, #f0bd6f 48%, transparent);
+  background: color-mix(in srgb, #f0bd6f 12%, transparent);
+  color: #ffe1b8;
+}
+.localChecksPartial strong {
+  color: #ffd08a;
+  font-size: 12px;
+}
+.localChecksBlocked,
+.localChecksCleanupError,
+.localChecksProtectedWarning {
+  border: 1px solid color-mix(in srgb, #ff8f9f 42%, transparent);
+  background: color-mix(in srgb, #ff8f9f 10%, transparent);
+  color: #ffc2ca;
+}
+.localChecksStale,
+.localChecksSpaceWarning {
+  border: 1px solid color-mix(in srgb, #f0bd6f 42%, transparent);
+  background: color-mix(in srgb, #f0bd6f 10%, transparent);
+  color: #ffe0b5;
+}
+.localChecksBlockedItem {
+  color: #ffd7dc;
+  font-size: 11px;
+}
+.localChecksStaging {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.localChecksStageChip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #ffffff1c;
+  background: #ffffff08;
+  color: #cdd9ed;
+  font-size: 10.5px;
+}
+.localChecksStageChip.empty {
+  opacity: 0.55;
+}
+.localChecksStageChip.warn {
+  border-color: color-mix(in srgb, #f0bd6f 50%, transparent);
+  color: #ffe0b5;
+}
+.localChecksPaths summary,
+.localChecksMarkdownPreview summary,
+.localChecksDetail summary {
+  cursor: pointer;
+  color: #a5ceff;
+  font-size: 11.5px;
+  padding: 2px 0;
+}
+.localChecksPathGroup {
+  display: grid;
+  gap: 3px;
+  margin-top: 6px;
+  padding-left: 2px;
+  min-width: 0;
+}
+.localChecksPathGroup strong {
+  color: #b8c6de;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.localChecksPath {
+  display: block;
+  color: #9cd6ff;
+  font-size: 11px;
+}
+.localChecksBlockNote {
+  color: #ffd8a8;
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, #f0bd6f 35%, transparent);
+  background: #f0bd6f12;
+}
+.localChecksSuggestion,
+.localChecksHint {
+  color: #b6c4de;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.localChecksControls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 9px 12px;
+  min-width: 0;
+}
+.localChecksField {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.localChecksWide {
+  grid-column: 1 / -1;
+}
+.localChecksFieldLabel {
+  color: #aebbd4;
+  font-size: 11px;
+  font-weight: 600;
+}
+.localChecksField input[type='text'],
+.localChecksField input[type='search'],
+.localChecksField select,
+.localChecksField textarea,
+.localChecksGuardFilter {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid #ffffff1f;
+  border-radius: 9px;
+  background: #080d17;
+  color: #edf2ff;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  outline: none;
+}
+.localChecksField textarea {
+  resize: vertical;
+  min-height: 48px;
+  font-family: Consolas, monospace;
+  font-size: 11.5px;
+}
+.localChecksField input:focus,
+.localChecksField select:focus,
+.localChecksField textarea:focus,
+.localChecksGuardFilter:focus {
+  border-color: color-mix(in srgb, #8dc2ff 70%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, #8dc2ff 22%, transparent);
+}
+.localChecksField [aria-invalid='true'] {
+  border-color: #ff8f9f;
+}
+.localChecksFieldError {
+  color: #ff9eaa;
+  font-size: 10.5px;
+  line-height: 1.35;
+  min-height: 0;
+}
+.localChecksFieldError:empty {
+  display: none;
+}
+.localChecksRegression,
+.localChecksSample,
+.localChecksCargo {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 9px 12px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px dashed #ffffff1c;
+  border-radius: 11px;
+  background: #080d1799;
+}
+.localChecksSample .localChecksAssertionBox {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding-top: 6px;
+  border-top: 1px solid #ffffff12;
+}
+.localChecksAssertion {
+  display: block;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #050a12;
+  border: 1px solid #ffffff12;
+  color: #b7e0ff;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.localChecksGuardsSection {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.localChecksGuardCount {
+  color: #9fadc7;
+  font-size: 10.5px;
+}
+.localChecksGuardFilter {
+  max-width: 280px;
+  padding: 5px 8px;
+  font-size: 11px;
+}
+.localChecksGuards {
+  display: grid;
+  gap: 4px;
+  max-height: 180px;
+  overflow: auto;
+  padding: 6px;
+  border: 1px solid #ffffff12;
+  border-radius: 10px;
+  background: #080d1799;
+}
+.localChecksGuardItem {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 26px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  color: #d7e2f5;
+  font-size: 11.5px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.localChecksGuardItem:hover {
+  background: #ffffff0a;
+}
+.localChecksGuardItem input {
+  flex: none;
+  accent-color: #8dc2ff;
+}
+.localChecksNoTests {
+  color: #a9b8d3;
+  font-size: 11.5px;
+}
+.localChecksScopeBox {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid #ffffff17;
+  border-radius: 11px;
+  background: #0a101b;
+}
+.localChecksScopeBox > strong {
+  color: #e8efff;
+  font-size: 12px;
+}
+.localChecksScope {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.localChecksScopeLine {
+  color: #b9c7df;
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.localChecksConfirmWrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: #d7e2f5;
+  font-size: 11.5px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+.localChecksConfirmWrap input {
+  flex: none;
+  margin-top: 2px;
+  accent-color: #8dc2ff;
+}
+.localChecksRunNote {
+  margin: 0;
+}
+.localChecksRunMeta,
+.localChecksFreshness {
+  color: #93a1ba;
+  font-size: 10.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.localChecksFreshness {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #ffffff1c;
+  background: #ffffff08;
+  color: #b7c4da;
+  white-space: nowrap;
+}
+.localChecksFreshness.fresh {
+  border-color: #2f6b5d;
+  background: #112927;
+  color: #8fe4c2;
+}
+.localChecksFreshness.stale {
+  border-color: #7a5a2c;
+  background: #2a2113;
+  color: #ffd8a8;
+}
+.localChecksFreshness.warn {
+  border-color: #7a5a2c;
+  background: #2a2113;
+  color: #ffd8a8;
+}
+.localChecksOutcome {
+  border-width: 1px;
+}
+.localChecksOutcome.outcome-pass {
+  border-color: #24554c;
+  background: linear-gradient(135deg, #11292724, #1129270a);
+}
+.localChecksOutcome.outcome-fail {
+  border-color: #653445;
+  background: linear-gradient(135deg, #301d2824, #301d280a);
+}
+.localChecksOutcome.outcome-warn {
+  border-color: #6b552a;
+  background: linear-gradient(135deg, #2c231424, #2c23140a);
+}
+.localChecksOutcomeTitle,
+.localChecksRunStatus {
+  color: #f2f6ff;
+  font-size: 14px;
+  font-weight: 650;
+}
+.localChecksOutcome.outcome-pass .localChecksOutcomeTitle {
+  color: #8fe4c2;
+}
+.localChecksOutcome.outcome-fail .localChecksOutcomeTitle {
+  color: #ffabb4;
+}
+.localChecksOutcome.outcome-warn .localChecksOutcomeTitle {
+  color: #ffd8a8;
+}
+.localChecksOutcomeDetail {
+  margin: 0;
+  color: #cdd9ed;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.localChecksResultHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  min-width: 0;
+}
+.localChecksDetail {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.localChecksResultDetail {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: #080d17;
+  border: 1px solid #ffffff12;
+  color: #c6d3e8;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.localChecksComparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.localChecksCompCell {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid #ffffff12;
+  border-radius: 10px;
+  background: #0b111d;
+}
+.localChecksCompLabel {
+  color: #8f9db8;
+  font-size: 10.5px;
+}
+.localChecksCompValue {
+  color: #eef3ff;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.localChecksCompValue[data-status='passed'],
+.localChecksCompValue[data-status='true'] {
+  color: #8fe4c2;
+}
+.localChecksCompValue[data-status='assertion_failed'],
+.localChecksCompValue[data-status='false'] {
+  color: #ffabb4;
+}
+.localChecksCompValue[data-status='not_run'],
+.localChecksCompValue[data-status='unknown'] {
+  color: #b7c4da;
+}
+.localChecksUncovered,
+.localChecksNext {
+  color: #a9b8d3;
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.localChecksNext {
+  color: #d7e2f5;
+}
+.localChecksMarkdownPreview {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.localChecksMarkdown {
+  margin: 4px 0 0;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid #ffffff12;
+  background: #050a12;
+  color: #cfe0f7;
+  font:
+    11px/1.55 Consolas,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.localChecksError {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid #653445;
+  background: #301d28;
+  color: #ffabb4;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.localChecksError .subtle {
+  margin-top: 6px;
+}
+.localChecksHistory {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding-top: 10px;
+  border-top: 1px solid #ffffff12;
+}
+.localChecksHistoryItem {
+  min-width: 0;
+  border: 1px solid #ffffff12;
+  border-radius: 10px;
+  background: #ffffff04;
+}
+.localChecksHistoryItem.selected {
+  border-color: #45648f;
+  background: #18273f66;
+}
+.localChecksHistoryOpen {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: transparent;
+}
+.localChecksHistoryOpen:hover {
+  background: #ffffff0a;
+}
+.localChecksHistoryTitle {
+  color: #e8efff;
+  font-size: 12px;
+  font-weight: 600;
+}
+.localChecksHistoryMeta {
+  color: #93a1ba;
+  font-size: 10.5px;
+}
+.localChecksHistoryOutcome {
+  margin-left: auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  border: 1px solid #ffffff1c;
+  color: #cdd9ed;
+}
+.localChecksHistoryOutcome.outcome-pass {
+  border-color: #2f6b5d;
+  background: #112927;
+  color: #8fe4c2;
+}
+.localChecksHistoryOutcome.outcome-fail {
+  border-color: #653445;
+  background: #301d28;
+  color: #ffabb4;
+}
+.localChecksHistoryOutcome.outcome-warn {
+  border-color: #7a5a2c;
+  background: #2a2113;
+  color: #ffd8a8;
+}
+
+/* Project menu shortcut stays aligned with the existing folder row tools. */
+.folderRow .localChecksShortcut {
+  color: #9cd6ff;
+}
+
+@media (max-width: 650px) {
+  .localChecks {
+    padding: 14px;
+    gap: 11px;
+  }
+  .localChecksSnapshot {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .localChecksControls,
+  .localChecksRegression,
+  .localChecksSample,
+  .localChecksCargo {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .localChecksComparison {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .localChecksHeadActions,
+  .localChecksActions,
+  .localChecksResultActions {
+    width: 100%;
+  }
+  .localChecksHeadActions .localChecksPrimary,
+  .localChecksActions .localChecksPrimary {
+    flex: 1 1 auto;
+  }
+  .localChecksFreshness {
+    white-space: normal;
+  }
+  .localChecksGuardFilter {
+    max-width: none;
+  }
+  .localChecksHistoryOutcome {
+    margin-left: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .localChecks button {
+    transition: none;
+  }
+}

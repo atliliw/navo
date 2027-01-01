@@ -78,6 +78,13 @@ function sidebarGroups(threads, folders, query, pinned, archived) {
       delivery: state.delivery,
       last_check: state.last_check,
       phase: state.phase,
+      // Keep scoped verification metadata from the turn that supplies status
+      // so labels can distinguish targeted runs from generic verification.
+      ...(state.verification_mode != null
+        ? { verification_mode: state.verification_mode }
+        : {}),
+      ...(state.plan_status != null ? { plan_status: state.plan_status } : {}),
+      ...(state.plan_revision != null ? { plan_revision: state.plan_revision } : {}),
     };
     if (archived.has(first.id)) hidden.push(entry);
     else (projects.get(first.workspace) || recent).push(entry);
