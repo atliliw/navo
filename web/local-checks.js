@@ -15,6 +15,9 @@
   const scope =
     root.LocalChecksScope ||
     (typeof require === 'function' ? require('./local-checks-scope.js') : null);
+  const repair =
+    root.LocalChecksRepair ||
+    (typeof require === 'function' ? require('./local-checks-repair.js') : null);
   if (!model || !scope) return;
 
   const t = (key) => model.translate(key);
@@ -62,6 +65,56 @@
     };
   }
 
+  function readSaveReplayPreference() {
+    try {
+      return root.localStorage?.getItem('navo.localChecks.saveReplay') === 'true';
+    } catch {
+      return false;
+    }
+  }
+
+  function writeSaveReplayPreference(enabled) {
+    try {
+      root.localStorage?.setItem('navo.localChecks.saveReplay', enabled ? 'true' : 'false');
+    } catch {
+      // Storage may be unavailable in tests or private contexts.
+    }
+  }
+
+  function repairStartKey(project, runId) {
+    return String(project || '') + '\n' + String(runId || '');
+  }
+
+  function readRepairStarted() {
+    try {
+      const raw = root.localStorage?.getItem('navo.localChecks.repairStarted');
+      if (!raw) return {};
+      const list = JSON.parse(raw);
+      const out = {};
+      if (Array.isArray(list))
+        for (const item of list) if (typeof item === 'string') out[item] = true;
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  function markRepairStarted(project, runId) {
+    const key = repairStartKey(project, runId);
+    if (!key || state.repairStarted[key]) return;
+    state.repairStarted = { ...state.repairStarted, [key]: true };
+    try {
+      const keys = Object.keys(state.repairStarted).slice(-200);
+      root.localStorage?.setItem('navo.localChecks.repairStarted', JSON.stringify(keys));
+    } catch {
+      // Storage may be unavailable; the in-memory marker still applies.
+    }
+  }
+
+  function isRepairStarted(project, runId) {
+    return !!state.repairStarted[repairStartKey(project, runId)];
+  }
+
   const state = {
     project: '',
     host: null,
@@ -72,9 +125,18 @@
     legacyServer: false,
     previewSeq: 0,
     previewRequestSource: '',
+    previewRequestReplay: '',
     previewDiffs: {},
     compareOpen: false,
     previewConsumed: false,
+    replayFrom: '',
+    replaySource: '',
+    saveReplay: readSaveReplayPreference(),
+    repairByRun: {},
+    repairStarted: readRepairStarted(),
+    reportDetails: {},
+    detailRequested: {},
+    detailLoading: {},
     matchByRun: {},
     preview: null,
     previewLoading: false,
@@ -144,6 +206,7 @@
     if (value === selectedSource()) return;
     const previous = state.preview;
     state.carriedCase =
+      !state.replayFrom &&
       value === 'index' &&
       previous &&
       previous.source === 'worktree' &&
@@ -161,6 +224,7 @@
     state.previewConsumed = false;
     state.previewLoading = false;
     state.previewRequestSource = '';
+    state.previewRequestReplay = '';
     state.idempotency = { signature: '', key: '' };
     state.previewSeq += 1;
     if (state.refs?.confirmEl) state.refs.confirmEl.checked = false;
@@ -211,6 +275,14 @@
     state.carriedCase = null;
     state.legacyServer = false;
     state.previewRequestSource = '';
+    state.previewRequestReplay = '';
+    state.replayFrom = '';
+    state.replaySource = '';
+    state.repairByRun = {};
+    state.repairStarted = readRepairStarted();
+    state.reportDetails = {};
+    state.detailRequested = {};
+    state.detailLoading = {};
     state.matchByRun = {};
     state.previewDiffs = {};
     state.compareOpen = false;
@@ -253,6 +325,10 @@
       verified_tree: report.verified_tree || prev.verified_tree || '',
       last_commit_match: report.last_commit_match || prev.last_commit_match || null,
       selection_digest: report.selection_digest || prev.selection_digest || '',
+      replay: report.replay || prev.replay || null,
+      replay_available: report.replay_available || prev.replay_available || false,
+      replay_condition_digest: report.replay_condition_digest || prev.replay_condition_digest || '',
+      replay_error: report.replay_error || prev.replay_error || '',
       suite: report.suite || prev.suite || '',
       targets: report.targets.length ? report.targets : prev.targets || [],
       result:
@@ -287,7 +363,8 @@
         : [];
       state.historyLoaded = true;
       state.historyLoading = false;
-      state.historyError = '';
+      // A silent refresh after a failed clear preserves that visible error.
+      if (!silent) state.historyError = '';
       render();
     } catch (error) {
       if (ticket !== state.ticket) return;
@@ -299,8 +376,10 @@
   }
 
   function openHistoryReport(raw) {
-    const report = model.normalizeReport(raw);
-    if (!report.id) return;
+    const summary = model.normalizeReport(raw);
+    if (!summary.id) return;
+    const cached = state.reportDetails[summary.id];
+    const report = cached?.replay ? mergeRun(summary, cached) : summary;
     clearPoll();
     state.run = report;
     state.canceling = false;
@@ -312,8 +391,56 @@
     state.submitError = '';
     state.detailOpen = false;
     state.markdownOpen = false;
+    state.repairByRun = {};
     render();
     if (model.isActiveStatus(report.status)) startPoll(report.id);
+    else fetchReportDetail(report.id);
+  }
+
+  async function fetchReportDetail(id) {
+    if (!id) return;
+    const cached = state.reportDetails[id];
+    if (cached?.replay) {
+      // Reopening a report keeps its cached detail, including replay evidence.
+      if (state.run && state.run.id === id && !state.run.replay) {
+        state.run = mergeRun(state.run, cached);
+        render();
+      }
+      return;
+    }
+    if (state.detailLoading[id]) return;
+    const ticket = state.ticket;
+    const project = state.project;
+    if (!project) return;
+    state.detailRequested = { ...state.detailRequested, [id]: true };
+    state.detailLoading = { ...state.detailLoading, [id]: true };
+    try {
+      const raw = await apiCall(
+        'local-checks/' + encodeURIComponent(id) + '?project=' + encodeURIComponent(project),
+      );
+      if (ticket !== state.ticket) return;
+      const detail = model.normalizeReport(raw);
+      if (detail.id !== id) return;
+      state.reportDetails = { ...state.reportDetails, [id]: detail };
+      if (state.run && state.run.id === id) {
+        state.run = mergeRun(state.run, detail);
+        delete state.freshness[id];
+      }
+      const rootId = detail.replay?.root_report_id;
+      if (rootId && rootId !== id && !state.reportDetails[rootId]) fetchReportDetail(rootId);
+      render();
+    } catch {
+      // The summary remains usable even when detail loading fails; allow retry.
+      const nextRequested = { ...state.detailRequested };
+      delete nextRequested[id];
+      state.detailRequested = nextRequested;
+    } finally {
+      if (ticket === state.ticket) {
+        const next = { ...state.detailLoading };
+        delete next[id];
+        state.detailLoading = next;
+      }
+    }
   }
 
   async function clearHistory() {
@@ -333,26 +460,47 @@
     state.historyError = '';
     render();
     const errors = [];
+    const deleted = new Set();
     for (const id of ids) {
       try {
         await apiCall('local-checks/' + encodeURIComponent(id), undefined, 'DELETE');
+        deleted.add(id);
       } catch (error) {
         // A 204 No Content reply makes the shared JSON api helper throw while
         // parsing the empty body; treat that as a completed delete.
-        if (!/unexpected end|json/i.test(String(error && error.message ? error.message : error)))
-          errors.push(error.message || String(error));
+        if (/unexpected end|json/i.test(String(error && error.message ? error.message : error)))
+          deleted.add(id);
+        else errors.push(error.message || String(error));
       }
       if (ticket !== state.ticket) return;
     }
-    const cleared = new Set(ids);
-    state.history = [];
-    if (state.run && cleared.has(state.run.id)) {
+    state.history = state.history.filter((row) => !deleted.has(row.id));
+    if (state.run && deleted.has(state.run.id)) {
       clearPoll();
       state.run = null;
       state.copyState = { id: '', loading: false, error: '', copied: false };
       state.cancelError = '';
     }
-    for (const id of cleared) delete state.runMeta[id];
+    if (deleted.size) {
+      if (deleted.has(state.replayFrom)) {
+        state.replayFrom = '';
+        state.replaySource = '';
+      }
+      for (const id of deleted) {
+        delete state.runMeta[id];
+        delete state.reportDetails[id];
+        delete state.detailRequested[id];
+        delete state.detailLoading[id];
+        delete state.repairByRun[id];
+      }
+      const prefix = String(state.project || '') + '\n';
+      const remaining = {};
+      for (const [key, value] of Object.entries(state.repairStarted || {})) {
+        const keyId = key.startsWith(prefix) ? key.slice(prefix.length) : '';
+        if (!keyId || !deleted.has(keyId)) remaining[key] = value;
+      }
+      state.repairStarted = remaining;
+    }
     state.clearing = false;
     if (errors.length)
       state.historyError = format('Could not remove {n} report(s): {error}', {
@@ -383,13 +531,26 @@
   async function previewLocalChecks(options = {}) {
     const project = state.project;
     if (!project) return;
+    if (options.clearReplay) {
+      state.replayFrom = '';
+      state.replaySource = '';
+    } else if (options.replayFrom) {
+      state.replayFrom = String(options.replayFrom);
+    }
     const source = model.normalizeSource(options.source || state.source);
-    if (state.previewLoading && state.previewRequestSource === source) return;
+    if (
+      state.previewLoading &&
+      state.previewRequestSource === source &&
+      state.previewRequestReplay === state.replayFrom
+    )
+      return;
     if (source !== selectedSource()) state.source = source;
+    if (state.replayFrom) state.replaySource = source;
     const ticket = state.ticket;
     const seq = ++state.previewSeq;
     state.previewLoading = true;
     state.previewRequestSource = source;
+    state.previewRequestReplay = state.replayFrom;
     state.previewDiffs = {};
     state.compareOpen = false;
     state.previewConsumed = false;
@@ -399,7 +560,12 @@
     render();
     try {
       const body = { project };
-      if (source === 'index') body.source = 'index';
+      if (state.replayFrom) {
+        body.replay_from = state.replayFrom;
+        body.source = source;
+      } else if (source === 'index') {
+        body.source = 'index';
+      }
       const raw = await apiCall('local-checks/preview', body);
       if (ticket !== state.ticket || seq !== state.previewSeq) return;
       const capability = scope.previewCapability(raw, source);
@@ -408,9 +574,22 @@
         state.preview = null;
         state.previewLoading = false;
         state.previewRequestSource = '';
+        state.previewRequestReplay = '';
         state.previewError = t(
           capability.reasonKey ||
             'The running Navo service does not support staged-area verification. No check was started.',
+        );
+        state.confirm = false;
+        render();
+        return;
+      }
+      if (state.replayFrom && !model.isObject(raw?.replay)) {
+        state.preview = null;
+        state.previewLoading = false;
+        state.previewRequestSource = '';
+        state.previewRequestReplay = '';
+        state.previewError = t(
+          'The running Navo service does not support replay conditions. No check was started.',
         );
         state.confirm = false;
         render();
@@ -426,9 +605,26 @@
       state.legacyServer = capability.legacy;
       state.preview = preview;
       state.previewsBySource = { ...state.previewsBySource, [source]: preview };
-      state.form = model.defaultForm(preview, last);
+      if (state.replayFrom && preview.replay?.available && preview.replay.condition) {
+        const condition = preview.replay.condition;
+        state.form = {
+          suite: 'node',
+          mode: 'regression',
+          casePath: condition.case_path,
+          caseName: condition.case_name,
+          guards: condition.protected.map((file) => file.path),
+          module: '',
+          exportName: '',
+          argsText: '',
+          expectedText: '',
+          cargoTarget: '',
+        };
+      } else {
+        state.form = model.defaultForm(preview, last);
+      }
       state.previewLoading = false;
       state.previewRequestSource = '';
+      state.previewRequestReplay = '';
       state.previewError = '';
       state.idempotency = { signature: '', key: '' };
       state.submitting = false;
@@ -446,6 +642,7 @@
       if (ticket !== state.ticket || seq !== state.previewSeq) return;
       state.previewLoading = false;
       state.previewRequestSource = '';
+      state.previewRequestReplay = '';
       state.previewError = error.message || String(error);
       render();
     }
@@ -622,6 +819,7 @@
         total,
       });
     }
+    if (refs.replayDisclosureEl) refs.replayDisclosureEl.textContent = replayDisclosureText();
     updateStartButton(built);
   }
 
@@ -632,12 +830,25 @@
       ? model.normalizeSource(state.preview.source)
       : selectedSource();
     const block = state.preview ? model.startBlockReason(state.preview, previewSource) : '';
-    const disabled = !!(block || !built.valid || !state.confirm || state.submitting);
+    const replayMode =
+      !!state.replayFrom &&
+      state.preview?.replay?.available === true &&
+      !!state.preview?.replay?.selection;
+    const builtValid = replayMode ? true : built.valid;
+    const disabled = !!(block || !builtValid || !state.confirm || state.submitting);
     refs.startBtn.disabled = disabled;
-    const startKey =
+    let startKey =
       previewSource === 'index' ? 'Start staged-area verification' : 'Start worktree verification';
-    refs.startBtn.textContent = t(state.submitting ? 'Starting…' : startKey);
-    refs.startBtn.title = !built.valid
+    if (replayMode)
+      startKey = format('Start replay verification ({source})', {
+        source: sourceLabel(previewSource),
+      });
+    refs.startBtn.textContent = state.submitting
+      ? t('Starting…')
+      : replayMode
+        ? startKey
+        : t(startKey);
+    refs.startBtn.title = !builtValid
       ? t('Fix the highlighted fields to continue.')
       : !state.confirm
         ? t('Confirm the test scope before starting.')
@@ -650,14 +861,17 @@
 
   async function startRun() {
     if (state.submitting || !state.preview || !state.confirm || activeRun()) return;
-    const built = currentBuilt();
+    const preview = state.preview;
+    const replayMode =
+      !!state.replayFrom && preview.replay?.available === true && !!preview.replay.selection;
+    const built = replayMode ? { valid: true } : currentBuilt();
     if (!built.valid) {
       updateDerived();
       return;
     }
+    const selection = replayMode ? preview.replay.selection : built.selection;
     const ticket = state.ticket;
     const project = state.project;
-    const preview = state.preview;
     const previewSource = model.normalizeSource(preview.source);
     if (previewSource !== selectedSource()) {
       updateDerived();
@@ -669,9 +883,11 @@
       '|' +
       previewSource +
       '|' +
+      (state.replayFrom || '') +
+      '|' +
       previewId +
       '|' +
-      model.selectionSignature(built.selection);
+      model.selectionSignature(selection);
     if (state.idempotency.signature !== signature)
       state.idempotency = { signature, key: newIdempotencyKey() };
     const key = state.idempotency.key;
@@ -683,9 +899,18 @@
         project,
         preview_id: previewId,
         idempotency_key: key,
-        selection: built.selection,
+        selection,
       };
       if (previewSource === 'index') body.source = 'index';
+      if (replayMode) body.replay_from = state.replayFrom;
+      if (
+        !replayMode &&
+        state.saveReplay &&
+        selection.suite === 'node' &&
+        selection.regression &&
+        !selection.sample
+      )
+        body.save_replay = true;
       const response = await apiCall('local-checks', body);
       if (ticket !== state.ticket) return;
       if (!response || typeof response.run_id !== 'string' || !response.run_id)
@@ -694,7 +919,15 @@
       state.confirm = false;
       state.previewConsumed = true;
       state.previewDiffs = {};
-      const meta = model.metaForSelection(built.selection, preview);
+      const meta = model.metaForSelection(selection, preview);
+      if (replayMode && preview.replay.condition) {
+        meta.mode = 'regression';
+        meta.regression = {
+          path: preview.replay.condition.case_path,
+          name: preview.replay.condition.case_name,
+        };
+        meta.targets = preview.replay.condition.protected.map((file) => file.path);
+      }
       state.runMeta[response.run_id] = meta;
       state.run = {
         id: response.run_id,
@@ -706,8 +939,12 @@
         verified_tree: '',
         last_commit_match: null,
         selection_digest: '',
-        suite: built.selection.suite,
-        targets: Array.isArray(built.selection.targets) ? built.selection.targets.slice() : [],
+        replay: null,
+        replay_available: false,
+        replay_condition_digest: '',
+        replay_error: '',
+        suite: selection.suite,
+        targets: Array.isArray(selection.targets) ? selection.targets.slice() : [],
         result: null,
         error: '',
         cleanup_error: '',
@@ -964,6 +1201,233 @@
         copied: false,
       };
       render();
+    }
+  }
+
+  async function startReplayFrom(run, sourceOverride) {
+    if (!run || !run.id) return;
+    const source = model.normalizeSource(sourceOverride || run.source);
+    state.replayFrom = run.id;
+    state.replaySource = source;
+    if (run.replay) state.reportDetails = { ...state.reportDetails, [run.id]: run };
+    state.source = source;
+    state.preview = null;
+    state.previewError = '';
+    state.submitError = '';
+    state.confirm = false;
+    state.repairByRun = {};
+    render();
+    if (!run.replay) fetchReportDetail(run.id);
+    await previewLocalChecks({ source, clearRun: true });
+  }
+
+  function verifyStagedFrom(run) {
+    if (
+      repair &&
+      run &&
+      run.id &&
+      (run.replay || run.replay_available || run.replay_condition_digest)
+    ) {
+      startReplayFrom(run, 'index');
+      return;
+    }
+    state.replayFrom = '';
+    state.replaySource = '';
+    state.source = 'index';
+    state.preview = null;
+    state.previewError = '';
+    state.confirm = false;
+    previewLocalChecks({ source: 'index', clearRun: true });
+  }
+
+  function ensureRepairEntry(run) {
+    if (!run || !run.id) return null;
+    const existing = state.repairByRun[run.id];
+    if (existing) return existing;
+    const prompt = repair ? repair.buildRepairPrompt(run, state.runMeta[run.id] || null) : null;
+    const entry = {
+      open: false,
+      text: prompt ? prompt.text : '',
+      copied: false,
+      copyError: '',
+      draftNotice: '',
+      draftTone: 'info',
+    };
+    return entry;
+  }
+
+  function openRepair(run) {
+    if (!repair || !run || !run.id) return;
+    if (!repair.repairEligibility(run).eligible) return;
+    const existing = ensureRepairEntry(run) || {};
+    markRepairStarted(state.project, run.id);
+    state.repairByRun = {
+      ...state.repairByRun,
+      [run.id]: {
+        ...existing,
+        open: true,
+        copied: false,
+        copyError: '',
+        draftNotice: '',
+        draftTone: 'info',
+      },
+    };
+    render();
+  }
+
+  async function copyRepair(run) {
+    if (!repair || !run || !run.id) return;
+    const entry = ensureRepairEntry(run);
+    if (!entry) return;
+    markRepairStarted(state.project, run.id);
+    const copied = await repair.copyRepairText(entry.text);
+    state.repairByRun = {
+      ...state.repairByRun,
+      [run.id]: {
+        ...entry,
+        open: true,
+        copied,
+        copyError: copied
+          ? ''
+          : t('Could not copy the repair instructions. Select the text and copy it manually.'),
+      },
+    };
+    render();
+  }
+
+  async function createRepairDraft(run) {
+    if (!repair || !run || !run.id) return;
+    const entry = ensureRepairEntry(run);
+    if (!entry) return;
+    markRepairStarted(state.project, run.id);
+    const result = await repair.createNavoDraft(state.project, entry.text);
+    state.repairByRun = {
+      ...state.repairByRun,
+      [run.id]: {
+        ...entry,
+        open: true,
+        copied: false,
+        copyError: '',
+        draftNotice: repair.draftNoticeFor(result.reason),
+        draftTone: result.ok ? 'pass' : 'warn',
+      },
+    };
+    render();
+  }
+
+  function evidenceReports(run) {
+    const map = new Map();
+    const rows = [
+      ...(Array.isArray(state.history) ? state.history : []),
+      ...Object.values(state.reportDetails || {}),
+      run,
+    ];
+    for (const raw of rows) {
+      if (!raw || !raw.id) continue;
+      const existing = map.get(raw.id);
+      if (!existing || (!existing.replay && raw.replay)) map.set(raw.id, raw);
+    }
+    return [...map.values()];
+  }
+
+  function renderReplayEvidence(doc, card, run) {
+    const evidence = model.replayEvidenceModel(run, evidenceReports(run));
+    if (!evidence) return null;
+    const box = make('div', 'localChecksReplayEvidence tone-' + evidence.tone, '', card, doc);
+    box.dataset.status = evidence.status;
+    make('strong', 'localChecksReplayEvidenceTitle', t(evidence.titleKey), box, doc);
+    make('div', 'localChecksReplayEvidenceDetail', t(evidence.detailKey), box, doc);
+    if (evidence.rootId)
+      make(
+        'div',
+        'localChecksReplayEvidenceMeta',
+        format('Original report {id}', { id: String(evidence.rootId).slice(0, 8) }),
+        box,
+        doc,
+      );
+    make(
+      'div',
+      'localChecksReplayEvidenceNote',
+      t('Earlier attempts are preserved. This compares verified results only.'),
+      box,
+      doc,
+    );
+    return box;
+  }
+
+  function renderReplayStatus(doc, card, preview, previewSource) {
+    const replay = preview.replay;
+    if (!replay || !state.replayFrom) return;
+    const box = make(
+      'div',
+      'localChecksReplayPanel ' + (replay.available ? 'ready' : 'unavailable'),
+      '',
+      card,
+      doc,
+    );
+    box.dataset.available = replay.available ? 'true' : 'false';
+    box.dataset.replayFrom = state.replayFrom;
+    make(
+      'strong',
+      'localChecksReplayTitle',
+      t(
+        replay.available
+          ? 'Original replay conditions match this version'
+          : 'Replay is not available for this version',
+      ),
+      box,
+      doc,
+    );
+    make(
+      'div',
+      'localChecksReplaySource',
+      format('Replaying report {id} on {source}', {
+        id: state.replayFrom.slice(0, 8),
+        source: sourceLabel(previewSource),
+      }),
+      box,
+      doc,
+    );
+    if (!replay.available) {
+      if (replay.differences.length) {
+        const list = make('div', 'localChecksReplayDifferences', '', box, doc);
+        for (const diff of replay.differences) {
+          const row = make(
+            'div',
+            'localChecksReplayDifference',
+            model.replayDifferenceText(diff),
+            list,
+            doc,
+          );
+          row.dataset.kind = diff.kind;
+          if (diff.path) row.dataset.path = diff.path;
+        }
+      } else {
+        make(
+          'div',
+          'localChecksReplayDifference',
+          t('Replay conditions no longer match this version.'),
+          box,
+          doc,
+        );
+      }
+      const actions = make('div', 'localChecksReplayActions', '', box, doc);
+      const refresh = button(
+        actions,
+        t('Refresh preview'),
+        'subtle localChecksRefresh',
+        () => previewLocalChecks({ source: previewSource }),
+        doc,
+      );
+      refresh.type = 'button';
+      const normal = button(
+        actions,
+        t('Start a normal check'),
+        'subtle localChecksNormalPreview',
+        () => previewLocalChecks({ source: previewSource, clearReplay: true, clearRun: true }),
+        doc,
+      );
+      normal.type = 'button';
     }
   }
 
@@ -1294,6 +1758,7 @@
       card,
       scope.gapItems(preview, { source: previewSource, carriedCase: state.carriedCase }),
     );
+    renderReplayStatus(doc, card, preview, previewSource);
 
     if (preview.partial.length) {
       const partial = make('div', 'localChecksPartial', '', card, doc);
@@ -1405,9 +1870,56 @@
     return el;
   }
 
+  function replayDisclosureText() {
+    return format(
+      'Saved locally: test path {path}, exact test name "{name}", {count} protected test file(s) and SHA-256 content digests. The test name may contain business information. Clearing history removes saved conditions.',
+      {
+        path: state.form.casePath || '—',
+        name: state.form.caseName || '—',
+        count: Array.isArray(state.form.guards) ? state.form.guards.length : 0,
+      },
+    );
+  }
+
+  function renderReplayConditionPanel(doc, parent, preview) {
+    const condition = preview.replay?.condition;
+    if (!condition) return null;
+    const box = make('div', 'localChecksReplayCondition', '', parent, doc);
+    box.dataset.replayFrom = state.replayFrom;
+    make('strong', 'localChecksReplayConditionTitle', t('Original replay conditions'), box, doc);
+    const rows = [
+      format('Baseline {hash}', {
+        hash: model.shortHash(condition.base_head, 7) || '—',
+      }),
+      format('Runner: {runner} {version}', {
+        runner: condition.runner,
+        version: condition.runner_version,
+      }),
+      format('Named test: "{name}" in {path}', {
+        name: model.safeInline(condition.case_name, 200),
+        path: condition.case_path,
+      }),
+      condition.protected.length
+        ? format('Protected tests: {paths}', {
+            paths: condition.protected.map((file) => file.path).join(', '),
+          })
+        : t('No protected tests were selected.'),
+    ];
+    for (const line of rows) make('div', 'localChecksReplayConditionLine', line, box, doc);
+    make(
+      'div',
+      'localChecksReplayConditionNote',
+      t('These saved conditions are fixed for this replay.'),
+      box,
+      doc,
+    );
+    return box;
+  }
+
   function renderForm(doc, card) {
     const preview = state.preview;
     const form = state.form;
+    const replayLocked = !!(preview.replay && preview.replay.available && state.replayFrom);
     const refs = {
       errorEls: [],
       inputs: [],
@@ -1418,12 +1930,14 @@
       confirmEl: null,
       guardCountEl: null,
       filterEl: null,
+      replayDisclosureEl: null,
     };
     state.refs = refs;
     const formBox = make('div', 'localChecksForm', '', card, doc);
-    make('div', 'localChecksSuggestion', '', formBox, doc).textContent = t(
-      model.suggestionNote(preview),
-    );
+    if (replayLocked) renderReplayConditionPanel(doc, formBox, preview);
+    make('div', 'localChecksSuggestion', '', formBox, doc).textContent = replayLocked
+      ? t('Original replay conditions are locked for this replay.')
+      : t(model.suggestionNote(preview));
 
     const controls = make('div', 'localChecksControls', '', formBox, doc);
     const suiteSelect = make('select', 'localChecksSuite', '', null, doc);
@@ -1439,6 +1953,7 @@
       suiteSelect.append(option);
     }
     suiteSelect.value = form.suite;
+    suiteSelect.disabled = replayLocked;
     suiteSelect.onchange = () => {
       state.form.suite = suiteSelect.value === 'cargo' ? 'cargo' : 'node';
       state.form.mode = model.normalizeMode(state.form.suite, state.form.mode);
@@ -1464,6 +1979,7 @@
         modeSelect.append(option);
       }
       modeSelect.value = form.mode;
+      modeSelect.disabled = replayLocked;
       modeSelect.onchange = () => {
         state.form.mode = model.normalizeMode('node', modeSelect.value);
         resetAuthorization();
@@ -1497,6 +2013,7 @@
       const pathInput = make('input', 'localChecksCasePath', '', pathWrap, doc);
       pathInput.type = 'text';
       pathInput.value = form.casePath;
+      pathInput.disabled = replayLocked;
       pathInput.placeholder = t('Search or enter a test file');
       pathInput.setAttribute('list', testListId);
       pathInput.setAttribute('autocomplete', 'off');
@@ -1543,6 +2060,7 @@
       const nameInput = make('input', 'localChecksCaseName', '', nameWrap, doc);
       nameInput.type = 'text';
       nameInput.value = form.caseName;
+      nameInput.disabled = replayLocked;
       nameInput.placeholder = t('Exact top-level test name');
       nameInput.setAttribute('autocomplete', 'off');
       nameInput.setAttribute('spellcheck', 'false');
@@ -1737,6 +2255,7 @@
           checkbox.type = 'checkbox';
           checkbox.value = path;
           checkbox.checked = form.guards.includes(path);
+          checkbox.disabled = replayLocked;
           checkbox.onchange = () => {
             if (checkbox.checked) {
               if (!state.form.guards.includes(path)) state.form.guards.push(path);
@@ -1750,6 +2269,25 @@
           refs.guardItems.push(label);
         }
         inputErrorSpan(doc, guardsBox, 'guards', refs);
+      }
+    }
+
+    if (!replayLocked && form.suite === 'node' && form.mode === 'regression') {
+      const saveBox = make('div', 'localChecksSaveReplayBox', '', formBox, doc);
+      const saveLabel = make('label', 'localChecksSaveReplayWrap', '', saveBox, doc);
+      const saveCheck = make('input', 'localChecksSaveReplay', '', saveLabel, doc);
+      saveCheck.type = 'checkbox';
+      saveCheck.checked = !!state.saveReplay;
+      saveCheck.onchange = () => {
+        state.saveReplay = !!saveCheck.checked;
+        writeSaveReplayPreference(state.saveReplay);
+        render();
+      };
+      make('span', '', t('Save replay conditions on this machine'), saveLabel, doc);
+      if (state.saveReplay) {
+        const disclosure = make('div', 'localChecksReplayDisclosure', '', saveBox, doc);
+        disclosure.textContent = replayDisclosureText();
+        refs.replayDisclosureEl = disclosure;
       }
     }
 
@@ -1825,7 +2363,8 @@
   // present recorded outcomes and never infer a code-level cause.
   function renderPairComparison(doc, card, run) {
     const history = Array.isArray(state.history) ? state.history : [];
-    const counterpart = model.comparableCounterpart(run, [...history, run]);
+    const details = Object.values(state.reportDetails || {});
+    const counterpart = model.comparableCounterpart(run, [...history, ...details, run]);
     if (!counterpart) return;
     const box = make('div', 'localChecksPair', '', card, doc);
     make('strong', 'localChecksPairTitle', t('Version comparison'), box, doc);
@@ -1970,6 +2509,9 @@
     }
 
     make('p', 'localChecksOutcomeDetail', t(modelResult.detailKey), card, doc);
+    if (run.replay?.root_report_id && run.replay.root_report_id !== run.id)
+      fetchReportDetail(run.replay.root_report_id);
+    renderReplayEvidence(doc, card, run);
     renderPairComparison(doc, card, run);
     // Only technical failure notes are shown, collapsed under a localized
     // label. Successful and duplicate outcome text is omitted so the card does
@@ -2102,10 +2644,71 @@
 
   function renderResultActions(doc, parent, run, resultModel) {
     const actions = make('div', 'localChecksResultActions', '', parent, doc);
+    const completed = run.status === 'completed' && !!run.result && !!resultModel;
+    const canReplay =
+      completed && !!(run.replay || run.replay_available || run.replay_condition_digest);
+    const addReplay = (primary) => {
+      const btn = button(
+        actions,
+        t('Replay with original conditions'),
+        'localChecksReplay' + (primary ? ' localChecksPrimary' : ''),
+        () => {
+          if (canReplay) startReplayFrom(run);
+        },
+        doc,
+      );
+      if (!canReplay) {
+        btn.disabled = true;
+        btn.title = t('Replay conditions were not saved for this run.');
+      }
+      return btn;
+    };
+    const eligibility = repair ? repair.repairEligibility(run) : { eligible: false };
+    const outcome = completed ? model.effectiveOutcome(run.result) : '';
+    const success = completed && (outcome === 'fixed' || outcome === 'sample_only');
+    const worktreeSuccess = success && model.normalizeSource(run.source) === 'worktree';
+    let primaryTaken = false;
+    if (completed && eligibility.eligible && repair) {
+      const started = isRepairStarted(state.project, run.id);
+      if (started && canReplay) {
+        addReplay(true);
+        primaryTaken = true;
+        button(
+          actions,
+          t('Show repair instructions'),
+          'subtle localChecksRepairButton',
+          () => openRepair(run),
+          doc,
+        );
+      } else {
+        button(
+          actions,
+          t('Prepare repair'),
+          'localChecksPrimary localChecksRepairButton',
+          () => openRepair(run),
+          doc,
+        );
+        primaryTaken = true;
+        addReplay(false);
+      }
+    } else if (worktreeSuccess) {
+      button(
+        actions,
+        t(canReplay ? 'Verify staged area with original conditions' : 'Verify staged area'),
+        'localChecksPrimary localChecksVerifyStaged',
+        () => verifyStagedFrom(run),
+        doc,
+      );
+      primaryTaken = true;
+      if (canReplay) addReplay(false);
+    } else if (completed && canReplay) {
+      addReplay(true);
+      primaryTaken = true;
+    }
     const reverifyBtn = button(
       actions,
       t('Verify again'),
-      'localChecksRecheck ' + (resultModel ? 'localChecksPrimary' : 'subtle'),
+      'localChecksRecheck ' + (!primaryTaken && resultModel ? 'localChecksPrimary' : 'subtle'),
       () => reverify(),
       doc,
     );
@@ -2113,7 +2716,49 @@
     reverifyBtn.title = t(
       'Re-read the selected version and keep only non-sensitive target selections.',
     );
-    if (!resultModel || run.status !== 'completed') return;
+    if (!completed) {
+      if (repair) make('div', 'localChecksRepairAdvice', repair.repairAdvice(run), parent, doc);
+      return;
+    }
+    if (repair && !eligibility.eligible) {
+      make('div', 'localChecksRepairAdvice', repair.repairAdvice(run), parent, doc);
+    }
+    if (run.replay_error && !canReplay) {
+      const error = make('div', 'localChecksReplayError', run.replay_error, parent, doc);
+      error.setAttribute('role', 'status');
+    }
+    const repairEntry = state.repairByRun[run.id];
+    if (repair && repairEntry?.open) {
+      const entry = { ...(ensureRepairEntry(run) || {}), ...repairEntry };
+      repair.renderRepairPanel(doc, parent, {
+        runId: run.id,
+        text: entry.text,
+        copied: entry.copied,
+        copyError: entry.copyError,
+        draftNotice: entry.draftNotice,
+        draftTone: entry.draftTone,
+        onChange: (text) => {
+          const current = {
+            ...(ensureRepairEntry(run) || {}),
+            ...(state.repairByRun[run.id] || {}),
+            open: true,
+            text,
+          };
+          state.repairByRun = { ...state.repairByRun, [run.id]: current };
+        },
+        onCopy: () => copyRepair(run),
+        onDraft: () => createRepairDraft(run),
+        onClose: () => {
+          const current = {
+            ...(ensureRepairEntry(run) || {}),
+            ...(state.repairByRun[run.id] || {}),
+            open: false,
+          };
+          state.repairByRun = { ...state.repairByRun, [run.id]: current };
+          render();
+        },
+      });
+    }
     const entry = state.freshness[run.id];
     const loading = !!state.copyState.loading || !!entry?.loading;
     const stale = entry && entry.fresh === false;
@@ -2226,6 +2871,16 @@
         doc,
       );
       sourceBadge.dataset.source = model.normalizeSource(report.source);
+      if (report.replay_available) {
+        const replayBadge = make(
+          'span',
+          'localChecksHistoryReplay',
+          t('Replay available'),
+          open,
+          doc,
+        );
+        replayBadge.dataset.replay = 'available';
+      }
       if (report.last_commit_match) {
         const matchMeta = model.matchStatusModel(report.last_commit_match.status);
         const matchBadge = make(

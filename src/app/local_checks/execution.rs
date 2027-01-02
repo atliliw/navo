@@ -13,11 +13,13 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use super::replay::{self, ReplayBinding};
 use super::{sanitize_message, LocalChecks, LOCAL_CHECK_TIMEOUT};
-use crate::app::local_reports::{self, Lease};
+use crate::app::local_reports::{self, Lease, ReplayCondition};
 use crate::delivery::local_check::{self, LocalResult, Selection};
 use crate::delivery::scratch::{self, Scratch};
 use crate::delivery::targets;
+use crate::delivery::Suite;
 use crate::workspace::local_snapshot::{self, SnapshotInfo, SnapshotSource};
 
 const MAX_PEAK_ENTRIES: usize = 50_000;
@@ -37,6 +39,12 @@ enum RunFinished {
     Cancelled,
     TimedOut,
     Done(anyhow::Result<LocalResult>),
+}
+
+struct PreparedRun {
+    outcome: Outcome,
+    replay: Option<ReplayCondition>,
+    replay_error: Option<String>,
 }
 
 async fn wait_cancelled(receiver: &mut watch::Receiver<bool>) {
@@ -66,6 +74,8 @@ pub(super) async fn run(
     snapshot: SnapshotInfo,
     source: SnapshotSource,
     selection: Selection,
+    save_replay: bool,
+    replay_binding: Option<ReplayBinding>,
     mut cancel_rx: watch::Receiver<bool>,
     _done_tx: watch::Sender<bool>,
 ) {
@@ -183,18 +193,24 @@ pub(super) async fn run(
     }
 
     let (peak, stop_sampler, sampler) = start_peak_sampler(scratch_root.clone());
-    let outcome = prepare_and_run(
+    let replay_requested = save_replay || replay_binding.is_some();
+    let prepared = prepare_and_run(
         &local,
         &run_id,
         &project,
         &snapshot,
         source,
         &selection,
+        save_replay,
+        replay_binding.as_ref(),
         &scratch_root,
         deadline,
         &mut cancel_rx,
     )
     .await;
+    let outcome = prepared.outcome;
+    let replay = prepared.replay;
+    let replay_error = prepared.replay_error;
 
     // Sample one final time while the scratch tree is intact, then stop the
     // sampler and wait for it before deleting anything.
@@ -248,13 +264,26 @@ pub(super) async fn run(
     match outcome {
         Outcome::Completed(result) => {
             let result = sanitize_result(result, &roots);
-            local.finish_run(
+            let mut stored_replay = replay;
+            let mut stored_replay_error = replay_error;
+            if !replay::is_replayable_result(&result) {
+                stored_replay = None;
+                if stored_replay_error.is_none() && replay_requested {
+                    stored_replay_error = Some(
+                        "This result cannot be replayed because no interpretable test verdict was produced."
+                            .into(),
+                    );
+                }
+            }
+            local.finish_run_replay(
                 &run_id,
                 "completed",
                 Some(result),
                 None,
                 cleanup_error,
                 peak_bytes,
+                stored_replay,
+                stored_replay_error,
             );
         }
         Outcome::Cancelled => {
@@ -291,12 +320,19 @@ async fn prepare_and_run(
     snapshot: &SnapshotInfo,
     source: SnapshotSource,
     selection: &Selection,
+    save_replay: bool,
+    replay_binding: Option<&ReplayBinding>,
     scratch_root: &Path,
     deadline: tokio::time::Instant,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Outcome {
+) -> PreparedRun {
+    let plain = |outcome: Outcome| PreparedRun {
+        outcome,
+        replay: None,
+        replay_error: None,
+    };
     if *cancel_rx.borrow() {
-        return Outcome::Cancelled;
+        return plain(Outcome::Cancelled);
     }
     let dest = scratch_root.join("view");
     let project_for_materialize = project.to_path_buf();
@@ -333,10 +369,10 @@ async fn prepare_and_run(
         }
     };
     if cancelled_during || *cancel_rx.borrow() {
-        return Outcome::Cancelled;
+        return plain(Outcome::Cancelled);
     }
     if timed_out_during {
-        return Outcome::TimedOut;
+        return plain(Outcome::TimedOut);
     }
     let temp = std::env::temp_dir();
     match materialize_result {
@@ -347,20 +383,114 @@ async fn prepare_and_run(
                 &[project, scratch_root, dest.as_path(), temp.as_path()],
                 MAX_ERROR_CHARS,
             );
-            return Outcome::Failed(format!(
+            return plain(Outcome::Failed(format!(
                 "Cannot prepare independent verification copy: {message}"
-            ));
+            )));
         }
         Err(_) => {
-            return Outcome::Failed("Cannot prepare independent verification copy.".into());
+            return plain(Outcome::Failed(
+                "Cannot prepare independent verification copy.".into(),
+            ));
         }
     }
     if *cancel_rx.borrow() {
-        return Outcome::Cancelled;
+        return plain(Outcome::Cancelled);
+    }
+    let mut replay_condition: Option<ReplayCondition> = None;
+    let mut replay_error: Option<String> = None;
+    if let Some(binding) = replay_binding {
+        let view_root = dest.clone();
+        let selection_for_capture = selection.clone();
+        let head_for_capture = snapshot.head.clone();
+        let binding_for_capture = binding.clone();
+        let captured = tokio::task::spawn_blocking(move || {
+            let condition = replay::capture_condition(
+                &view_root,
+                &selection_for_capture,
+                &head_for_capture,
+                &binding_for_capture.condition.root_report_id,
+                Some(binding_for_capture.parent_report_id.clone()),
+            )
+            .map_err(|error| format!("{error:#}"))?;
+            if !replay::condition_matches(&condition, &binding_for_capture.condition) {
+                return Err("Replay conditions no longer match the saved condition.".into());
+            }
+            Ok::<_, String>(condition)
+        })
+        .await;
+        let reason = match captured {
+            Ok(Ok(condition)) => {
+                replay_condition = Some(condition);
+                None
+            }
+            Ok(Err(reason)) => Some(reason),
+            Err(_) => Some("Cannot confirm replay conditions before starting tests.".into()),
+        };
+        if let Some(reason) = reason {
+            let message = sanitize_message(
+                &reason,
+                &[project, scratch_root, dest.as_path(), temp.as_path()],
+                MAX_ERROR_CHARS,
+            );
+            let error = format!("Replay stopped before tests started: {message}");
+            return PreparedRun {
+                outcome: Outcome::Failed(error),
+                replay: None,
+                replay_error: Some(message),
+            };
+        }
+    } else if save_replay {
+        if matches!(selection.suite, Suite::Node)
+            && selection.regression.is_some()
+            && selection.sample.is_none()
+        {
+            let view_root = dest.clone();
+            let selection_for_capture = selection.clone();
+            let head_for_capture = snapshot.head.clone();
+            let run_id_for_capture = run_id.to_owned();
+            let captured = tokio::task::spawn_blocking(move || {
+                replay::capture_condition(
+                    &view_root,
+                    &selection_for_capture,
+                    &head_for_capture,
+                    &run_id_for_capture,
+                    None,
+                )
+                .map_err(|error| format!("{error:#}"))
+            })
+            .await;
+            match captured {
+                Ok(Ok(condition)) => replay_condition = Some(condition),
+                Ok(Err(reason)) => {
+                    let message = sanitize_message(
+                        &reason,
+                        &[project, scratch_root, dest.as_path(), temp.as_path()],
+                        MAX_ERROR_CHARS,
+                    );
+                    replay_error = Some(format!("Cannot save replay conditions: {message}"));
+                }
+                Err(_) => {
+                    replay_error = Some("Cannot save replay conditions.".into());
+                }
+            }
+        } else {
+            replay_error = Some("Only Node named test cases can save replay conditions.".into());
+        }
+    }
+    if *cancel_rx.borrow() {
+        return PreparedRun {
+            outcome: Outcome::Cancelled,
+            replay: None,
+            replay_error: None,
+        };
     }
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return Outcome::TimedOut;
+        return PreparedRun {
+            outcome: Outcome::TimedOut,
+            replay: replay_condition,
+            replay_error,
+        };
     }
     local.set_status(run_id, "running");
     let run_future = local_check::run(&dest, snapshot, selection, remaining);
@@ -372,21 +502,41 @@ async fn prepare_and_run(
         result = &mut run_future => RunFinished::Done(result),
     };
     match finished {
-        RunFinished::Cancelled => Outcome::Cancelled,
-        RunFinished::TimedOut => Outcome::TimedOut,
+        RunFinished::Cancelled => PreparedRun {
+            outcome: Outcome::Cancelled,
+            replay: None,
+            replay_error: None,
+        },
+        RunFinished::TimedOut => PreparedRun {
+            outcome: Outcome::TimedOut,
+            replay: replay_condition,
+            replay_error,
+        },
         RunFinished::Done(result) => {
             if *cancel_rx.borrow() {
-                return Outcome::Cancelled;
+                return PreparedRun {
+                    outcome: Outcome::Cancelled,
+                    replay: None,
+                    replay_error: None,
+                };
             }
             match result {
-                Ok(result) => Outcome::Completed(result),
+                Ok(result) => PreparedRun {
+                    outcome: Outcome::Completed(result),
+                    replay: replay_condition,
+                    replay_error,
+                },
                 Err(error) => {
                     let message = sanitize_message(
                         &format!("{error:#}"),
                         &[project, scratch_root, dest.as_path(), temp.as_path()],
                         MAX_ERROR_CHARS,
                     );
-                    Outcome::Failed(format!("Local check failed: {message}"))
+                    PreparedRun {
+                        outcome: Outcome::Failed(format!("Local check failed: {message}")),
+                        replay: None,
+                        replay_error: None,
+                    }
                 }
             }
         }

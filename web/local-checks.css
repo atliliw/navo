@@ -1084,3 +1084,89 @@
   font-size: 12px;
   opacity: 0.8;
 }
+
+.localChecksReplayPanel {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  border-radius: 10px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.06));
+}
+.localChecksReplayPanel.unavailable {
+  border-color: rgba(210, 153, 34, 0.55);
+}
+.localChecksReplayTitle,
+.localChecksReplayConditionTitle,
+.localChecksReplayEvidenceTitle {
+  display: block;
+  margin-bottom: 4px;
+}
+.localChecksReplaySource,
+.localChecksReplayConditionLine,
+.localChecksReplayConditionNote,
+.localChecksReplayDifference,
+.localChecksReplayEvidenceMeta,
+.localChecksReplayEvidenceNote {
+  font-size: 12px;
+  margin: 3px 0;
+}
+.localChecksReplayDifference {
+  color: var(--warning-text, #8a5a00);
+}
+.localChecksReplayActions,
+.localChecksRepairActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.localChecksReplayCondition,
+.localChecksReplayEvidence,
+.localChecksRepairPanel {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  border-radius: 10px;
+}
+.localChecksReplayEvidence.tone-pass {
+  border-color: rgba(46, 160, 67, 0.55);
+}
+.localChecksReplayEvidence.tone-fail {
+  border-color: rgba(248, 81, 73, 0.55);
+}
+.localChecksReplayEvidence.tone-warn {
+  border-color: rgba(210, 153, 34, 0.55);
+}
+.localChecksReplayEvidenceDetail,
+.localChecksRepairNote,
+.localChecksRepairNotice,
+.localChecksRepairAdvice,
+.localChecksReplayDisclosure {
+  font-size: 12px;
+  margin: 4px 0;
+}
+.localChecksSaveReplayBox {
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--border, rgba(127, 127, 127, 0.35));
+  border-radius: 8px;
+}
+.localChecksSaveReplayWrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.localChecksRepairText {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  margin-top: 6px;
+}
+.localChecksHistoryReplay {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(46, 160, 67, 0.45);
+  margin-left: 6px;
+}

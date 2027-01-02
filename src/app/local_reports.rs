@@ -22,7 +22,9 @@ use crate::workspace::local_snapshot::{CommitMatch, SnapshotSource, TreeChange};
 
 /// Schema version written for new reports. Older reports remain readable and
 /// default their missing source fields to a legacy worktree report.
-pub(super) const REPORT_VERSION: u32 = 2;
+pub(super) const REPORT_VERSION: u32 = 3;
+/// Schema version for saved replay conditions.
+pub(crate) const REPLAY_VERSION: u32 = 1;
 const REPORTS_DIR: &str = "reports";
 const ACTIVE_DIR: &str = "active";
 const SCRATCH_OWNER_FILE: &str = ".navo-verify-owner";
@@ -39,6 +41,46 @@ fn default_version() -> u32 {
 
 fn default_created_at_ms() -> u64 {
     now_ms()
+}
+
+fn default_replay_version() -> u32 {
+    REPLAY_VERSION
+}
+
+/// SHA-256 of the raw bytes of one protected replay test file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReplayFileDigest {
+    pub path: String,
+    pub sha256: String,
+}
+
+/// Restricted replay condition saved only for explicitly opted-in Node named
+/// test checks. It stores relative paths, the exact test name and content
+/// digests; it never stores test source, sample inputs, logs or absolute paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReplayCondition {
+    #[serde(default = "default_replay_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub condition_digest: String,
+    #[serde(default)]
+    pub root_report_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_report_id: Option<String>,
+    #[serde(default)]
+    pub base_head: String,
+    #[serde(default)]
+    pub runner: String,
+    #[serde(default)]
+    pub runner_version: String,
+    #[serde(default)]
+    pub case_path: String,
+    #[serde(default)]
+    pub case_name: String,
+    #[serde(default)]
+    pub case_sha256: String,
+    #[serde(default)]
+    pub protected: Vec<ReplayFileDigest>,
 }
 
 /// Persisted metadata for one local check run.
@@ -76,6 +118,14 @@ pub(super) struct StoredReport {
     /// their verification scope is identical.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub selection_digest: String,
+    /// Saved replay condition captured from the isolated execution copy when
+    /// the user explicitly opted in for a Node named test case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayCondition>,
+    /// Privacy-safe reason when replay conditions were requested but could
+    /// not be captured, or when a result cannot be replayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_error: Option<String>,
     pub suite: Suite,
     #[serde(default)]
     pub targets: Vec<String>,
@@ -103,8 +153,23 @@ pub(super) struct StoredReport {
 }
 
 impl StoredReport {
-    /// Public report shape returned by the HTTP API.
+    /// Whether this completed report has a saved replay condition.
+    pub(super) fn replay_available(&self) -> bool {
+        self.replay.is_some() && self.status == "completed" && self.result.is_some()
+    }
+
+    /// Public report shape returned by the HTTP API for detail responses.
     pub(super) fn view(&self) -> ReportView {
+        self.view_with_replay(true)
+    }
+
+    /// History list entries expose replay availability only; full condition
+    /// details are returned by the per-project detail endpoint.
+    pub(super) fn view_summary(&self) -> ReportView {
+        self.view_with_replay(false)
+    }
+
+    fn view_with_replay(&self, include_replay: bool) -> ReportView {
         ReportView {
             run_id: self.run_id.clone(),
             status: self.status.clone(),
@@ -114,6 +179,24 @@ impl StoredReport {
             verified_tree: self.verified_tree.clone(),
             last_commit_match: self.last_commit_match.clone(),
             selection_digest: self.selection_digest.clone(),
+            replay_available: self.replay_available(),
+            replay_condition_digest: if self.replay_available() {
+                self.replay
+                    .as_ref()
+                    .map(|replay| replay.condition_digest.clone())
+            } else {
+                None
+            },
+            replay: if include_replay {
+                self.replay.clone()
+            } else {
+                None
+            },
+            replay_error: if include_replay {
+                self.replay_error.clone()
+            } else {
+                None
+            },
             suite: self.suite,
             targets: self.targets.clone(),
             result: self.result.clone(),
@@ -135,6 +218,14 @@ pub(super) struct ReportView {
     pub verified_tree: Option<String>,
     pub last_commit_match: Option<CommitMatch>,
     pub selection_digest: String,
+    #[serde(default)]
+    pub replay_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_condition_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayCondition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_error: Option<String>,
     pub suite: Suite,
     pub targets: Vec<String>,
     pub result: Option<LocalResult>,
@@ -531,6 +622,8 @@ mod tests {
             last_commit_match: None,
             content_hash: String::new(),
             selection_digest: String::new(),
+            replay: None,
+            replay_error: None,
             suite: Suite::Node,
             targets: vec!["shipping.test.cjs".into()],
             result: None,

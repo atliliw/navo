@@ -93,6 +93,8 @@ const APP_JS: &str = concat!(
     "\n",
     include_str!("../../web/local-checks-scope.js"),
     "\n",
+    include_str!("../../web/local-checks-repair.js"),
+    "\n",
     include_str!("../../web/local-checks.js"),
     "\n",
     include_str!("../../web/originals.js"),

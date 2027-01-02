@@ -252,6 +252,23 @@ function reportFixture(extra = {}) {
   };
 }
 
+function replayConditionFixture(extra = {}) {
+  return {
+    version: 1,
+    condition_digest: 'c'.repeat(64),
+    root_report_id: 'run-wt',
+    previous_report_id: null,
+    base_head: 'abcdef1234567890abcdef1234567890abcdef12',
+    runner: 'node',
+    runner_version: 'v20.0.0',
+    case_path: 'shipping.test.cjs',
+    case_name: 'free at 100',
+    case_sha256: '1'.repeat(64),
+    protected: [{ path: 'tests/old.test.js', sha256: '2'.repeat(64) }],
+    ...extra,
+  };
+}
+
 function createHarness(handler) {
   const doc = makeDocument();
   const manager = doc.document.createElement('div');
@@ -285,6 +302,11 @@ function createHarness(handler) {
   vm.runInContext(readText('web', 'local-checks-scope.js'), sandbox, {
     filename: 'web/local-checks-scope.js',
   });
+  sandbox.module = { exports: {} };
+  vm.runInContext(readText('web', 'local-checks-repair.js'), sandbox, {
+    filename: 'web/local-checks-repair.js',
+  });
+  const loadedRepair = sandbox.module.exports;
   sandbox.module = { exports: {} };
   vm.runInContext(readText('web', 'local-checks.js'), sandbox, {
     filename: 'web/local-checks.js',
@@ -640,10 +662,12 @@ test('late preview responses never overwrite the newly selected source', async (
 test('scope module is bundled, English-only and fully translated', () => {
   const scopeSource = readText('web', 'local-checks-scope.js');
   const uiSource = readText('web', 'local-checks.js');
+  const repairSource = readText('web', 'local-checks-repair.js');
   const modelSource = readText('web', 'local-checks-model.js');
   const cssSource = readText('web', 'local-checks.css');
   for (const [name, source] of [
     ['local-checks-scope.js', scopeSource],
+    ['local-checks-repair.js', repairSource],
     ['local-checks.js', uiSource],
     ['local-checks-model.js', modelSource],
     ['local-checks.css', cssSource],
@@ -654,14 +678,18 @@ test('scope module is bundled, English-only and fully translated', () => {
   const assets = readText('src', 'app', 'assets.rs');
   assert.ok(assets.includes('web/local-checks-model.js'));
   assert.ok(assets.includes('web/local-checks-scope.js'));
+  assert.ok(assets.includes('web/local-checks-repair.js'));
   assert.ok(assets.includes('web/local-checks.js'));
   assert.ok(
     assets.indexOf('web/local-checks-model.js') < assets.indexOf('web/local-checks-scope.js'),
   );
-  assert.ok(assets.indexOf('web/local-checks-scope.js') < assets.indexOf('web/local-checks.js'));
+  assert.ok(
+    assets.indexOf('web/local-checks-scope.js') < assets.indexOf('web/local-checks-repair.js'),
+  );
+  assert.ok(assets.indexOf('web/local-checks-repair.js') < assets.indexOf('web/local-checks.js'));
 
   const keys = new Set();
-  for (const source of [scopeSource, uiSource]) {
+  for (const source of [scopeSource, repairSource, uiSource]) {
     for (const match of source.matchAll(/\b(?:t|format)\(\s*'((?:[^'\\]|\\.)*)'\s*[,)]/g))
       keys.add(match[1]);
   }
@@ -680,6 +708,12 @@ test('scope module is bundled, English-only and fully translated', () => {
     'localChecksMatch',
     'localChecksVerifyTarget',
     'localChecksLegacyNote',
+    'localChecksReplayPanel',
+    'localChecksReplayCondition',
+    'localChecksReplayEvidence',
+    'localChecksRepairPanel',
+    'localChecksRepairText',
+    'localChecksSaveReplayWrap',
   ]) {
     assert.ok(cssSource.includes(cls), cls);
   }
@@ -795,13 +829,19 @@ test('preview diff normalization and rendering stay bounded and text-only', () =
   assert.deepEqual(requested, ['different', 'src/a.js']);
 });
 
-test('comparable counterpart requires same baseline and exact selection digest', () => {
-  const base = reportFixture({ run_id: 'run-index', selection_digest: 'd'.repeat(64) });
+test('comparable counterpart requires same baseline, selection and condition digest', () => {
+  const condition = replayConditionFixture();
+  const base = reportFixture({
+    run_id: 'run-index',
+    selection_digest: 'd'.repeat(64),
+    replay: condition,
+  });
   const worktree = reportFixture({
     run_id: 'run-worktree',
     source: 'worktree',
     verified_tree: null,
     selection_digest: 'd'.repeat(64),
+    replay: replayConditionFixture({ root_report_id: 'run-worktree' }),
   });
   const reports = [model.normalizeReport(base), model.normalizeReport(worktree)];
   assert.equal(model.comparableCounterpart(reports[0], reports)?.id, 'run-worktree');
@@ -818,6 +858,17 @@ test('comparable counterpart requires same baseline and exact selection digest',
   assert.equal(model.comparableCounterpart(reports[0], [reports[0], differentSelection]), null);
   const legacy = model.normalizeReport({ ...base, selection_digest: undefined });
   assert.equal(model.comparableCounterpart(legacy, [legacy, reports[1]]), null);
+  // A matching selection_digest alone is not enough when test content differs.
+  const differentContent = model.normalizeReport({
+    ...worktree,
+    replay: replayConditionFixture({
+      root_report_id: 'run-worktree',
+      condition_digest: 'f'.repeat(64),
+    }),
+  });
+  assert.equal(model.comparableCounterpart(reports[0], [reports[0], differentContent]), null);
+  const noCondition = model.normalizeReport({ ...worktree, replay: undefined });
+  assert.equal(model.comparableCounterpart(reports[0], [reports[0], noCondition]), null);
 });
 
 test('completed run shows two-row version comparison only for a comparable report', async () => {
@@ -826,6 +877,8 @@ test('completed run shows two-row version comparison only for a comparable repor
     suite: 'node',
     targets: ['shipping.test.cjs'],
     selection_digest: '9'.repeat(64),
+    replay: replayConditionFixture({ root_report_id: 'run-wt' }),
+    replay_available: true,
     status: 'completed',
   };
   const worktreeReport = reportFixture({
@@ -997,4 +1050,714 @@ test('commit match is only eligible for completed index reports with a result', 
     }),
     null,
   );
+});
+
+test('replay evidence distinguishes proven, case-only, failing and mismatched conditions', () => {
+  const condition = replayConditionFixture({ root_report_id: 'run-root' });
+  const root = reportFixture({
+    run_id: 'run-root',
+    result: {
+      outcome: 'still_failing',
+      before: 'assertion_failed',
+      after: 'assertion_failed',
+      protected_passed: true,
+      tests: 2,
+      elapsed_ms: 10,
+      detail: '',
+    },
+    replay: condition,
+    replay_available: true,
+  });
+  const fixed = reportFixture({
+    run_id: 'run-fixed',
+    result: {
+      outcome: 'fixed',
+      before: 'assertion_failed',
+      after: 'passed',
+      protected_passed: true,
+      tests: 3,
+      elapsed_ms: 10,
+      detail: '',
+    },
+    replay: replayConditionFixture({
+      root_report_id: 'run-root',
+      previous_report_id: 'run-root',
+    }),
+    replay_available: true,
+  });
+  const proven = model.replayEvidenceModel(
+    model.normalizeReport(fixed),
+    [root, fixed].map(model.normalizeReport),
+  );
+  assert.equal(proven.status, 'proven');
+  assert.equal(proven.tone, 'pass');
+  const noGuardsCondition = replayConditionFixture({
+    root_report_id: 'run-root',
+    protected: [],
+  });
+  const noGuardsRoot = { ...root, replay: noGuardsCondition };
+  const casePassed = model.replayEvidenceModel(
+    model.normalizeReport({
+      ...fixed,
+      replay: { ...noGuardsCondition, previous_report_id: 'run-root' },
+      result: { ...fixed.result, outcome: 'sample_only', protected_passed: null },
+    }),
+    [noGuardsRoot, fixed].map(model.normalizeReport),
+  );
+  assert.equal(casePassed.status, 'case_passed');
+  const stillFailing = model.replayEvidenceModel(
+    model.normalizeReport({
+      ...root,
+      id: 'run-again',
+      run_id: 'run-again',
+      replay: { ...condition, previous_report_id: 'run-root' },
+    }),
+    [root].map(model.normalizeReport),
+  );
+  assert.equal(stillFailing.status, 'still_failing');
+  const differentCondition = model.replayEvidenceModel(
+    model.normalizeReport({
+      ...fixed,
+      replay: { ...fixed.replay, condition_digest: 'e'.repeat(64) },
+    }),
+    [root, fixed].map(model.normalizeReport),
+  );
+  assert.equal(differentCondition.status, 'incomplete');
+  const notFailure = model.replayEvidenceModel(
+    model.normalizeReport({
+      ...fixed,
+      replay: { ...fixed.replay, root_report_id: 'run-root' },
+    }),
+    [
+      { ...root, result: { ...root.result, outcome: 'not_reproduced', after: 'passed' } },
+      fixed,
+    ].map(model.normalizeReport),
+  );
+  assert.equal(notFailure.status, 'not_original_failure');
+  assert.ok(
+    model
+      .replayDifferenceText({ kind: 'case_changed', path: 'fix.test.cjs' })
+      .includes('fix.test.cjs'),
+  );
+  assert.ok(model.replayDifferenceText({ kind: 'baseline_changed' }));
+});
+
+test('repair prompt uses only whitelisted fields and eligibility is explicit', () => {
+  const repair = require('../web/local-checks-repair.js');
+  const condition = replayConditionFixture({ case_path: 'fix.test.cjs' });
+  const failed = reportFixture({
+    run_id: 'run-fail',
+    head: condition.base_head,
+    result: {
+      outcome: 'still_failing',
+      before: 'assertion_failed',
+      after: 'assertion_failed',
+      protected_passed: true,
+      tests: 2,
+      elapsed_ms: 10,
+      detail: 'SECRET_RAW_DETAIL /tmp/private.log token=abc',
+    },
+    replay: condition,
+    replay_available: true,
+  });
+  assert.equal(repair.repairEligibility(failed).eligible, true);
+  const prompt = repair.buildRepairPrompt(failed, null);
+  assert.match(prompt.text, /free at 100/);
+  assert.match(prompt.text, /fix\.test\.cjs/);
+  assert.match(prompt.text, /tests\/old\.test\.js/);
+  assert.match(prompt.text, /Do not modify/);
+  assert.doesNotMatch(prompt.text, /SECRET_RAW_DETAIL|token=abc|private\.log/);
+  const notReproduced = {
+    ...failed,
+    result: {
+      ...failed.result,
+      outcome: 'not_reproduced',
+      before: 'passed',
+      after: 'passed',
+    },
+  };
+  assert.equal(repair.repairEligibility(notReproduced).eligible, false);
+  assert.match(repair.repairAdvice(notReproduced), /passed before and after/);
+  const cleanupFailed = { ...failed, cleanup_error: 'cleanup leftover' };
+  assert.equal(repair.repairEligibility(cleanupFailed).eligible, false);
+  assert.match(repair.repairAdvice(cleanupFailed), /cleanup failed/);
+  const protectedFailed = {
+    ...failed,
+    result: { ...failed.result, outcome: 'protected_failed', protected_passed: false },
+  };
+  assert.equal(repair.repairEligibility(protectedFailed).eligible, false);
+  assert.match(repair.repairAdvice(protectedFailed), /Protected tests failed/);
+});
+
+test('save replay opt-in shows disclosure and sends save_replay only when checked', async () => {
+  const harness = createHarness(async (apiPath, body, verb) => {
+    if (apiPath.startsWith('local-checks?project=')) return [];
+    if (apiPath === 'local-checks/preview' && verb === 'POST') return previewFixture();
+    if (apiPath === 'local-checks' && verb === 'POST')
+      return { run_id: 'run-save', status: 'running' };
+    if (apiPath === 'local-checks/run-save' && verb === 'GET')
+      return reportFixture({ run_id: 'run-save', status: 'completed', source: 'worktree' });
+    if (apiPath === 'local-checks/run-save/freshness') return { fresh: true };
+    return {};
+  });
+  const { ui, manager, requests } = harness;
+  ui.mount(manager);
+  await flush();
+  press(byClass(manager, 'localChecksPreviewAction'));
+  await flush();
+  const save = byClass(manager, 'localChecksSaveReplay');
+  assert.ok(save);
+  assert.equal(save.checked, false);
+  assert.equal(byClass(manager, 'localChecksReplayDisclosure'), null);
+  save.checked = true;
+  save.onchange();
+  const disclosure = byClass(manager, 'localChecksReplayDisclosure');
+  assert.ok(disclosure);
+  assert.match(disclosure.textContent, /tests\/fee\.test\.js/);
+  assert.match(disclosure.textContent, /free at 100/);
+  assert.match(disclosure.textContent, /SHA-256/);
+  assert.equal(ui.state.saveReplay, true);
+  const confirm = byClass(manager, 'localChecksConfirm');
+  confirm.checked = true;
+  confirm.onchange();
+  press(byClass(manager, 'localChecksStart'));
+  await flush();
+  const submit = requests.find((item) => item.path === 'local-checks' && item.method === 'POST');
+  assert.equal(submit.body.save_replay, true);
+  assert.equal(submit.body.replay_from, undefined);
+});
+
+test('history replay preview is locked, sent with replay_from and shows evidence', async () => {
+  const condition = replayConditionFixture({
+    root_report_id: 'run-wt',
+    base_head: 'abcdef1234567890abcdef1234567890abcdef12',
+    case_path: 'fix.test.cjs',
+    case_name: 'free at 100',
+  });
+  const summary = reportFixture({
+    run_id: 'run-wt',
+    source: 'worktree',
+    verified_tree: null,
+    status: 'completed',
+    suite: 'node',
+    targets: ['tests/old.test.js'],
+    selection_digest: 'd'.repeat(64),
+    replay_available: true,
+    result: {
+      outcome: 'still_failing',
+      before: 'assertion_failed',
+      after: 'assertion_failed',
+      protected_passed: true,
+      tests: 2,
+      elapsed_ms: 10,
+      detail: 'raw detail stays hidden',
+    },
+  });
+  const detail = { ...summary, replay: condition };
+  const replaySelection = {
+    suite: 'node',
+    targets: ['tests/old.test.js'],
+    regression: { path: 'fix.test.cjs', name: 'free at 100' },
+    sample: null,
+  };
+  let replayPreviewRequest = null;
+  const harness = createHarness(async (apiPath, body, verb) => {
+    if (apiPath.startsWith('local-checks?project=')) return [summary];
+    if (apiPath.startsWith('local-checks/run-wt?')) return detail;
+    if (apiPath === 'local-checks/run-wt/freshness') return { fresh: true };
+    if (apiPath === 'local-checks/preview' && verb === 'POST') {
+      replayPreviewRequest = plain(body);
+      return previewFixture({
+        preview_id: 'preview-replay',
+        source: 'worktree',
+        replay: {
+          available: true,
+          condition,
+          condition_digest: condition.condition_digest,
+          source: 'worktree',
+          selection: replaySelection,
+          differences: [],
+          reason: null,
+        },
+      });
+    }
+    if (apiPath === 'local-checks' && verb === 'POST')
+      return { run_id: 'run-replayed', status: 'running' };
+    if (apiPath === 'local-checks/run-replayed' && verb === 'GET')
+      return reportFixture({
+        run_id: 'run-replayed',
+        source: 'worktree',
+        verified_tree: null,
+        status: 'completed',
+        suite: 'node',
+        targets: ['tests/old.test.js'],
+        selection_digest: 'd'.repeat(64),
+        replay: {
+          ...condition,
+          root_report_id: 'run-wt',
+          previous_report_id: 'run-wt',
+        },
+        replay_available: true,
+        result: {
+          outcome: 'fixed',
+          before: 'assertion_failed',
+          after: 'passed',
+          protected_passed: true,
+          tests: 3,
+          elapsed_ms: 10,
+          detail: '',
+        },
+      });
+    if (apiPath === 'local-checks/run-replayed/freshness') return { fresh: true };
+    if (apiPath.startsWith('local-checks/run-replayed?'))
+      return {
+        ...reportFixture({
+          run_id: 'run-replayed',
+          source: 'worktree',
+          verified_tree: null,
+          suite: 'node',
+          targets: ['tests/old.test.js'],
+          selection_digest: 'd'.repeat(64),
+          replay: {
+            ...condition,
+            root_report_id: 'run-wt',
+            previous_report_id: 'run-wt',
+          },
+          replay_available: true,
+          result: {
+            outcome: 'fixed',
+            before: 'assertion_failed',
+            after: 'passed',
+            protected_passed: true,
+            tests: 3,
+            elapsed_ms: 10,
+            detail: '',
+          },
+        }),
+      };
+    return {};
+  });
+  const { ui, manager, requests } = harness;
+  ui.mount(manager);
+  await flush();
+  press(allByClass(manager, 'localChecksHistoryOpen')[0]);
+  await flush();
+  const replayButton = byClass(manager, 'localChecksReplay');
+  assert.ok(replayButton);
+  press(replayButton);
+  await flush();
+  assert.deepEqual(replayPreviewRequest, {
+    project: 'C:/project',
+    replay_from: 'run-wt',
+    source: 'worktree',
+  });
+  const replayPanel = byClass(manager, 'localChecksReplayPanel');
+  assert.ok(replayPanel);
+  assert.equal(replayPanel.dataset.available, 'true');
+  const conditionPanel = byClass(manager, 'localChecksReplayCondition');
+  assert.match(textOf(conditionPanel), /fix\.test\.cjs/);
+  assert.match(textOf(conditionPanel), /free at 100/);
+  assert.equal(byClass(manager, 'localChecksSuite').disabled, true);
+  assert.equal(byClass(manager, 'localChecksCasePath').disabled, true);
+  assert.equal(byClass(manager, 'localChecksCaseName').disabled, true);
+  const start = byClass(manager, 'localChecksStart');
+  assert.match(start.textContent, /Start replay verification/);
+  const confirm = byClass(manager, 'localChecksConfirm');
+  confirm.checked = true;
+  confirm.onchange();
+  assert.equal(start.disabled, false);
+  press(start);
+  await flush();
+  const submit = requests.find((item) => item.path === 'local-checks' && item.method === 'POST');
+  assert.deepEqual(submit.body.selection, replaySelection);
+  assert.equal(submit.body.replay_from, 'run-wt');
+  assert.equal(submit.body.save_replay, undefined);
+  const evidence = byClass(manager, 'localChecksReplayEvidence');
+  assert.ok(evidence, 'expected replay evidence');
+  assert.equal(evidence.dataset.status, 'proven');
+  assert.match(textOf(evidence), /Fix verified with the original conditions/);
+  assert.equal(byClass(manager, 'localChecksResult').dataset.outcome, 'fixed');
+  assert.ok(ui.state.history.length >= 1);
+});
+
+test('mismatched replay preview lists concrete differences and offers a normal preview', async () => {
+  const condition = replayConditionFixture({
+    root_report_id: 'run-wt',
+    base_head: 'abcdef1234567890abcdef1234567890abcdef12',
+    case_path: 'fix.test.cjs',
+  });
+  const summary = reportFixture({
+    run_id: 'run-wt',
+    source: 'worktree',
+    verified_tree: null,
+    status: 'completed',
+    suite: 'node',
+    targets: ['tests/old.test.js'],
+    replay_available: true,
+  });
+  const detail = { ...summary, replay: condition };
+  const previews = [];
+  const harness = createHarness(async (apiPath, body, verb) => {
+    if (apiPath.startsWith('local-checks?project=')) return [summary];
+    if (apiPath.startsWith('local-checks/run-wt?')) return detail;
+    if (apiPath === 'local-checks/run-wt/freshness') return { fresh: true };
+    if (apiPath === 'local-checks/preview' && verb === 'POST') {
+      previews.push(plain(body));
+      if (body.replay_from)
+        return previewFixture({
+          source: 'worktree',
+          replay: {
+            available: false,
+            condition,
+            condition_digest: condition.condition_digest,
+            source: 'worktree',
+            selection: null,
+            differences: [{ kind: 'case_changed', path: 'fix.test.cjs', detail: null }],
+            reason: 'conditions_changed',
+          },
+        });
+      return previewFixture({ preview_id: 'preview-normal' });
+    }
+    return {};
+  });
+  const { ui, manager } = harness;
+  ui.mount(manager);
+  await flush();
+  press(allByClass(manager, 'localChecksHistoryOpen')[0]);
+  await flush();
+  press(byClass(manager, 'localChecksReplay'));
+  await flush();
+  const panel = byClass(manager, 'localChecksReplayPanel');
+  assert.equal(panel.dataset.available, 'false');
+  const difference = byClass(manager, 'localChecksReplayDifference');
+  assert.equal(difference.dataset.kind, 'case_changed');
+  assert.match(textOf(difference), /fix\.test\.cjs/);
+  assert.equal(byClass(manager, 'localChecksStart'), null);
+  assert.equal(byClass(manager, 'localChecksForm'), null);
+  press(byClass(manager, 'localChecksNormalPreview'));
+  await flush();
+  assert.equal(previews.length, 2);
+  assert.equal(previews[1].replay_from, undefined);
+  assert.ok(byClass(manager, 'localChecksForm'));
+});
+
+test('repair handoff keeps existing draft, copies edited text and never sends', async () => {
+  const condition = replayConditionFixture({
+    root_report_id: 'run-fail',
+    case_path: 'fix.test.cjs',
+    case_name: 'free at 100',
+  });
+  const detail = reportFixture({
+    run_id: 'run-fail',
+    source: 'worktree',
+    verified_tree: null,
+    status: 'completed',
+    suite: 'node',
+    targets: ['tests/old.test.js'],
+    selection_digest: 'd'.repeat(64),
+    replay: condition,
+    replay_available: true,
+    head: condition.base_head,
+    result: {
+      outcome: 'still_failing',
+      before: 'assertion_failed',
+      after: 'assertion_failed',
+      protected_passed: true,
+      tests: 2,
+      elapsed_ms: 10,
+      detail: 'SECRET_RAW_DETAIL',
+    },
+  });
+  const summary = { ...detail };
+  delete summary.replay;
+  const harness = createHarness(async (apiPath) => {
+    if (apiPath.startsWith('local-checks?project=')) return [summary];
+    if (apiPath.startsWith('local-checks/run-fail?')) return detail;
+    if (apiPath === 'local-checks/run-fail/freshness') return { fresh: true };
+    return {};
+  });
+  const { ui, manager, requests, sandbox } = harness;
+  let copied = '';
+  sandbox.navigator.clipboard.writeText = async (text) => {
+    copied = text;
+  };
+  let drafted = null;
+  let filled = null;
+  sandbox.NavoLocalRepairBridge = {
+    fillDraft: async (project, text) => {
+      drafted = [project, text];
+      return { ok: false, reason: 'draft_exists' };
+    },
+  };
+  ui.mount(manager);
+  await flush();
+  press(allByClass(manager, 'localChecksHistoryOpen')[0]);
+  await flush();
+  const prepare = byClass(manager, 'localChecksRepairButton');
+  assert.ok(prepare);
+  assert.match(prepare.textContent, /Prepare repair/);
+  press(prepare);
+  await flush();
+  const panel = byClass(manager, 'localChecksRepairPanel');
+  assert.ok(panel);
+  const area = byClass(manager, 'localChecksRepairText');
+  assert.match(area.value, /free at 100/);
+  assert.match(area.value, /fix\.test\.cjs/);
+  assert.match(area.value, /tests\/old\.test\.js/);
+  assert.doesNotMatch(area.value, /SECRET_RAW_DETAIL/);
+  area.value += '\nExtra instruction';
+  area.oninput();
+  press(byClass(manager, 'localChecksRepairCopy'));
+  await flush();
+  assert.match(copied, /Extra instruction/);
+  assert.equal(byClass(manager, 'localChecksRepairCopy').textContent, 'Copied');
+  press(byClass(manager, 'localChecksRepairDraft'));
+  await flush();
+  assert.deepEqual(drafted, ['C:/project', area.value]);
+  assert.match(textOf(byClass(manager, 'localChecksRepairNotice')), /existing draft was kept/);
+  assert.equal(
+    requests.some((item) => item.path === 'local-checks' && item.method === 'POST'),
+    false,
+    'repair handoff never starts a task',
+  );
+  // After opening the handoff, the replay action is prioritized.
+  const actions = byClass(manager, 'localChecksResultActions');
+  assert.ok(
+    allByClass(actions, 'localChecksReplay').some((item) =>
+      item.classList.contains('localChecksPrimary'),
+    ),
+  );
+});
+
+test('switching source during replay keeps the replay condition and clears only the old preview', async () => {
+  const condition = replayConditionFixture({
+    root_report_id: 'run-wt',
+    base_head: 'abcdef1234567890abcdef1234567890abcdef12',
+    case_path: 'fix.test.cjs',
+    case_name: 'free at 100',
+  });
+  const summary = reportFixture({
+    run_id: 'run-wt',
+    source: 'worktree',
+    verified_tree: null,
+    status: 'completed',
+    suite: 'node',
+    targets: ['tests/old.test.js'],
+    replay_available: true,
+  });
+  const detail = { ...summary, replay: condition };
+  const replaySelection = {
+    suite: 'node',
+    targets: ['tests/old.test.js'],
+    regression: { path: 'fix.test.cjs', name: 'free at 100' },
+    sample: null,
+  };
+  const previews = [];
+  const harness = createHarness(async (apiPath, body, verb) => {
+    if (apiPath.startsWith('local-checks?project=')) return [summary];
+    if (apiPath.startsWith('local-checks/run-wt?')) return detail;
+    if (apiPath === 'local-checks/run-wt/freshness') return { fresh: true };
+    if (apiPath === 'local-checks/preview' && verb === 'POST') {
+      previews.push(plain(body));
+      const source = body.source === 'index' ? 'index' : 'worktree';
+      return previewFixture({
+        preview_id: 'preview-replay-' + source,
+        source,
+        staged: source === 'index' ? ['fix.test.cjs'] : [],
+        replay: {
+          available: true,
+          condition,
+          condition_digest: condition.condition_digest,
+          source,
+          selection: replaySelection,
+          differences: [],
+          reason: null,
+        },
+      });
+    }
+    return {};
+  });
+  const { ui, manager } = harness;
+  ui.mount(manager);
+  await flush();
+  press(allByClass(manager, 'localChecksHistoryOpen')[0]);
+  await flush();
+  press(byClass(manager, 'localChecksReplay'));
+  await flush();
+  assert.equal(previews.length, 1);
+  assert.equal(previews[0].replay_from, 'run-wt');
+  assert.equal(previews[0].source, 'worktree');
+  assert.equal(ui.state.replayFrom, 'run-wt');
+  // Explicitly switch to the staged area while replaying.
+  press(
+    allByClass(manager, 'localChecksSourceOption').find((item) => item.dataset.source === 'index'),
+  );
+  await flush();
+  assert.equal(previews.length, 2);
+  assert.deepEqual(previews[1], {
+    project: 'C:/project',
+    replay_from: 'run-wt',
+    source: 'index',
+  });
+  assert.equal(ui.state.source, 'index');
+  assert.equal(ui.state.replayFrom, 'run-wt');
+  const panel = byClass(manager, 'localChecksReplayPanel');
+  assert.ok(panel);
+  assert.equal(panel.dataset.available, 'true');
+  assert.match(textOf(byClass(manager, 'localChecksReplayCondition')), /fix\.test\.cjs/);
+  assert.equal(byClass(manager, 'localChecksCasePath').disabled, true);
+});
+
+test('switching projects clears replay state and request caches', async () => {
+  const condition = replayConditionFixture({
+    root_report_id: 'run-wt',
+    base_head: 'abcdef1234567890abcdef1234567890abcdef12',
+    case_path: 'fix.test.cjs',
+    case_name: 'free at 100',
+  });
+  const summary = reportFixture({
+    run_id: 'run-wt',
+    source: 'worktree',
+    verified_tree: null,
+    status: 'completed',
+    suite: 'node',
+    targets: ['tests/old.test.js'],
+    replay_available: true,
+  });
+  const previews = [];
+  const harness = createHarness(async (apiPath, body, verb) => {
+    if (apiPath.startsWith('local-checks?project=')) return [summary];
+    if (apiPath.startsWith('local-checks/run-wt?')) return { ...summary, replay: condition };
+    if (apiPath === 'local-checks/run-wt/freshness') return { fresh: true };
+    if (apiPath === 'local-checks/preview' && verb === 'POST') {
+      previews.push({ body: plain(body), workspace: harness.sandbox.config.workspace });
+      return previewFixture({
+        preview_id: 'preview-replay',
+        replay: {
+          available: true,
+          condition,
+          condition_digest: condition.condition_digest,
+          source: 'worktree',
+          selection: {
+            suite: 'node',
+            targets: ['tests/old.test.js'],
+            regression: { path: 'fix.test.cjs', name: 'free at 100' },
+            sample: null,
+          },
+          differences: [],
+          reason: null,
+        },
+      });
+    }
+    return {};
+  });
+  const { ui, manager, sandbox } = harness;
+  ui.mount(manager);
+  await flush();
+  press(allByClass(manager, 'localChecksHistoryOpen')[0]);
+  await flush();
+  press(byClass(manager, 'localChecksReplay'));
+  await flush();
+  assert.equal(ui.state.replayFrom, 'run-wt');
+  assert.ok(Object.keys(ui.state.reportDetails).length > 0);
+  // Switching to another project must reset replay state before any preview.
+  sandbox.config.workspace = 'C:/other';
+  const otherManager = sandbox.document.createElement('div');
+  ui.mount(otherManager);
+  await flush();
+  assert.equal(ui.state.project, 'C:/other');
+  assert.equal(ui.state.replayFrom, '');
+  assert.equal(ui.state.replaySource, '');
+  assert.deepEqual(Object.keys(ui.state.reportDetails), []);
+  assert.deepEqual(Object.keys(ui.state.repairByRun), []);
+  assert.deepEqual(Object.keys(ui.state.detailLoading), []);
+  assert.deepEqual(Object.keys(ui.state.detailRequested), []);
+  assert.equal(previews.length, 1, 'no preview should reuse the old project replay');
+});
+
+test('reopening a history report keeps cached detail and repair test details', async () => {
+  const condition = replayConditionFixture({
+    root_report_id: 'run-fail',
+    case_path: 'fix.test.cjs',
+    case_name: 'free at 100',
+  });
+  const summary = reportFixture({
+    run_id: 'run-fail',
+    source: 'worktree',
+    verified_tree: null,
+    status: 'completed',
+    suite: 'node',
+    targets: ['tests/old.test.js'],
+    replay_available: true,
+    head: condition.base_head,
+    result: {
+      outcome: 'still_failing',
+      before: 'assertion_failed',
+      after: 'assertion_failed',
+      protected_passed: true,
+      tests: 2,
+      elapsed_ms: 10,
+      detail: '',
+    },
+  });
+  const detail = { ...summary, replay: condition };
+  let detailRequests = 0;
+  const harness = createHarness(async (apiPath) => {
+    if (apiPath.startsWith('local-checks?project=')) return [summary];
+    if (apiPath.startsWith('local-checks/run-fail?')) {
+      detailRequests += 1;
+      return detail;
+    }
+    if (apiPath === 'local-checks/run-fail/freshness') return { fresh: true };
+    return {};
+  });
+  const { ui, manager } = harness;
+  ui.mount(manager);
+  await flush();
+  const open = () => press(allByClass(manager, 'localChecksHistoryOpen')[0]);
+  open();
+  await flush();
+  assert.equal(detailRequests, 1);
+  assert.ok(ui.state.run.replay);
+  assert.ok(byClass(manager, 'localChecksRepairButton'));
+  // Reopen the same history row: the cached detail must be merged immediately.
+  open();
+  await flush();
+  assert.equal(detailRequests, 1);
+  assert.ok(ui.state.run.replay);
+  assert.match(JSON.stringify(ui.state.run.replay.case_name), /free at 100/);
+  press(byClass(manager, 'localChecksRepairButton'));
+  await flush();
+  assert.match(byClass(manager, 'localChecksRepairText').value, /free at 100/);
+  assert.match(byClass(manager, 'localChecksRepairText').value, /fix\.test\.cjs/);
+});
+
+test('failed history deletion keeps the row and reports the error', async () => {
+  const summary = reportFixture({
+    run_id: 'run-keep',
+    source: 'worktree',
+    verified_tree: null,
+    status: 'completed',
+    suite: 'node',
+    targets: ['tests/old.test.js'],
+    replay_available: true,
+  });
+  let deleteRequests = 0;
+  const harness = createHarness(async (apiPath, body, method) => {
+    if (apiPath.startsWith('local-checks?project=')) return [summary];
+    if (apiPath === 'local-checks/run-keep' && method === 'DELETE') {
+      deleteRequests += 1;
+      throw Error('Could not delete the saved local check report. Try again.');
+    }
+    return {};
+  });
+  const { ui, manager, sandbox } = harness;
+  sandbox.confirm = () => true;
+  ui.mount(manager);
+  await flush();
+  press(byClass(manager, 'localChecksClearHistory'));
+  await flush();
+  assert.equal(deleteRequests, 1);
+  assert.equal(ui.state.history.length, 1);
+  assert.match(textOf(byClass(manager, 'localChecksError')), /Could not remove 1 report/);
 });

@@ -167,6 +167,8 @@ mod tests {
             last_commit_match: None,
             content_hash: String::new(),
             selection_digest: String::new(),
+            replay: None,
+            replay_error: None,
             suite: Suite::Node,
             targets: vec!["shipping.test.cjs".into()],
             result: None,

@@ -315,6 +315,11 @@ function createHarness(handler, options = {}) {
   });
   const loadedScope = sandbox.module.exports;
   sandbox.module = { exports: {} };
+  vm.runInContext(readText('web', 'local-checks-repair.js'), sandbox, {
+    filename: 'web/local-checks-repair.js',
+  });
+  const loadedRepair = sandbox.module.exports;
+  sandbox.module = { exports: {} };
   vm.runInContext(readText('web', 'local-checks.js'), sandbox, {
     filename: 'web/local-checks.js',
   });

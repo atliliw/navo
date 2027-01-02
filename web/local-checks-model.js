@@ -310,7 +310,12 @@
   function comparableCounterpart(report, list) {
     if (!report || !report.id || report.status !== 'completed' || !report.result) return null;
     if (!report.selection_digest) return null;
-    const otherSource = normalizeSource(report.source) === 'index' ? 'worktree' : 'index';
+    const current = normalizeReport(report);
+    const conditionDigest =
+      current.replay?.condition_digest || current.replay_condition_digest || '';
+    // selection_digest alone cannot prove the test file bytes are identical.
+    if (!conditionDigest) return null;
+    const otherSource = normalizeSource(current.source) === 'index' ? 'worktree' : 'index';
     const rows = Array.isArray(list) ? list : [];
     const sameTargets = (left, right) =>
       Array.isArray(left) &&
@@ -318,22 +323,139 @@
       left.length === right.length &&
       left.every((item, index) => item === right[index]);
     return (
-      rows.find(
-        (row) =>
-          row &&
-          row.id &&
-          row.id !== report.id &&
+      rows.find((raw) => {
+        if (!raw || !raw.id || raw.id === current.id) return false;
+        const row = normalizeReport(raw);
+        const rowDigest = row.replay?.condition_digest || row.replay_condition_digest || '';
+        return (
           row.status === 'completed' &&
           row.result &&
           normalizeSource(row.source) === otherSource &&
           row.head &&
-          row.head === report.head &&
+          row.head === current.head &&
           row.selection_digest &&
-          row.selection_digest === report.selection_digest &&
-          row.suite === report.suite &&
-          sameTargets(row.targets, report.targets),
-      ) || null
+          row.selection_digest === current.selection_digest &&
+          rowDigest &&
+          rowDigest === conditionDigest &&
+          row.suite === current.suite &&
+          sameTargets(row.targets, current.targets)
+        );
+      }) || null
     );
+  }
+
+  const REPLAY_RESULT_TEXT = {
+    proven: [
+      'Fix verified with the original conditions',
+      'The same named test and all selected protected tests failed on the original report and now pass on this version.',
+    ],
+    case_passed: [
+      'Original test case passed',
+      'The original test case passes on this version. No protected tests were selected, so only this case is verified.',
+    ],
+    still_failing: [
+      'Still failing with the original conditions',
+      'The same named test still fails on this version.',
+    ],
+    protected_failed: [
+      'Protected tests failed',
+      'The named test did not establish a verified fix because protected tests failed.',
+    ],
+    regressed: ['Case regressed', 'The case passed on the baseline but failed on this version.'],
+    not_run: [
+      'Replay did not run the test',
+      'No compatible test verdict was produced for this replay, so the result cannot be compared.',
+    ],
+    not_original_failure: [
+      'Original report was not an explicit failure',
+      'Replay evidence only applies when the first report shows an explicit assertion failure under the same condition.',
+    ],
+    incomplete: [
+      'Replay evidence is incomplete',
+      'The original report for this saved condition is not available in the loaded history.',
+    ],
+  };
+
+  function replayEvidenceModel(report, list) {
+    const current = normalizeReport(report);
+    if (!current.replay || current.status !== 'completed' || !current.result) return null;
+    const rows = Array.isArray(list) ? list.map(normalizeReport) : [];
+    const rootId = current.replay.root_report_id;
+    const root = rows.find((row) => row.id === rootId) || (rootId === current.id ? current : null);
+    const meta = (key, extra = {}) => {
+      const [titleKey, detailKey] = REPLAY_RESULT_TEXT[key];
+      return { status: key, tone: toneFor(key), titleKey, detailKey, ...extra };
+    };
+    if (!root || !root.replay || root.replay.condition_digest !== current.replay.condition_digest) {
+      return meta('incomplete', { rootId });
+    }
+    if (root.status !== 'completed' || !root.result)
+      return meta('not_original_failure', { rootId });
+    const originalOutcome = effectiveOutcome(root.result);
+    const explicitFailure =
+      originalOutcome === 'still_failing' &&
+      root.result.before === 'assertion_failed' &&
+      root.result.after === 'assertion_failed' &&
+      root.result.protected_passed !== false &&
+      !root.cleanup_error;
+    if (!explicitFailure) return meta('not_original_failure', { rootId });
+    const outcome = effectiveOutcome(current.result);
+    const protectedCount = current.replay.protected.length;
+    const currentClean = !current.cleanup_error;
+    if ((outcome === 'fixed' || outcome === 'sample_only') && currentClean) {
+      if (protectedCount > 0 && current.result.protected_passed === true)
+        return meta('proven', { rootId, protectedCount });
+      if (protectedCount === 0 && current.result.protected_passed !== false)
+        return meta('case_passed', { rootId, protectedCount });
+      return meta('protected_failed', { rootId, protectedCount });
+    }
+    if (outcome === 'still_failing') return meta('still_failing', { rootId, protectedCount });
+    if (outcome === 'protected_failed') return meta('protected_failed', { rootId, protectedCount });
+    if (outcome === 'regressed') return meta('regressed', { rootId, protectedCount });
+    return meta('not_run', { rootId, protectedCount });
+  }
+
+  function toneFor(key) {
+    if (key === 'proven' || key === 'case_passed') return 'pass';
+    if (key === 'still_failing' || key === 'protected_failed' || key === 'regressed') return 'fail';
+    return 'warn';
+  }
+
+  function replayDifferenceText(diff) {
+    const value = isObject(diff) ? diff : {};
+    const path = safeRelativePath(value.path) || '';
+    switch (clean(value.kind).toLowerCase()) {
+      case 'baseline_changed':
+        return translate('The baseline commit changed since the recorded condition.');
+      case 'runner_changed':
+        return translate('The test runner version changed since the recorded condition.');
+      case 'runner_unavailable':
+        return translate('The test runner version cannot be read now.');
+      case 'case_changed':
+        return formatKey('The test file content changed since the recorded condition: {path}', {
+          path,
+        });
+      case 'case_missing':
+        return formatKey('The test file is missing from this version: {path}', { path });
+      case 'case_unreadable':
+        return formatKey('The test file cannot be read in this version: {path}', { path });
+      case 'protected_changed':
+        return formatKey('A protected test file changed since the recorded condition: {path}', {
+          path,
+        });
+      case 'protected_missing':
+        return formatKey('A protected test file is missing from this version: {path}', { path });
+      case 'protected_unreadable':
+        return formatKey('A protected test file cannot be read in this version: {path}', { path });
+      case 'no_condition':
+        return translate('This report has no saved replay condition.');
+      case 'condition_invalid':
+        return translate('The saved replay condition is invalid.');
+      case 'blocked':
+        return translate('Some files are blocked or excluded in this version.');
+      default:
+        return translate('Replay conditions no longer match this version.');
+    }
   }
 
   function normalizeCommitMatch(raw) {
@@ -410,6 +532,7 @@
       source: normalizeSource(value.source),
       source_recorded: SOURCES.includes(clean(value.source).toLowerCase()),
       comparison: normalizeComparison(value.comparison),
+      replay: normalizeReplayPreview(value.replay),
       free_bytes:
         value.free_bytes === null || value.free_bytes === undefined
           ? null
@@ -438,11 +561,127 @@
     };
   }
 
+  function validHex(value, lengths) {
+    const raw = clean(value).toLowerCase();
+    return lengths.includes(raw.length) && /^[a-f0-9]+$/.test(raw) ? raw : '';
+  }
+
+  function normalizeReplayCondition(raw) {
+    if (!isObject(raw)) return null;
+    const version = nonNegativeInt(raw.version);
+    const baseHead = validHex(raw.base_head, [40, 64]);
+    const digest = validHex(raw.condition_digest, [64]);
+    const caseSha = validHex(raw.case_sha256, [64]);
+    const runner = clean(raw.runner).toLowerCase();
+    const runnerVersion = text(raw.runner_version).trim().slice(0, 80);
+    const casePath = clean(raw.case_path);
+    const caseName = typeof raw.case_name === 'string' ? raw.case_name : '';
+    const rootId = clean(raw.root_report_id).slice(0, 64);
+    const previousRaw = clean(raw.previous_report_id).slice(0, 64);
+    if (
+      version === null ||
+      version < 1 ||
+      !baseHead ||
+      !digest ||
+      !caseSha ||
+      runner !== 'node' ||
+      !runnerVersion ||
+      hasControl(runnerVersion) ||
+      safeRelativePath(casePath) !== casePath ||
+      !caseName ||
+      caseName.length > 300 ||
+      hasControl(caseName) ||
+      !rootId ||
+      hasControl(rootId)
+    )
+      return null;
+    const protectedRaw = Array.isArray(raw.protected) ? raw.protected.slice(0, 64) : [];
+    const protectedFiles = [];
+    for (const item of protectedRaw) {
+      if (!isObject(item)) return null;
+      const path = clean(item.path);
+      const sha = validHex(item.sha256, [64]);
+      if (!path || safeRelativePath(path) !== path || !sha) return null;
+      if (path === casePath || protectedFiles.some((entry) => entry.path === path)) return null;
+      protectedFiles.push({ path, sha256: sha });
+    }
+    return {
+      version,
+      condition_digest: digest,
+      root_report_id: rootId,
+      previous_report_id: previousRaw && !hasControl(previousRaw) ? previousRaw : null,
+      base_head: baseHead,
+      runner,
+      runner_version: runnerVersion,
+      case_path: casePath,
+      case_name: caseName,
+      case_sha256: caseSha,
+      protected: protectedFiles,
+    };
+  }
+
+  function normalizeReplaySelection(raw) {
+    if (!isObject(raw)) return null;
+    if (clean(raw.suite).toLowerCase() !== 'node') return null;
+    if (!isObject(raw.regression)) return null;
+    const path = clean(raw.regression.path);
+    const name = typeof raw.regression.name === 'string' ? raw.regression.name : '';
+    if (!path || safeRelativePath(path) !== path) return null;
+    if (!name.trim() || name.length > 300 || hasControl(name)) return null;
+    const targets = [];
+    for (const item of stringList(raw.targets, MAX_GUARDS)) {
+      const target = safeRelativePath(item);
+      if (!target || target !== item || target === path || targets.includes(target)) return null;
+      targets.push(target);
+    }
+    return {
+      suite: 'node',
+      targets,
+      regression: { path, name },
+      sample: null,
+    };
+  }
+
+  function normalizeReplayDifference(raw) {
+    if (!isObject(raw)) return null;
+    const kind = clean(raw.kind).toLowerCase().slice(0, 64);
+    if (!kind || !/^[a-z_]+$/.test(kind)) return null;
+    const path = clean(raw.path);
+    return {
+      kind,
+      path: path && safeRelativePath(path) === path ? path : '',
+      detail: clean(raw.detail).slice(0, 300),
+    };
+  }
+
+  function normalizeReplayPreview(raw) {
+    if (!isObject(raw)) return null;
+    const condition = normalizeReplayCondition(raw.condition);
+    const selection = normalizeReplaySelection(raw.selection);
+    const differences = (Array.isArray(raw.differences) ? raw.differences : [])
+      .slice(0, 64)
+      .map(normalizeReplayDifference)
+      .filter(Boolean);
+    const reason = clean(raw.reason).slice(0, 80);
+    const available =
+      raw.available === true && !reason && differences.length === 0 && !!condition && !!selection;
+    return {
+      available,
+      condition,
+      condition_digest: clean(raw.condition_digest).slice(0, 128),
+      source: normalizeSource(raw.source),
+      selection: available ? selection : null,
+      differences,
+      reason,
+    };
+  }
+
   function normalizeReport(raw) {
     const value = isObject(raw) ? raw : {};
     const id = clean(value.run_id || value.id);
     const sourceRaw = clean(value.source).toLowerCase();
     const sourceRecorded = SOURCES.includes(sourceRaw);
+    const replayCondition = normalizeReplayCondition(value.replay);
     return {
       id,
       status: clean(value.status).toLowerCase() || 'completed',
@@ -453,6 +692,14 @@
       verified_tree: cleanOid(value.verified_tree),
       last_commit_match: normalizeCommitMatch(value.last_commit_match),
       selection_digest: clean(value.selection_digest).slice(0, 128),
+      replay: replayCondition,
+      replay_available:
+        value.replay_available === true ||
+        (value.replay_available === undefined && !!replayCondition),
+      replay_condition_digest:
+        validHex(value.replay_condition_digest, [64]) ||
+        (replayCondition ? replayCondition.condition_digest : ''),
+      replay_error: clean(value.replay_error).slice(0, 300),
       suite: clean(value.suite).toLowerCase(),
       targets: stringList(value.targets),
       result: normalizeResult(value.result),
@@ -931,6 +1178,8 @@
     if (!info.head)
       return 'No commit found. Commit the project once before verifying local changes.';
     if (info.blocked.length) return 'Resolve the listed blockers before running a local check.';
+    if (info.replay && !info.replay.available)
+      return 'Replay conditions no longer match this version. Refresh the preview or start a normal check.';
     if (selected === 'index') {
       if (!info.changed.length) return 'No staged changes relative to HEAD.';
       return '';
@@ -1197,6 +1446,10 @@
     normalizeSource,
     normalizeComparison,
     normalizePreviewDiff,
+    normalizeReplayCondition,
+    normalizeReplayPreview,
+    replayDifferenceText,
+    replayEvidenceModel,
     comparableCounterpart,
     normalizeCommitMatch,
     matchStatusModel,
@@ -1213,6 +1466,7 @@
     outcomeModel,
     technicalResultDetail,
     hasControl,
+    safeInline,
     safeRelativePath,
     safeModulePath,
     validExportName,

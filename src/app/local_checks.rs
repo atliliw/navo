@@ -8,6 +8,7 @@
 mod commit_match;
 mod execution;
 mod preview_diff;
+mod replay;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -23,13 +24,14 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Semaphore};
 
-use super::local_reports::{self, ReportView, StoredReport};
+use super::local_reports::{self, ReplayCondition, ReportView, StoredReport};
 use super::{resolve_project, ApiError, DesktopState};
 use crate::delivery::local_check::{self, LocalResult, Selection};
 use crate::delivery::targets;
 use crate::workspace::local_snapshot::{
     self, PreviewDiffCache, SnapshotInfo, SnapshotSource, SourceComparison,
 };
+use replay::{ReplayBinding, ReplayDifference, ReplayPreview};
 
 /// Shared timeout for preparing one independent copy and running the checks.
 pub(super) const LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -43,12 +45,27 @@ const MAX_TEST_FILE_BYTES: u64 = 512 * 1024;
 const MAX_VERIFIED_CHANGES: usize = 4096;
 
 #[derive(Clone)]
+enum TokenReplay {
+    Valid(Box<ReplayBinding>),
+    Invalid { parent_report_id: String },
+}
+
+#[derive(Clone)]
 struct PreviewToken {
     project_id: String,
     source: SnapshotSource,
     snapshot: SnapshotInfo,
     diff_cache: PreviewDiffCache,
+    replay: Option<TokenReplay>,
     created_at_ms: u64,
+}
+
+#[derive(Clone)]
+struct ReplayRequest {
+    parent_report_id: String,
+    parent_source: SnapshotSource,
+    condition: Option<ReplayCondition>,
+    replay_error: Option<String>,
 }
 
 struct IdempotencyEntry {
@@ -140,6 +157,32 @@ impl LocalChecks {
         cleanup_error: Option<String>,
         peak_bytes: u64,
     ) -> Option<StoredReport> {
+        self.finish_run_replay(
+            run_id,
+            status,
+            result,
+            error,
+            cleanup_error,
+            peak_bytes,
+            None,
+            None,
+        )
+    }
+
+    /// Store the final state together with an optional captured replay
+    /// condition or replay capture error.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_run_replay(
+        &self,
+        run_id: &str,
+        status: &str,
+        result: Option<LocalResult>,
+        error: Option<String>,
+        cleanup_error: Option<String>,
+        peak_bytes: u64,
+        replay: Option<ReplayCondition>,
+        replay_error: Option<String>,
+    ) -> Option<StoredReport> {
         let (updated, control) = {
             let mut inner = self.lock();
             let control = inner.runs.remove(run_id);
@@ -149,6 +192,8 @@ impl LocalChecks {
                 report.error = error;
                 report.cleanup_error = cleanup_error;
                 report.peak_bytes = peak_bytes;
+                report.replay = replay;
+                report.replay_error = replay_error;
                 report.updated_at_ms = local_reports::now_ms();
                 report.clone()
             });
@@ -234,6 +279,7 @@ fn request_hash(
     preview_id: &str,
     source: SnapshotSource,
     selection: &Selection,
+    replay_from: Option<&str>,
 ) -> String {
     let mut data = Vec::new();
     append_field(&mut data, project_id.as_bytes());
@@ -243,6 +289,7 @@ fn request_hash(
         SnapshotSource::Index => "index",
     };
     append_field(&mut data, source.as_bytes());
+    append_field(&mut data, replay_from.unwrap_or("").as_bytes());
     let selection = serde_json::to_vec(selection).unwrap_or_default();
     append_field(&mut data, &selection);
     crate::workspace::sha256_hex(&data)
@@ -610,6 +657,8 @@ struct PreviewResponse {
     free_bytes: Option<u64>,
     suggested_targets: Vec<String>,
     suggested_case: Option<SuggestedCase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay: Option<ReplayPreview>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -617,7 +666,9 @@ struct PreviewBody {
     #[serde(default)]
     project: Option<PathBuf>,
     #[serde(default)]
-    source: SnapshotSource,
+    source: Option<SnapshotSource>,
+    #[serde(default)]
+    replay_from: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -626,6 +677,10 @@ struct SubmitBody {
     project: Option<PathBuf>,
     #[serde(default)]
     source: SnapshotSource,
+    #[serde(default)]
+    replay_from: Option<String>,
+    #[serde(default, alias = "remember_conditions")]
+    save_replay: bool,
     preview_id: String,
     idempotency_key: String,
     selection: Selection,
@@ -746,13 +801,108 @@ async fn preview(
     Json(body): Json<PreviewBody>,
 ) -> Result<Json<PreviewResponse>, ApiError> {
     let project = resolve_project(&state, body.project.as_deref())?;
-    let source = body.source;
+    let project_id = project_identity(&project);
+    let local = state.sessions.local_checks.clone();
+    let replay_request = if let Some(parent_id) = body.replay_from.as_deref() {
+        validate_preview_id(parent_id)?;
+        let report = {
+            let inner = local.lock();
+            inner.reports.get(parent_id).cloned()
+        };
+        let Some(report) = report.filter(|report| report.project_id == project_id) else {
+            return Err(ApiError::not_found("Local check not found"));
+        };
+        Some(ReplayRequest {
+            parent_report_id: report.run_id.clone(),
+            parent_source: report.source,
+            condition: report.replay.clone(),
+            replay_error: report.replay_error.clone(),
+        })
+    } else {
+        None
+    };
+    let source = body.source.unwrap_or_else(|| {
+        replay_request
+            .as_ref()
+            .map(|request| request.parent_source)
+            .unwrap_or(SnapshotSource::Worktree)
+    });
     let project_for_work = project.clone();
+    let replay_for_work = replay_request.clone();
     let work = tokio::task::spawn_blocking(move || {
         let inspection = local_snapshot::inspect_preview(&project_for_work, source)?;
         let snapshot = inspection.snapshot;
         let comparison = inspection.comparison;
         let cache = inspection.cache;
+        let mut replay_result: Option<(ReplayPreview, Option<ReplayBinding>)> = None;
+        if let Some(request) = replay_for_work {
+            let preview = match request.condition.clone() {
+                None => ReplayPreview {
+                    available: false,
+                    condition: None,
+                    condition_digest: String::new(),
+                    source,
+                    selection: None,
+                    differences: vec![ReplayDifference {
+                        kind: "no_condition".into(),
+                        path: None,
+                        detail: request.replay_error.clone(),
+                    }],
+                    reason: Some("no_condition".into()),
+                },
+                Some(condition) => {
+                    let valid = replay::validate_condition(&condition).is_ok();
+                    let differences = if valid {
+                        replay::validate_against_source(
+                            &project_for_work,
+                            &snapshot,
+                            source,
+                            &condition,
+                        )
+                    } else {
+                        vec![ReplayDifference {
+                            kind: "condition_invalid".into(),
+                            path: None,
+                            detail: None,
+                        }]
+                    };
+                    let selection = if valid {
+                        Some(replay::selection_for_condition(&condition))
+                    } else {
+                        None
+                    };
+                    let available = valid && differences.is_empty();
+                    ReplayPreview {
+                        available,
+                        condition: if valid { Some(condition.clone()) } else { None },
+                        condition_digest: condition.condition_digest.clone(),
+                        source,
+                        selection,
+                        differences,
+                        reason: if available {
+                            None
+                        } else if valid {
+                            Some("conditions_changed".into())
+                        } else {
+                            Some("condition_invalid".into())
+                        },
+                    }
+                }
+            };
+            let binding = if preview.available {
+                match (request.condition.clone(), preview.selection.clone()) {
+                    (Some(condition), Some(selection)) => Some(ReplayBinding {
+                        parent_report_id: request.parent_report_id.clone(),
+                        condition,
+                        selection,
+                    }),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            replay_result = Some((preview, binding));
+        }
         let (suggested_targets, suggested_case) = if snapshot.blocked.is_empty() {
             let suggested_targets = suggest_targets(&snapshot);
             let suggested_case =
@@ -769,20 +919,39 @@ async fn preview(
             suggested_targets,
             suggested_case,
             free_bytes,
+            replay_result,
         ))
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?;
-    let (snapshot, mut comparison, mut cache, suggested_targets, suggested_case, free_bytes) =
-        work.map_err(|error| inspect_api_error(&project, &error))?;
+    let (
+        snapshot,
+        mut comparison,
+        mut cache,
+        suggested_targets,
+        suggested_case,
+        free_bytes,
+        replay_result,
+    ) = work.map_err(|error| inspect_api_error(&project, &error))?;
     if let Some(reason) = comparison.unavailable.as_deref() {
         let temp = std::env::temp_dir();
         let sanitized = sanitize_message(reason, &[project.as_path(), temp.as_path()], 400);
         comparison.unavailable = Some(sanitized);
         cache.comparison = comparison.clone();
     }
-    let local = state.sessions.local_checks.clone();
-    let project_id = project_identity(&project);
+    let token_replay = match (&replay_request, &replay_result) {
+        (None, _) => None,
+        (Some(_request), Some((_preview, Some(binding)))) => {
+            Some(TokenReplay::Valid(Box::new(binding.clone())))
+        }
+        (Some(request), Some((_preview, None))) => Some(TokenReplay::Invalid {
+            parent_report_id: request.parent_report_id.clone(),
+        }),
+        (Some(request), None) => Some(TokenReplay::Invalid {
+            parent_report_id: request.parent_report_id.clone(),
+        }),
+    };
+    let replay_response = replay_result.map(|(preview, _)| preview);
     let preview_id = uuid::Uuid::new_v4().to_string();
     {
         let mut inner = local.lock();
@@ -794,6 +963,7 @@ async fn preview(
                 source,
                 snapshot: snapshot.clone(),
                 diff_cache: cache,
+                replay: token_replay,
                 created_at_ms: local_reports::now_ms(),
             },
         );
@@ -806,6 +976,7 @@ async fn preview(
         free_bytes,
         suggested_targets,
         suggested_case,
+        replay: replay_response,
     }))
 }
 
@@ -817,7 +988,13 @@ async fn submit(
     let project_id = project_identity(&project);
     let source = body.source;
     let key_hash = crate::workspace::sha256_hex(body.idempotency_key.as_bytes());
-    let request_hash = request_hash(&project_id, &body.preview_id, source, &body.selection);
+    let request_hash = request_hash(
+        &project_id,
+        &body.preview_id,
+        source,
+        &body.selection,
+        body.replay_from.as_deref(),
+    );
     let idem_key = idempotency_key(&project_id, &key_hash);
     let local = state.sessions.local_checks.clone();
 
@@ -874,6 +1051,53 @@ async fn submit(
             "Preview was created for a different source. Preview again before starting.",
         ));
     }
+    let replay_binding = match &token.replay {
+        None => {
+            if body.replay_from.is_some() {
+                return Err(ApiError::conflict(
+                    "Preview was not created for replay. Refresh the preview before starting.",
+                ));
+            }
+            None
+        }
+        Some(TokenReplay::Invalid { .. }) => {
+            return Err(ApiError::conflict(
+                "Replay conditions do not match this version. Refresh the preview or start a normal check.",
+            ));
+        }
+        Some(TokenReplay::Valid(binding)) => {
+            if body.replay_from.as_deref() != Some(binding.parent_report_id.as_str()) {
+                return Err(ApiError::conflict(
+                    "Replay requests must keep the original report reference.",
+                ));
+            }
+            if body.selection != binding.selection {
+                return Err(ApiError::conflict(
+                    "Replay selection must match the saved replay conditions.",
+                ));
+            }
+            let parent = {
+                let inner = local.lock();
+                inner.reports.get(&binding.parent_report_id).cloned()
+            };
+            let Some(parent) = parent.filter(|report| report.project_id == project_id) else {
+                return Err(ApiError::conflict(
+                    "The report being replayed is no longer available.",
+                ));
+            };
+            let Some(parent_replay) = parent.replay.as_ref() else {
+                return Err(ApiError::conflict(
+                    "The report being replayed has no saved replay condition.",
+                ));
+            };
+            if !replay::condition_matches(parent_replay, &binding.condition) {
+                return Err(ApiError::conflict(
+                    "The saved replay conditions changed since the preview.",
+                ));
+            }
+            Some(binding.as_ref().clone())
+        }
+    };
 
     let project_for_inspect = project.clone();
     let (current, verified_changes, content_hash) = tokio::task::spawn_blocking(move || {
@@ -908,6 +1132,36 @@ async fn submit(
         );
         ApiError::bad_request(format!("Invalid selection: {message}"))
     })?;
+    if let Some(binding) = &replay_binding {
+        let project_for_replay = project.clone();
+        let snapshot_for_replay = current.clone();
+        let condition = binding.condition.clone();
+        let differences = tokio::task::spawn_blocking(move || {
+            replay::validate_against_source(
+                &project_for_replay,
+                &snapshot_for_replay,
+                source,
+                &condition,
+            )
+        })
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+        if !differences.is_empty() {
+            let kinds: Vec<String> = differences
+                .iter()
+                .map(|difference| match difference.path.as_deref() {
+                    Some(path) => format!("{}:{path}", difference.kind),
+                    None => difference.kind.clone(),
+                })
+                .collect();
+            let temp = std::env::temp_dir();
+            let message =
+                sanitize_message(&kinds.join(", "), &[project.as_path(), temp.as_path()], 300);
+            return Err(ApiError::conflict(format!(
+                "Replay conditions no longer match this version: {message}"
+            )));
+        }
+    }
 
     let run_id = uuid::Uuid::new_v4().to_string();
     let now = local_reports::now_ms();
@@ -941,6 +1195,8 @@ async fn submit(
         last_commit_match: None,
         content_hash,
         selection_digest,
+        replay: None,
+        replay_error: None,
         suite: body.selection.suite,
         targets: body.selection.targets.clone(),
         result: None,
@@ -1008,9 +1264,19 @@ async fn submit(
     local.persist(&report);
     let selection = body.selection;
     let snapshot = current;
+    let save_replay = body.save_replay && replay_binding.is_none();
     tokio::spawn(async move {
         execution::run(
-            local, run_id, project, snapshot, source, selection, cancel_rx, done_tx,
+            local,
+            run_id,
+            project,
+            snapshot,
+            source,
+            selection,
+            save_replay,
+            replay_binding,
+            cancel_rx,
+            done_tx,
         )
         .await;
     });
@@ -1039,18 +1305,36 @@ async fn list_reports(
             .cmp(&left.created_at_ms)
             .then_with(|| left.run_id.cmp(&right.run_id))
     });
-    Ok(Json(reports.into_iter().map(StoredReport::view).collect()))
+    Ok(Json(
+        reports
+            .into_iter()
+            .map(StoredReport::view_summary)
+            .collect(),
+    ))
 }
 
 async fn get_report(
     State(state): State<DesktopState>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<ProjectQuery>,
 ) -> Result<Json<ReportView>, ApiError> {
+    let project_id = match query.project.as_deref() {
+        Some(path) => {
+            let project = resolve_project(&state, Some(path))?;
+            Some(project_identity(&project))
+        }
+        None => None,
+    };
     let local = state.sessions.local_checks.clone();
     let inner = local.lock();
     let report = inner
         .reports
         .get(&id)
+        .filter(|report| {
+            project_id
+                .as_deref()
+                .is_none_or(|id| report.project_id == id)
+        })
         .ok_or_else(|| ApiError::not_found("Local check not found"))?;
     Ok(Json(report.view()))
 }
@@ -1074,11 +1358,21 @@ async fn delete_report(
                 "Cannot delete an active local check. Cancel it first.",
             ));
         }
+        // Remove the persisted file before dropping in-memory state so a
+        // failed disk delete is reported instead of resurrecting on restart.
+        if let Err(error) = local_reports::delete_report_file(&local.data_dir, &id) {
+            eprintln!("navo: cannot remove local check report file: {error:#}");
+            return Err(ApiError::internal(
+                "Could not delete the saved local check report. Try again.",
+            ));
+        }
         inner.reports.remove(&id);
         inner.idempotency.retain(|_, entry| entry.run_id != id);
-    }
-    if let Err(error) = local_reports::delete_report_file(&local.data_dir, &id) {
-        eprintln!("navo: cannot remove local check report file: {error:#}");
+        inner.previews.retain(|_, token| match &token.replay {
+            Some(TokenReplay::Valid(binding)) => binding.parent_report_id != id,
+            Some(TokenReplay::Invalid { parent_report_id }) => *parent_report_id != id,
+            None => true,
+        });
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1207,9 +1501,9 @@ mod tests {
     #[test]
     fn request_bodies_default_to_worktree_source_and_accept_index() {
         let default_preview: PreviewBody = serde_json::from_str("{}").unwrap();
-        assert_eq!(default_preview.source, SnapshotSource::Worktree);
+        assert_eq!(default_preview.source, None);
         let index_preview: PreviewBody = serde_json::from_str(r#"{"source":"index"}"#).unwrap();
-        assert_eq!(index_preview.source, SnapshotSource::Index);
+        assert_eq!(index_preview.source, Some(SnapshotSource::Index));
         let submit: SubmitBody = serde_json::from_str(
             r#"{"preview_id":"p","idempotency_key":"k","selection":{"suite":"cargo","targets":["pkg:test"]}}"#,
         )
@@ -1382,29 +1676,65 @@ mod tests {
             regression: None,
             sample: None,
         };
-        let base = request_hash("project", "preview-a", SnapshotSource::Worktree, &selection);
+        let base = request_hash(
+            "project",
+            "preview-a",
+            SnapshotSource::Worktree,
+            &selection,
+            None,
+        );
         assert_eq!(
             base,
-            request_hash("project", "preview-a", SnapshotSource::Worktree, &selection)
+            request_hash(
+                "project",
+                "preview-a",
+                SnapshotSource::Worktree,
+                &selection,
+                None
+            )
         );
         assert_ne!(
             base,
-            request_hash("project", "preview-b", SnapshotSource::Worktree, &selection)
+            request_hash(
+                "project",
+                "preview-b",
+                SnapshotSource::Worktree,
+                &selection,
+                None
+            )
         );
         assert_ne!(
             base,
-            request_hash("other", "preview-a", SnapshotSource::Worktree, &selection)
+            request_hash(
+                "other",
+                "preview-a",
+                SnapshotSource::Worktree,
+                &selection,
+                None
+            )
         );
         // Idempotency keys are bound to the snapshot source.
         assert_ne!(
             base,
-            request_hash("project", "preview-a", SnapshotSource::Index, &selection)
+            request_hash(
+                "project",
+                "preview-a",
+                SnapshotSource::Index,
+                &selection,
+                None
+            )
         );
         let mut changed = selection;
         changed.targets.push("other.test.cjs".into());
         assert_ne!(
             base,
-            request_hash("project", "preview-a", SnapshotSource::Worktree, &changed)
+            request_hash(
+                "project",
+                "preview-a",
+                SnapshotSource::Worktree,
+                &changed,
+                None
+            )
         );
     }
 }

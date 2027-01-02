@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 mod commit_match;
 mod comparison;
@@ -26,7 +27,7 @@ mod index;
 mod materialize;
 mod scan;
 
-use anyhow::Result;
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Which version of the local project a snapshot describes.
@@ -291,6 +292,134 @@ pub fn compare_sources(root: &Path) -> Result<SourceComparison> {
 /// worktree.
 pub fn read_index_text(root: &Path, path: &str) -> Result<String> {
     index::read_index_text(root, path)
+}
+
+/// Read one file from the selected snapshot source without touching the
+/// worktree when reading from the index.
+///
+/// Returns `Ok(None)` when the path does not exist in that source. Rejects
+/// unsafe paths, links, oversized files and non-regular entries.
+pub fn read_snapshot_file(
+    root: &Path,
+    source: SnapshotSource,
+    path: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>> {
+    let normalized =
+        scan::validate_git_path(path).map_err(|reason| anyhow!("Unsafe path: {reason}"))?;
+    if normalized != path {
+        bail!("Unsafe path for snapshot file read");
+    }
+    match source {
+        SnapshotSource::Worktree => read_worktree_snapshot_file(root, path, max_bytes),
+        SnapshotSource::Index => read_index_snapshot_file(root, path, max_bytes),
+    }
+}
+
+fn read_worktree_snapshot_file(
+    root: &Path,
+    relative: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>> {
+    let parts: Vec<&str> = relative.split('/').collect();
+    let mut current = root.to_path_buf();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        current.push(*part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if crate::workspace::is_link_metadata(&meta) || !meta.is_dir() {
+                    bail!("Path is not a regular directory while reading {relative}");
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("Cannot inspect path for {relative}"))
+            }
+        }
+    }
+    if let Some(last) = parts.last() {
+        current.push(*last);
+    }
+    match std::fs::symlink_metadata(&current) {
+        Ok(meta) => {
+            if crate::workspace::is_link_metadata(&meta) || !meta.is_file() {
+                bail!("Path is not a regular file while reading {relative}");
+            }
+            if meta.len() > max_bytes {
+                bail!("File is too large to inspect safely: {relative}");
+            }
+            let bytes = std::fs::read(&current)
+                .with_context(|| format!("Cannot read snapshot file {relative}"))?;
+            if bytes.len() as u64 > max_bytes {
+                bail!("File is too large to inspect safely: {relative}");
+            }
+            Ok(Some(bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("Cannot inspect snapshot file {relative}"))
+        }
+    }
+}
+
+fn read_index_snapshot_file(
+    root: &Path,
+    relative: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (project_root, _) = git_ops::discover_repository(root, deadline)?;
+    let output = git_ops::ls_files_stage_path(&project_root, relative, deadline)?;
+    let mut records = output
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty());
+    let Some(record) = records.next() else {
+        return Ok(None);
+    };
+    if records.next().is_some() {
+        bail!("Ambiguous staged entry for {relative}");
+    }
+    let tab = record
+        .iter()
+        .position(|byte| *byte == b'\t')
+        .ok_or_else(|| anyhow!("Unexpected git ls-files entry for {relative}"))?;
+    let meta =
+        std::str::from_utf8(&record[..tab]).context("Non-UTF-8 metadata in git ls-files entry")?;
+    let mut fields = meta.split_whitespace();
+    let mode = fields.next().unwrap_or("");
+    let oid = fields.next().unwrap_or("").to_ascii_lowercase();
+    let stage = fields.next().unwrap_or("");
+    if stage != "0" {
+        bail!("Unmerged staged entry for {relative}");
+    }
+    if mode != "100644" && mode != "100755" {
+        bail!("Staged entry is not a regular file: {relative}");
+    }
+    let valid_oid =
+        (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !valid_oid {
+        bail!("Unsupported staged object id for {relative}");
+    }
+    let record_path =
+        std::str::from_utf8(&record[tab + 1..]).context("Non-UTF-8 path in staged entry")?;
+    let normalized = scan::validate_git_path(record_path).map_err(|reason| anyhow!("{reason}"))?;
+    if normalized != relative {
+        bail!("Unexpected staged path while reading {relative}");
+    }
+    let sizes = git_ops::blob_sizes(&project_root, std::slice::from_ref(&oid), &[], deadline)?;
+    let size = sizes
+        .first()
+        .copied()
+        .flatten()
+        .ok_or_else(|| anyhow!("Missing staged object for {relative}"))?;
+    if size > max_bytes {
+        bail!("File is too large to inspect safely: {relative}");
+    }
+    let bytes = git_ops::read_blob_with(&project_root, &oid, size as usize, &[], deadline)?;
+    if bytes.len() as u64 != size {
+        bail!("Staged file changed while reading {relative}");
+    }
+    Ok(Some(bytes))
 }
 
 /// Inspect both sources once and capture the preview response data plus the
