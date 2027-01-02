@@ -5,7 +5,9 @@
 //! confirmed request runs once through its project lane on an independent
 //! temporary copy and persists only privacy-minimal report metadata.
 
+mod commit_match;
 mod execution;
+mod preview_diff;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -25,7 +27,9 @@ use super::local_reports::{self, ReportView, StoredReport};
 use super::{resolve_project, ApiError, DesktopState};
 use crate::delivery::local_check::{self, LocalResult, Selection};
 use crate::delivery::targets;
-use crate::workspace::local_snapshot::{self, SnapshotInfo};
+use crate::workspace::local_snapshot::{
+    self, PreviewDiffCache, SnapshotInfo, SnapshotSource, SourceComparison,
+};
 
 /// Shared timeout for preparing one independent copy and running the checks.
 pub(super) const LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -35,11 +39,15 @@ const MAX_PREVIEW_ID_CHARS: usize = 128;
 const MAX_IDEMPOTENCY_KEY_CHARS: usize = 200;
 const MAX_SUGGESTED_TARGETS: usize = 8;
 const MAX_TEST_FILE_BYTES: u64 = 512 * 1024;
+/// Maximum stored staged path summaries used for commit diff reporting.
+const MAX_VERIFIED_CHANGES: usize = 4096;
 
 #[derive(Clone)]
 struct PreviewToken {
     project_id: String,
+    source: SnapshotSource,
     snapshot: SnapshotInfo,
+    diff_cache: PreviewDiffCache,
     created_at_ms: u64,
 }
 
@@ -221,10 +229,20 @@ fn idempotency_key(project_id: &str, key_hash: &str) -> String {
     format!("{project_id}:{key_hash}")
 }
 
-fn request_hash(project_id: &str, preview_id: &str, selection: &Selection) -> String {
+fn request_hash(
+    project_id: &str,
+    preview_id: &str,
+    source: SnapshotSource,
+    selection: &Selection,
+) -> String {
     let mut data = Vec::new();
     append_field(&mut data, project_id.as_bytes());
     append_field(&mut data, preview_id.as_bytes());
+    let source = match source {
+        SnapshotSource::Worktree => "worktree",
+        SnapshotSource::Index => "index",
+    };
+    append_field(&mut data, source.as_bytes());
     let selection = serde_json::to_vec(selection).unwrap_or_default();
     append_field(&mut data, &selection);
     crate::workspace::sha256_hex(&data)
@@ -250,6 +268,35 @@ fn prune_previews(inner: &mut Inner) {
         for (id, _) in entries.into_iter().take(remove) {
             inner.previews.remove(&id);
         }
+    }
+}
+
+/// Resolve the pinned diff cache for a live preview token.
+pub(super) fn preview_diff_cache_for(
+    local: &LocalChecks,
+    project_id: &str,
+    preview_id: &str,
+) -> Result<PreviewDiffCache, ApiError> {
+    validate_preview_id(preview_id)?;
+    let mut inner = local.lock();
+    match inner.previews.get(preview_id).cloned() {
+        Some(token) => {
+            if local_reports::now_ms().saturating_sub(token.created_at_ms) > PREVIEW_TTL_MS {
+                inner.previews.remove(preview_id);
+                return Err(ApiError::conflict(
+                    "Preview expired. Preview again before viewing differences.",
+                ));
+            }
+            if token.project_id != project_id {
+                return Err(ApiError::conflict(
+                    "Preview does not belong to this project.",
+                ));
+            }
+            Ok(token.diff_cache)
+        }
+        None => Err(ApiError::conflict(
+            "Preview is missing or expired. Preview again before viewing differences.",
+        )),
     }
 }
 
@@ -501,10 +548,22 @@ fn extract_test_name(source: &str) -> Option<String> {
     None
 }
 
+/// Read the candidate test file from the selected snapshot source only: the
+/// staged blob for an index preview, or the bounded on-disk file for worktree.
+fn read_candidate_source(project: &Path, path: &str, source: SnapshotSource) -> Option<String> {
+    match source {
+        SnapshotSource::Worktree => read_bounded_utf8(&project.join(path)),
+        SnapshotSource::Index => local_snapshot::read_index_text(project, path)
+            .ok()
+            .filter(|text| text.len() as u64 <= MAX_TEST_FILE_BYTES),
+    }
+}
+
 fn suggest_case(
     project: &Path,
     snapshot: &SnapshotInfo,
     suggested_targets: &[String],
+    source: SnapshotSource,
 ) -> Option<SuggestedCase> {
     let changed: HashSet<&str> = snapshot.changed.iter().map(String::as_str).collect();
     let mut candidates: Vec<&String> = suggested_targets
@@ -522,10 +581,10 @@ fn suggest_case(
         if !safe_relative_path(path) {
             continue;
         }
-        let Some(source) = read_bounded_utf8(&project.join(path)) else {
+        let Some(source_text) = read_candidate_source(project, path, source) else {
             continue;
         };
-        if let Some(name) = extract_test_name(&source) {
+        if let Some(name) = extract_test_name(&source_text) {
             return Some(SuggestedCase {
                 path: path.to_string(),
                 name,
@@ -546,6 +605,8 @@ struct PreviewResponse {
     #[serde(flatten)]
     snapshot: SnapshotInfo,
     preview_id: String,
+    source: SnapshotSource,
+    comparison: SourceComparison,
     free_bytes: Option<u64>,
     suggested_targets: Vec<String>,
     suggested_case: Option<SuggestedCase>,
@@ -555,12 +616,16 @@ struct PreviewResponse {
 struct PreviewBody {
     #[serde(default)]
     project: Option<PathBuf>,
+    #[serde(default)]
+    source: SnapshotSource,
 }
 
 #[derive(Debug, Deserialize)]
 struct SubmitBody {
     #[serde(default)]
     project: Option<PathBuf>,
+    #[serde(default)]
+    source: SnapshotSource,
     preview_id: String,
     idempotency_key: String,
     selection: Selection,
@@ -593,6 +658,10 @@ struct FreshnessResponse {
 pub(super) fn routes() -> Router<DesktopState> {
     Router::new()
         .route("/api/local-checks/preview", post(preview))
+        .route(
+            "/api/local-checks/preview-diff",
+            post(preview_diff::preview_diff),
+        )
         .route("/api/local-checks", get(list_reports).post(submit))
         .route(
             "/api/local-checks/{id}",
@@ -600,6 +669,10 @@ pub(super) fn routes() -> Router<DesktopState> {
         )
         .route("/api/local-checks/{id}/cancel", post(cancel))
         .route("/api/local-checks/{id}/freshness", post(freshness))
+        .route(
+            "/api/local-checks/{id}/match-commit",
+            post(commit_match::match_commit),
+        )
         .layer(middleware::from_fn(guard))
 }
 
@@ -673,23 +746,41 @@ async fn preview(
     Json(body): Json<PreviewBody>,
 ) -> Result<Json<PreviewResponse>, ApiError> {
     let project = resolve_project(&state, body.project.as_deref())?;
+    let source = body.source;
     let project_for_work = project.clone();
     let work = tokio::task::spawn_blocking(move || {
-        let snapshot = local_snapshot::inspect(&project_for_work)?;
+        let inspection = local_snapshot::inspect_preview(&project_for_work, source)?;
+        let snapshot = inspection.snapshot;
+        let comparison = inspection.comparison;
+        let cache = inspection.cache;
         let (suggested_targets, suggested_case) = if snapshot.blocked.is_empty() {
             let suggested_targets = suggest_targets(&snapshot);
-            let suggested_case = suggest_case(&project_for_work, &snapshot, &suggested_targets);
+            let suggested_case =
+                suggest_case(&project_for_work, &snapshot, &suggested_targets, source);
             (suggested_targets, suggested_case)
         } else {
             (Vec::new(), None)
         };
         let free_bytes = targets::free_bytes(&std::env::temp_dir());
-        Ok::<_, anyhow::Error>((snapshot, suggested_targets, suggested_case, free_bytes))
+        Ok::<_, anyhow::Error>((
+            snapshot,
+            comparison,
+            cache,
+            suggested_targets,
+            suggested_case,
+            free_bytes,
+        ))
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?;
-    let (snapshot, suggested_targets, suggested_case, free_bytes) =
+    let (snapshot, mut comparison, mut cache, suggested_targets, suggested_case, free_bytes) =
         work.map_err(|error| inspect_api_error(&project, &error))?;
+    if let Some(reason) = comparison.unavailable.as_deref() {
+        let temp = std::env::temp_dir();
+        let sanitized = sanitize_message(reason, &[project.as_path(), temp.as_path()], 400);
+        comparison.unavailable = Some(sanitized);
+        cache.comparison = comparison.clone();
+    }
     let local = state.sessions.local_checks.clone();
     let project_id = project_identity(&project);
     let preview_id = uuid::Uuid::new_v4().to_string();
@@ -700,7 +791,9 @@ async fn preview(
             preview_id.clone(),
             PreviewToken {
                 project_id,
+                source,
                 snapshot: snapshot.clone(),
+                diff_cache: cache,
                 created_at_ms: local_reports::now_ms(),
             },
         );
@@ -708,6 +801,8 @@ async fn preview(
     Ok(Json(PreviewResponse {
         snapshot,
         preview_id,
+        source,
+        comparison,
         free_bytes,
         suggested_targets,
         suggested_case,
@@ -720,8 +815,9 @@ async fn submit(
 ) -> Result<Json<SubmitResponse>, ApiError> {
     let project = resolve_project(&state, body.project.as_deref())?;
     let project_id = project_identity(&project);
+    let source = body.source;
     let key_hash = crate::workspace::sha256_hex(body.idempotency_key.as_bytes());
-    let request_hash = request_hash(&project_id, &body.preview_id, &body.selection);
+    let request_hash = request_hash(&project_id, &body.preview_id, source, &body.selection);
     let idem_key = idempotency_key(&project_id, &key_hash);
     let local = state.sessions.local_checks.clone();
 
@@ -773,13 +869,19 @@ async fn submit(
             "Preview does not belong to this project.",
         ));
     }
+    if token.source != source {
+        return Err(ApiError::conflict(
+            "Preview was created for a different source. Preview again before starting.",
+        ));
+    }
 
     let project_for_inspect = project.clone();
-    let current =
-        tokio::task::spawn_blocking(move || local_snapshot::inspect(&project_for_inspect))
-            .await
-            .map_err(|error| ApiError::internal(error.to_string()))?
-            .map_err(|error| inspect_api_error(&project, &error))?;
+    let (current, verified_changes, content_hash) = tokio::task::spawn_blocking(move || {
+        local_snapshot::inspect_report_inputs(&project_for_inspect, source)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| inspect_api_error(&project, &error))?;
     if !same_snapshot(&current, &token.snapshot) {
         local.lock().previews.remove(&body.preview_id);
         return Err(ApiError::conflict(
@@ -809,13 +911,36 @@ async fn submit(
 
     let run_id = uuid::Uuid::new_v4().to_string();
     let now = local_reports::now_ms();
+    let selection_digest =
+        crate::workspace::sha256_hex(&serde_json::to_vec(&body.selection).unwrap_or_default());
+    // Only an index snapshot is built from a complete tree manifest, so only
+    // it can later be compared with a commit tree.
+    let verified_tree = match source {
+        SnapshotSource::Index => Some(current.fingerprint.clone()),
+        SnapshotSource::Worktree => None,
+    };
+    // Path-level change summaries are bounded so a report stays small; above
+    // the limit the commit check still compares tree digests but cannot list
+    // individual differing paths.
+    let verified_changes = match source {
+        SnapshotSource::Index => {
+            verified_changes.filter(|changes| changes.len() <= MAX_VERIFIED_CHANGES)
+        }
+        SnapshotSource::Worktree => None,
+    };
     let report = StoredReport {
-        version: 1,
+        version: local_reports::REPORT_VERSION,
         run_id: run_id.clone(),
         project_id: project_id.clone(),
         status: "queued".into(),
         head: current.head.clone(),
         fingerprint: current.fingerprint.clone(),
+        source,
+        verified_tree,
+        verified_changes,
+        last_commit_match: None,
+        content_hash,
+        selection_digest,
         suite: body.selection.suite,
         targets: body.selection.targets.clone(),
         result: None,
@@ -853,7 +978,10 @@ async fn submit(
                 "Preview was already used or expired. Preview again before starting.",
             ));
         };
-        if stored.project_id != project_id || !same_snapshot(&current, &stored.snapshot) {
+        if stored.project_id != project_id
+            || stored.source != source
+            || !same_snapshot(&current, &stored.snapshot)
+        {
             inner.previews.remove(&body.preview_id);
             return Err(ApiError::conflict(
                 "Preview is no longer valid. Preview again before starting.",
@@ -882,7 +1010,7 @@ async fn submit(
     let snapshot = current;
     tokio::spawn(async move {
         execution::run(
-            local, run_id, project, snapshot, selection, cancel_rx, done_tx,
+            local, run_id, project, snapshot, source, selection, cancel_rx, done_tx,
         )
         .await;
     });
@@ -1017,17 +1145,25 @@ async fn freshness(
         report.clone()
     };
     let project_for_inspect = project.clone();
-    let inspected =
-        tokio::task::spawn_blocking(move || local_snapshot::inspect(&project_for_inspect))
-            .await
-            .map_err(|error| ApiError::internal(error.to_string()))?;
+    let source = report.source;
+    let inspected = tokio::task::spawn_blocking(move || {
+        local_snapshot::inspect_with_identity(&project_for_inspect, source)
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?;
     let fresh = match inspected {
-        Ok(snapshot) => {
-            let full_identity_matches = report.snapshot_hash.is_empty()
-                || snapshot_identity_hash(&snapshot) == report.snapshot_hash;
-            snapshot.head == report.head
-                && snapshot.fingerprint == report.fingerprint
-                && full_identity_matches
+        Ok((snapshot, identity)) => {
+            if report.content_hash.is_empty() {
+                // Legacy report without a content identity keeps the strict
+                // snapshot check that included staging bookkeeping.
+                let full_identity_matches = report.snapshot_hash.is_empty()
+                    || snapshot_identity_hash(&snapshot) == report.snapshot_hash;
+                snapshot.head == report.head
+                    && snapshot.fingerprint == report.fingerprint
+                    && full_identity_matches
+            } else {
+                snapshot.head == report.head && identity == report.content_hash
+            }
         }
         Err(error) => {
             eprintln!("navo: cannot refresh local check freshness: {error:#}");
@@ -1066,6 +1202,24 @@ mod tests {
             );
         }
         check_request(&method, &map)
+    }
+
+    #[test]
+    fn request_bodies_default_to_worktree_source_and_accept_index() {
+        let default_preview: PreviewBody = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_preview.source, SnapshotSource::Worktree);
+        let index_preview: PreviewBody = serde_json::from_str(r#"{"source":"index"}"#).unwrap();
+        assert_eq!(index_preview.source, SnapshotSource::Index);
+        let submit: SubmitBody = serde_json::from_str(
+            r#"{"preview_id":"p","idempotency_key":"k","selection":{"suite":"cargo","targets":["pkg:test"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(submit.source, SnapshotSource::Worktree);
+        let index_submit: SubmitBody = serde_json::from_str(
+            r#"{"source":"index","preview_id":"p","idempotency_key":"k","selection":{"suite":"cargo","targets":["pkg:test"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(index_submit.source, SnapshotSource::Index);
     }
 
     #[test]
@@ -1119,9 +1273,25 @@ mod tests {
         .unwrap();
         let snap = snapshot();
         let suggested = suggest_targets(&snap);
-        let case = suggest_case(dir.path(), &snap, &suggested).unwrap();
+        let case = suggest_case(dir.path(), &snap, &suggested, SnapshotSource::Worktree).unwrap();
         assert_eq!(case.path, "shipping.extra.test.cjs");
         assert_eq!(case.name, "orders at 100 ship free");
+    }
+
+    #[test]
+    fn index_suggestions_never_read_worktree_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        // The worktree file differs from what an index snapshot would read.
+        std::fs::write(
+            dir.path().join("shipping.extra.test.cjs"),
+            "test('worktree only name', () => {});\n",
+        )
+        .unwrap();
+        let snap = snapshot();
+        let suggested = suggest_targets(&snap);
+        // No Git project backs this directory, so index reads fail closed and
+        // no suggestion is derived from the on-disk worktree content.
+        assert!(suggest_case(dir.path(), &snap, &suggested, SnapshotSource::Index,).is_none());
     }
 
     #[test]
@@ -1212,12 +1382,29 @@ mod tests {
             regression: None,
             sample: None,
         };
-        let base = request_hash("project", "preview-a", &selection);
-        assert_eq!(base, request_hash("project", "preview-a", &selection));
-        assert_ne!(base, request_hash("project", "preview-b", &selection));
-        assert_ne!(base, request_hash("other", "preview-a", &selection));
+        let base = request_hash("project", "preview-a", SnapshotSource::Worktree, &selection);
+        assert_eq!(
+            base,
+            request_hash("project", "preview-a", SnapshotSource::Worktree, &selection)
+        );
+        assert_ne!(
+            base,
+            request_hash("project", "preview-b", SnapshotSource::Worktree, &selection)
+        );
+        assert_ne!(
+            base,
+            request_hash("other", "preview-a", SnapshotSource::Worktree, &selection)
+        );
+        // Idempotency keys are bound to the snapshot source.
+        assert_ne!(
+            base,
+            request_hash("project", "preview-a", SnapshotSource::Index, &selection)
+        );
         let mut changed = selection;
         changed.targets.push("other.test.cjs".into());
-        assert_ne!(base, request_hash("project", "preview-a", &changed));
+        assert_ne!(
+            base,
+            request_hash("project", "preview-a", SnapshotSource::Worktree, &changed)
+        );
     }
 }

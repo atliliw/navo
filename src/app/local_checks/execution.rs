@@ -18,7 +18,7 @@ use crate::app::local_reports::{self, Lease};
 use crate::delivery::local_check::{self, LocalResult, Selection};
 use crate::delivery::scratch::{self, Scratch};
 use crate::delivery::targets;
-use crate::workspace::local_snapshot::{self, SnapshotInfo};
+use crate::workspace::local_snapshot::{self, SnapshotInfo, SnapshotSource};
 
 const MAX_PEAK_ENTRIES: usize = 50_000;
 const MAX_PEAK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -58,11 +58,13 @@ fn check_disk(snapshot: &SnapshotInfo) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     local: Arc<LocalChecks>,
     run_id: String,
     project: PathBuf,
     snapshot: SnapshotInfo,
+    source: SnapshotSource,
     selection: Selection,
     mut cancel_rx: watch::Receiver<bool>,
     _done_tx: watch::Sender<bool>,
@@ -186,6 +188,7 @@ pub(super) async fn run(
         &run_id,
         &project,
         &snapshot,
+        source,
         &selection,
         &scratch_root,
         deadline,
@@ -280,11 +283,13 @@ pub(super) async fn run(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_and_run(
     local: &LocalChecks,
     run_id: &str,
     project: &Path,
     snapshot: &SnapshotInfo,
+    source: SnapshotSource,
     selection: &Selection,
     scratch_root: &Path,
     deadline: tokio::time::Instant,
@@ -298,10 +303,11 @@ async fn prepare_and_run(
     let snapshot_for_materialize = snapshot.clone();
     let dest_for_materialize = dest.clone();
     let mut handle = tokio::task::spawn_blocking(move || {
-        local_snapshot::materialize(
+        local_snapshot::materialize_for(
             &project_for_materialize,
             &snapshot_for_materialize,
             &dest_for_materialize,
+            source,
         )
     });
     let mut cancelled_during = false;

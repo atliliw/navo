@@ -31,7 +31,11 @@ class FakeClassList {
     this.node = node;
   }
   current() {
-    return new Set(String(this.node.className || '').split(/\s+/).filter(Boolean));
+    return new Set(
+      String(this.node.className || '')
+        .split(/\s+/)
+        .filter(Boolean),
+    );
   }
   add(name) {
     this.node.className = [...new Set([...this.current(), name])].join(' ');
@@ -282,7 +286,7 @@ function createHarness(handler, options = {}) {
       },
     },
     crypto: {
-      randomUUID: () => 'key-' + (++uuid),
+      randomUUID: () => 'key-' + ++uuid,
     },
     warn: (message) => warnings.push(String(message)),
     confirm: (message) => {
@@ -306,6 +310,11 @@ function createHarness(handler, options = {}) {
   });
   const loadedModel = sandbox.module.exports;
   sandbox.module = { exports: {} };
+  vm.runInContext(readText('web', 'local-checks-scope.js'), sandbox, {
+    filename: 'web/local-checks-scope.js',
+  });
+  const loadedScope = sandbox.module.exports;
+  sandbox.module = { exports: {} };
   vm.runInContext(readText('web', 'local-checks.js'), sandbox, {
     filename: 'web/local-checks.js',
   });
@@ -315,6 +324,7 @@ function createHarness(handler, options = {}) {
     doc,
     manager,
     model: loadedModel,
+    scope: loadedScope,
     ui,
     requests,
     warnings,
@@ -384,14 +394,26 @@ test('JSON sample parsing is data-only and bounded', () => {
     100,
     { a: 1 },
   ]);
-  assert.equal(model.parseJsonInput('{"a":1}', { mustArray: true }).errorKey, 'Arguments must be a JSON array.');
+  assert.equal(
+    model.parseJsonInput('{"a":1}', { mustArray: true }).errorKey,
+    'Arguments must be a JSON array.',
+  );
   assert.equal(model.parseJsonInput('fee(100)', { mustArray: true }).errorKey, 'Enter valid JSON.');
-  assert.equal(model.parseJsonInput('', { mustArray: true }).errorKey, 'Enter a JSON array of arguments.');
-  assert.equal(model.parseJsonInput('', { mustArray: false }).errorKey, 'Enter an expected JSON value.');
+  assert.equal(
+    model.parseJsonInput('', { mustArray: true }).errorKey,
+    'Enter a JSON array of arguments.',
+  );
+  assert.equal(
+    model.parseJsonInput('', { mustArray: false }).errorKey,
+    'Enter an expected JSON value.',
+  );
   assert.equal(model.parseJsonInput('0', { mustArray: false }).ok, true);
   assert.equal(model.parseJsonInput('null', { mustArray: false }).ok, true);
   assert.equal(model.parseJsonInput('undefined', { mustArray: false }).ok, false);
-  assert.equal(model.parseJsonInput('['.repeat(20) + ']'.repeat(20), { mustArray: true }).ok, false);
+  assert.equal(
+    model.parseJsonInput('['.repeat(20) + ']'.repeat(20), { mustArray: true }).ok,
+    false,
+  );
   assert.equal(
     model.parseJsonInput('"' + 'a'.repeat(model.MAX_JSON_CHARS + 1) + '"', { mustArray: false })
       .errorKey,
@@ -459,7 +481,14 @@ test('selection builder enforces scoped Node/Cargo shapes and XOR sources', () =
   );
 
   const badSample = model.buildSelection(
-    { suite: 'node', mode: 'sample', module: 'other.cjs', exportName: 'fee', argsText: '[1', expectedText: '' },
+    {
+      suite: 'node',
+      mode: 'sample',
+      module: 'other.cjs',
+      exportName: 'fee',
+      argsText: '[1',
+      expectedText: '',
+    },
     preview,
   );
   assert.equal(badSample.valid, false);
@@ -468,7 +497,13 @@ test('selection builder enforces scoped Node/Cargo shapes and XOR sources', () =
   assert.equal(badSample.errors.expected, 'Enter an expected JSON value.');
 
   const badRegression = model.buildSelection(
-    { suite: 'node', mode: 'regression', casePath: 'tests/missing.test.js', caseName: 'x', guards: ['../evil'] },
+    {
+      suite: 'node',
+      mode: 'regression',
+      casePath: 'tests/missing.test.js',
+      caseName: 'x',
+      guards: ['../evil'],
+    },
     preview,
   );
   assert.equal(badRegression.valid, false);
@@ -508,7 +543,12 @@ test('defaults follow suggestions and never restore sample arguments', () => {
   assert.deepEqual(form.guards, ['tests/old.test.js']);
 
   const sampleDefaults = model.defaultForm(
-    previewFixture({ tests: [], modules: ['shipping.cjs'], suggested_targets: [], suggested_case: null }),
+    previewFixture({
+      tests: [],
+      modules: ['shipping.cjs'],
+      suggested_targets: [],
+      suggested_case: null,
+    }),
     {
       suite: 'node',
       mode: 'sample',
@@ -528,13 +568,16 @@ test('defaults follow suggestions and never restore sample arguments', () => {
 
 test('preview start blockers explain no commit, staged-only and blocked cases', () => {
   assert.match(model.startBlockReason(previewFixture({ preview_id: '' })), /Preview/);
-  assert.match(
-    model.startBlockReason(previewFixture({ head: '' })),
-    /No commit found/,
-  );
+  assert.match(model.startBlockReason(previewFixture({ head: '' })), /No commit found/);
   assert.match(
     model.startBlockReason(
-      previewFixture({ changed: [], staged: ['src/a.js'], unstaged: [], untracked: [], partial: [] }),
+      previewFixture({
+        changed: [],
+        staged: ['src/a.js'],
+        unstaged: [],
+        untracked: [],
+        partial: [],
+      }),
     ),
     /Only the staged area has changes/,
   );
@@ -590,7 +633,11 @@ test('result outcomes never upgrade mismatched or protected-failed evidence', ()
     'not_reproduced',
   );
   assert.equal(
-    model.effectiveOutcome({ outcome: 'still_failing', before: 'assertion_failed', after: 'assertion_failed' }),
+    model.effectiveOutcome({
+      outcome: 'still_failing',
+      before: 'assertion_failed',
+      after: 'assertion_failed',
+    }),
     'still_failing',
   );
   assert.equal(
@@ -598,7 +645,12 @@ test('result outcomes never upgrade mismatched or protected-failed evidence', ()
     'regressed',
   );
   assert.equal(
-    model.effectiveOutcome({ outcome: 'target_passed', before: 'not_run', after: 'passed', protected_passed: false }),
+    model.effectiveOutcome({
+      outcome: 'target_passed',
+      before: 'not_run',
+      after: 'passed',
+      protected_passed: false,
+    }),
     'protected_failed',
   );
   assert.equal(
@@ -662,7 +714,12 @@ test('Markdown summary stays minimal and omits sample data and absolute paths', 
         detail: '',
       },
     }),
-    { mode: 'targeted', suite: 'cargo', cargoTarget: 'shipping:boundary', targets: ['shipping:boundary'] },
+    {
+      mode: 'targeted',
+      suite: 'cargo',
+      cargoTarget: 'shipping:boundary',
+      targets: ['shipping:boundary'],
+    },
   );
   assert.match(cargoMarkdown, /Runner: Cargo/);
   assert.match(cargoMarkdown, /Cargo target: shipping:boundary/);
@@ -676,7 +733,8 @@ test('preview shows staging warnings and suggestions, then runs only the confirm
   const harness = createHarness(async (apiPath, body, verb) => {
     if (apiPath.startsWith('local-checks?project=')) return [];
     if (apiPath === 'local-checks/preview' && verb === 'POST') return previewFixture();
-    if (apiPath === 'local-checks' && verb === 'POST') return { run_id: 'run-1', status: 'running' };
+    if (apiPath === 'local-checks' && verb === 'POST')
+      return { run_id: 'run-1', status: 'running' };
     if (apiPath === 'local-checks/run-1' && verb === 'GET') return completedReport();
     if (apiPath === 'local-checks/run-1/freshness' && verb === 'POST') return freshness;
     return {};
@@ -694,10 +752,9 @@ test('preview shows staging warnings and suggestions, then runs only the confirm
   press(previewButton);
   await flush();
   assert.equal(requests.filter((item) => item.path === 'local-checks/preview').length, 1);
-  assert.deepEqual(
-    requests.find((item) => item.path === 'local-checks/preview').body,
-    { project: 'C:/project' },
-  );
+  assert.deepEqual(requests.find((item) => item.path === 'local-checks/preview').body, {
+    project: 'C:/project',
+  });
   const previewText = textOf(manager);
   assert.match(previewText, /Compares the final contents on disk with HEAD/);
   assert.match(previewText, /not the same as committing only the staged area/);
@@ -721,9 +778,7 @@ test('preview shows staging warnings and suggestions, then runs only the confirm
   press(start);
   press(start);
   await flush();
-  const starts = requests.filter(
-    (item) => item.path === 'local-checks' && item.method === 'POST',
-  );
+  const starts = requests.filter((item) => item.path === 'local-checks' && item.method === 'POST');
   assert.equal(starts.length, 1);
   assert.equal(starts[0].body.project, 'C:/project');
   assert.equal(starts[0].body.preview_id, 'preview-1');
@@ -794,7 +849,11 @@ test('partial staging warning is prominent and switching projects drops authoriz
           resolvePreview = () => resolve(previewFixture({ partial: ['tests/fee.test.js'] }));
         });
       }
-      return previewFixture({ preview_id: 'preview-other', suggested_case: null, suggested_targets: [] });
+      return previewFixture({
+        preview_id: 'preview-other',
+        suggested_case: null,
+        suggested_targets: [],
+      });
     }
     return {};
   });
@@ -853,7 +912,10 @@ test('staged-only, blocked and no-commit previews explain why they cannot run', 
   await flush();
   press(byClass(manager, 'localChecksPreviewAction'));
   await flush();
-  assert.match(textOf(byClass(manager, 'localChecksBlockNote')), /Only the staged area has changes/);
+  assert.match(
+    textOf(byClass(manager, 'localChecksBlockNote')),
+    /Only the staged area has changes/,
+  );
   assert.equal(byClass(manager, 'localChecksForm'), null);
   assert.equal(byClass(manager, 'localChecksStart'), null);
 
@@ -1015,7 +1077,8 @@ test('active runs poll, cancel and never turn into a green result', async () => 
   const harness = createHarness(async (apiPath, body, verb) => {
     if (apiPath.startsWith('local-checks?project=')) return [];
     if (apiPath === 'local-checks/preview' && verb === 'POST') return previewFixture();
-    if (apiPath === 'local-checks' && verb === 'POST') return { run_id: 'run-live', status: 'queued' };
+    if (apiPath === 'local-checks' && verb === 'POST')
+      return { run_id: 'run-live', status: 'queued' };
     if (apiPath === 'local-checks/run-live' && verb === 'GET') {
       if (cancelled)
         return completedReport({
@@ -1066,7 +1129,10 @@ test('active runs poll, cancel and never turn into a green result', async () => 
   assert.equal(cancelledCard.dataset.outcome, undefined);
   assert.match(textOf(cancelledCard), /This run was cancelled/);
   assert.equal(byClass(cancelledCard, 'localChecksCopy'), null);
-  assert.equal(requests.some((item) => item.path === 'local-checks/run-live/cancel'), true);
+  assert.equal(
+    requests.some((item) => item.path === 'local-checks/run-live/cancel'),
+    true,
+  );
 });
 
 test('history opens stale reports and clear history deletes each saved report', async () => {
@@ -1131,12 +1197,8 @@ test('local checks are bundled, English-only, safe and translated', () => {
   assert.ok(assets.includes('web/local-checks-model.js'));
   assert.ok(assets.includes('web/local-checks.js'));
   assert.ok(assets.includes('web/local-checks.css'));
-  assert.ok(
-    assets.indexOf('web/delivery.js') < assets.indexOf('web/local-checks-model.js'),
-  );
-  assert.ok(
-    assets.indexOf('web/local-checks-model.js') < assets.indexOf('web/local-checks.js'),
-  );
+  assert.ok(assets.indexOf('web/delivery.js') < assets.indexOf('web/local-checks-model.js'));
+  assert.ok(assets.indexOf('web/local-checks-model.js') < assets.indexOf('web/local-checks.js'));
   const delivery = readText('web', 'delivery.js');
   assert.ok(delivery.includes('LocalChecks.mount'));
   assert.ok(delivery.includes('function deliveryPage'));
@@ -1148,7 +1210,9 @@ test('local checks are bundled, English-only, safe and translated', () => {
   for (const match of uiSource.matchAll(/\b(?:t|format)\(\s*'((?:[^'\\]|\\.)*)'\s*[,)]/g))
     keys.add(match[1]);
   for (const source of [uiSource, modelSource]) {
-    for (const match of source.matchAll(/\b(?:translate|formatKey)\(\s*'((?:[^'\\]|\\.)*)'\s*[,)]/g))
+    for (const match of source.matchAll(
+      /\b(?:translate|formatKey)\(\s*'((?:[^'\\]|\\.)*)'\s*[,)]/g,
+    ))
       keys.add(match[1]);
   }
   for (const key of keys) assert.equal(typeof zhCN[key], 'string', key);

@@ -29,6 +29,45 @@
   const MAX_TEST_NAME = 300;
   const MAX_GUARDS = 64;
   const MAX_SAMPLE_MODULES = 512;
+  const SOURCES = ['worktree', 'index'];
+  const MATCH_STATUSES = [
+    'unchanged_head',
+    'matched',
+    'tree_changed',
+    'base_changed',
+    'unsupported',
+  ];
+  const MATCH_META = {
+    unchanged_head: {
+      titleKey: 'No new commit yet',
+      detailKey: 'HEAD is still the baseline. Commit the staged changes first.',
+      tone: 'warn',
+    },
+    matched: {
+      titleKey: 'Commit matches the verified staged version',
+      detailKey:
+        'The latest commit has the same full file tree and parent as the verified staged version.',
+      tone: 'pass',
+    },
+    tree_changed: {
+      titleKey: 'Commit contains different content',
+      detailKey:
+        'The commit tree differs from the verified staged version. Do not cite this verification for that commit.',
+      tone: 'fail',
+    },
+    base_changed: {
+      titleKey: 'Content matches, different base',
+      detailKey:
+        'The file tree matches, but the commit parent is not the original baseline. Fix proof is not inherited.',
+      tone: 'warn',
+    },
+    unsupported: {
+      titleKey: 'Cannot check this commit directly',
+      detailKey:
+        'Merges, rewritten history, missing baseline or unsupported tree formats cannot be matched.',
+      tone: 'warn',
+    },
+  };
 
   const STATUS_KEYS = {
     queued: 'Queued',
@@ -50,9 +89,9 @@
     fixed: {
       titleKey: 'Reproduced and fixed',
       tone: 'pass',
-      detailKey:
-        'The case failed on HEAD and passes with your local changes.',
-      nextKey: 'Review the result and copy the summary after confirming the snapshot still matches.',
+      detailKey: 'The case failed on HEAD and passes with your local changes.',
+      nextKey:
+        'Review the result and copy the summary after confirming the snapshot still matches.',
     },
     sample_only: {
       titleKey: 'Sample changed from failing to passing',
@@ -64,8 +103,7 @@
     not_reproduced: {
       titleKey: 'Not reproduced',
       tone: 'warn',
-      detailKey:
-        'The case also passed on HEAD. Check the selected input, test name or assertion.',
+      detailKey: 'The case also passed on HEAD. Check the selected input, test name or assertion.',
       nextKey: 'Adjust the test or sample, then verify again.',
     },
     still_failing: {
@@ -177,6 +215,165 @@
 
   // --- Snapshot and API normalization -------------------------------------
 
+  function normalizeSource(raw) {
+    const value = clean(raw).toLowerCase();
+    return SOURCES.includes(value) ? value : 'worktree';
+  }
+
+  function cleanOid(raw) {
+    const value = clean(raw).toLowerCase();
+    return /^[a-f0-9]{40,64}$/.test(value) ? value : '';
+  }
+
+  function normalizeComparison(raw) {
+    if (!isObject(raw)) {
+      return {
+        worktree_only: [],
+        index_only: [],
+        different: [],
+        identical: false,
+        unavailable: '',
+        available: false,
+      };
+    }
+    const unavailable = clean(raw.unavailable);
+    const worktreeOnly = stringList(raw.worktree_only).filter(
+      (path) => safeRelativePath(path) === path,
+    );
+    const indexOnly = stringList(raw.index_only).filter((path) => safeRelativePath(path) === path);
+    const different = stringList(raw.different).filter((path) => safeRelativePath(path) === path);
+    const identical =
+      raw.identical === true &&
+      !unavailable &&
+      !worktreeOnly.length &&
+      !indexOnly.length &&
+      !different.length;
+    // An unavailable comparison (for example because Git or a scan failed)
+    // must never render as an empty list of differences.
+    const available = !unavailable;
+    return {
+      worktree_only: available ? worktreeOnly : [],
+      index_only: available ? indexOnly : [],
+      different: available ? different : [],
+      identical: available && identical,
+      unavailable,
+      available,
+    };
+  }
+
+  const DIFF_KINDS = ['context', 'add', 'remove'];
+  const DIFF_SIDES = ['head', 'worktree', 'index'];
+  const MAX_DIFF_LINES = 200;
+
+  function normalizePreviewDiff(raw) {
+    if (!isObject(raw)) return null;
+    const path = clean(raw.path);
+    if (!path || safeRelativePath(path) !== path) return null;
+    const category = ['worktree_only', 'index_only', 'different'].includes(
+      clean(raw.category).toLowerCase(),
+    )
+      ? clean(raw.category).toLowerCase()
+      : '';
+    const left = DIFF_SIDES.includes(clean(raw.left).toLowerCase())
+      ? clean(raw.left).toLowerCase()
+      : '';
+    const right = DIFF_SIDES.includes(clean(raw.right).toLowerCase())
+      ? clean(raw.right).toLowerCase()
+      : '';
+    const lines = (Array.isArray(raw.lines) ? raw.lines : [])
+      .slice(0, MAX_DIFF_LINES)
+      .filter(isObject)
+      .map((line) => ({
+        kind: DIFF_KINDS.includes(clean(line.kind).toLowerCase())
+          ? clean(line.kind).toLowerCase()
+          : 'context',
+        old_line: nonNegativeInt(line.old_line),
+        new_line: nonNegativeInt(line.new_line),
+        text: text(line.text)
+          .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
+          .slice(0, 1000),
+      }));
+    return {
+      path,
+      category,
+      left,
+      right,
+      lines,
+      truncated: raw.truncated === true,
+      binary: raw.binary === true,
+      unavailable: clean(raw.unavailable).slice(0, 400),
+    };
+  }
+
+  // A counterpart report is comparable only when both runs verified the same
+  // baseline, suite, targets and exact selection (case/sample) digests.
+  function comparableCounterpart(report, list) {
+    if (!report || !report.id || report.status !== 'completed' || !report.result) return null;
+    if (!report.selection_digest) return null;
+    const otherSource = normalizeSource(report.source) === 'index' ? 'worktree' : 'index';
+    const rows = Array.isArray(list) ? list : [];
+    const sameTargets = (left, right) =>
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, index) => item === right[index]);
+    return (
+      rows.find(
+        (row) =>
+          row &&
+          row.id &&
+          row.id !== report.id &&
+          row.status === 'completed' &&
+          row.result &&
+          normalizeSource(row.source) === otherSource &&
+          row.head &&
+          row.head === report.head &&
+          row.selection_digest &&
+          row.selection_digest === report.selection_digest &&
+          row.suite === report.suite &&
+          sameTargets(row.targets, report.targets),
+      ) || null
+    );
+  }
+
+  function normalizeCommitMatch(raw) {
+    if (!isObject(raw)) return null;
+    const statusRaw = clean(raw.status).toLowerCase();
+    const status = MATCH_STATUSES.includes(statusRaw) ? statusRaw : 'unsupported';
+    return {
+      status,
+      commit: clean(raw.commit).slice(0, 128),
+      base: clean(raw.base).slice(0, 128),
+      tree_matches: raw.tree_matches === true,
+      parent_matches: raw.parent_matches === true,
+      changed_paths: stringList(raw.changed_paths)
+        .filter((path) => safeRelativePath(path) === path)
+        .slice(0, 500),
+    };
+  }
+
+  function matchStatusModel(status) {
+    const key = clean(status).toLowerCase();
+    const meta = MATCH_META[key] || MATCH_META.unsupported;
+    return {
+      status: MATCH_STATUSES.includes(key) ? key : 'unsupported',
+      titleKey: meta.titleKey,
+      detailKey: meta.detailKey,
+      tone: meta.tone,
+    };
+  }
+
+  // Only saved staged-area reports with a verified tree can be matched against
+  // the latest commit. Legacy worktree reports never qualify.
+  function commitMatchEligible(report) {
+    if (!isObject(report)) return false;
+    if (clean(report.status).toLowerCase() !== 'completed') return false;
+    if (!isObject(report.result)) return false;
+    if (normalizeSource(report.source) !== 'index') return false;
+    if (report.source_recorded === false) return false;
+    return !!clean(report.verified_tree);
+  }
+
   function normalizeSnapshot(raw) {
     const value = isObject(raw) ? raw : {};
     return {
@@ -210,9 +407,13 @@
     return {
       ...snapshot,
       preview_id: clean(value.preview_id),
-      free_bytes: value.free_bytes === null || value.free_bytes === undefined
-        ? null
-        : nonNegativeInt(value.free_bytes),
+      source: normalizeSource(value.source),
+      source_recorded: SOURCES.includes(clean(value.source).toLowerCase()),
+      comparison: normalizeComparison(value.comparison),
+      free_bytes:
+        value.free_bytes === null || value.free_bytes === undefined
+          ? null
+          : nonNegativeInt(value.free_bytes),
       suggested_targets: suggestedTargets,
       suggested_case: suggestedCase,
     };
@@ -240,11 +441,18 @@
   function normalizeReport(raw) {
     const value = isObject(raw) ? raw : {};
     const id = clean(value.run_id || value.id);
+    const sourceRaw = clean(value.source).toLowerCase();
+    const sourceRecorded = SOURCES.includes(sourceRaw);
     return {
       id,
       status: clean(value.status).toLowerCase() || 'completed',
       head: clean(value.head),
       fingerprint: clean(value.fingerprint),
+      source: sourceRecorded ? sourceRaw : 'worktree',
+      source_recorded: sourceRecorded,
+      verified_tree: cleanOid(value.verified_tree),
+      last_commit_match: normalizeCommitMatch(value.last_commit_match),
+      selection_digest: clean(value.selection_digest).slice(0, 128),
       suite: clean(value.suite).toLowerCase(),
       targets: stringList(value.targets),
       result: normalizeResult(value.result),
@@ -323,11 +531,29 @@
     let nextKey = meta.nextKey;
     if (outcome === 'fixed' && protectedPassed !== true) {
       // No protected target was provided: only the single case is covered.
-      detailKey = 'The case failed on HEAD and passes with your local changes. No protected tests were selected.';
+      detailKey =
+        'The case failed on HEAD and passes with your local changes. No protected tests were selected.';
       nextKey = 'Only this case is verified. Select protected tests to cover existing behavior.';
     }
     if (outcome === 'sample_only') {
       nextKey = 'Only this sample is verified. Add protected tests to check other behavior.';
+    }
+    if (
+      outcome === 'inconclusive' &&
+      /No source file changes relative to HEAD/.test(isObject(result) ? text(result.detail) : '')
+    ) {
+      // A version with only test changes has no source fix to verify; say so
+      // explicitly instead of presenting a generic inconclusive check.
+      const titleKey = 'No source fix to verify';
+      return {
+        outcome,
+        titleKey,
+        tone: meta.tone,
+        detailKey:
+          'This version has no source changes relative to HEAD. No fix was verified, and this result does not judge the code as wrong.',
+        nextKey: 'Stage or save the source fix, then verify the selected version again.',
+        title: translate(titleKey),
+      };
     }
     return {
       outcome,
@@ -519,7 +745,13 @@
           regression: null,
           sample: null,
         },
-        meta: { mode: 'targeted', targets, regression: null, sample: null, cargoTarget: targets[0] || '' },
+        meta: {
+          mode: 'targeted',
+          targets,
+          regression: null,
+          sample: null,
+          cargoTarget: targets[0] || '',
+        },
       };
     }
 
@@ -618,7 +850,10 @@
     let caseName = '';
     let guardsFromSuggestion = info.suggested_targets.filter((path) => tests.includes(path));
     if (remembered && NODE_MODES.includes(remembered.mode)) mode = remembered.mode;
-    if (remembered?.regression?.path && tests.includes(safeRelativePath(remembered.regression.path))) {
+    if (
+      remembered?.regression?.path &&
+      tests.includes(safeRelativePath(remembered.regression.path))
+    ) {
       mode = 'regression';
       casePath = safeRelativePath(remembered.regression.path);
       caseName = clean(remembered.regression.name).slice(0, MAX_TEST_NAME);
@@ -653,8 +888,7 @@
     } else {
       guards = guardsFromSuggestion;
     }
-    if (mode === 'regression' && casePath)
-      guards = guards.filter((path) => path !== casePath);
+    if (mode === 'regression' && casePath) guards = guards.filter((path) => path !== casePath);
 
     if (mode === 'sample' && !modules.length) mode = 'regression';
     if (mode === 'regression' && !tests.length && modules.length) mode = 'sample';
@@ -690,12 +924,17 @@
     return 'No Node tests were found. Enter an input/output sample or select Cargo.';
   }
 
-  function startBlockReason(preview) {
+  function startBlockReason(preview, source) {
     const info = normalizePreview(preview);
+    const selected = normalizeSource(source === undefined ? info.source : source);
     if (!info.preview_id) return 'Preview the changes before starting.';
-    if (!info.head) return 'No commit found. Commit the project once before verifying local changes.';
-    if (info.blocked.length)
-      return 'Resolve the listed blockers before running a local check.';
+    if (!info.head)
+      return 'No commit found. Commit the project once before verifying local changes.';
+    if (info.blocked.length) return 'Resolve the listed blockers before running a local check.';
+    if (selected === 'index') {
+      if (!info.changed.length) return 'No staged changes relative to HEAD.';
+      return '';
+    }
     const diskChanged =
       info.changed.length > 0 ||
       info.unstaged.length > 0 ||
@@ -725,8 +964,7 @@
     const args = parseJsonInput(form.argsText, { mustArray: true });
     const expected = parseJsonInput(form.expectedText, { mustArray: false });
     if (!args.ok || !expected.ok) return '';
-    const call =
-      "require('./" + modulePath + "')." + exportName + '(...' + args.serialized + ')';
+    const call = "require('./" + modulePath + "')." + exportName + '(...' + args.serialized + ')';
     return 'assert.deepStrictEqual(' + call + ', ' + expected.serialized + ')';
   }
 
@@ -836,10 +1074,13 @@
         name: safeInline(info.regression.name || '', 160) || '—',
       });
     } else if (info?.mode === 'sample' && info.sample?.module) {
-      main = formatKey('Input/output sample: {module} · {export} (input and expected value omitted)', {
-        module: pathText(info.sample.module),
-        export: validExportName(info.sample.export) ? info.sample.export : '—',
-      });
+      main = formatKey(
+        'Input/output sample: {module} · {export} (input and expected value omitted)',
+        {
+          module: pathText(info.sample.module),
+          export: validExportName(info.sample.export) ? info.sample.export : '—',
+        },
+      );
     } else if (info && info.mode !== 'targeted' && report.targets.length) {
       main = formatKey('Node test target(s): {targets}', {
         targets: report.targets.map((path) => pathText(path)).join(', '),
@@ -851,8 +1092,7 @@
       main = translate('Current case details are not stored for this report');
     }
     if (guards.length) {
-      main += ' · ' +
-        formatKey('Protected tests: {targets}', { targets: guards.join(', ') });
+      main += ' · ' + formatKey('Protected tests: {targets}', { targets: guards.join(', ') });
     } else {
       main += ' · ' + translate('No protected tests selected');
     }
@@ -870,11 +1110,19 @@
     lines.push('- ' + translate('Snapshot') + ': ' + (shortHash(report.fingerprint, 12) || '—'));
     lines.push('- ' + translate('Baseline') + ': ' + (shortHash(report.head, 7) || '—'));
     lines.push(
+      '- ' +
+        translate('Source') +
+        ': ' +
+        translate(report.source === 'index' ? 'Staged area (index)' : 'Worktree'),
+    );
+    lines.push(
       '- ' + translate('Runner') + ': ' + translate(report.suite === 'cargo' ? 'Cargo' : 'Node.js'),
     );
     lines.push('- ' + translate('Scope') + ': ' + summaryScope(report, meta));
     lines.push(
-      '- ' + translate('Result') + ': ' +
+      '- ' +
+        translate('Result') +
+        ': ' +
         (model ? translate(model.titleKey) : translate(statusKey(report.status))),
     );
     if (completed && result) {
@@ -883,17 +1131,47 @@
       lines.push(
         '- ' + translate('Protected tests') + ': ' + protectedText(result.protected_passed),
       );
-      if (result.tests > 0)
-        lines.push('- ' + translate('Tests observed') + ': ' + result.tests);
+      if (result.tests > 0) lines.push('- ' + translate('Tests observed') + ': ' + result.tests);
       lines.push('- ' + translate('Duration') + ': ' + formatDuration(result.elapsed_ms));
     }
     if (report.error) lines.push('- ' + translate('Error') + ': ' + summarySafe(report.error, 300));
     if (report.cleanup_error)
-      lines.push('- ' + translate('Cleanup warning') + ': ' + summarySafe(report.cleanup_error, 300));
+      lines.push(
+        '- ' + translate('Cleanup warning') + ': ' + summarySafe(report.cleanup_error, 300),
+      );
+    const match = report.last_commit_match;
+    if (match) {
+      const commit = shortHash(match.commit, 7) || summarySafe(match.commit, 12) || '—';
+      let matchLine = '';
+      if (match.status === 'matched')
+        matchLine = formatKey(
+          'Commit {commit} matches the verified staged version at check time.',
+          {
+            commit,
+          },
+        );
+      else if (match.status === 'unchanged_head') matchLine = translate('No new commit yet');
+      else if (match.status === 'tree_changed')
+        matchLine = formatKey(
+          'Commit {commit} has different content from the verified staged version.',
+          { commit },
+        );
+      else if (match.status === 'base_changed')
+        matchLine = formatKey('Commit {commit} has the same content but a different base.', {
+          commit,
+        });
+      else matchLine = translate('Commit check result is unavailable.');
+      lines.push('- ' + translate('Commit check') + ': ' + matchLine);
+      lines.push('- ' + translate('The original verification result is unchanged.'));
+    }
     lines.push(
-      '- ' + translate('Unchecked') + ': ' +
+      '- ' +
+        translate('Unchecked') +
+        ': ' +
         translate(
-          'Full test suite was not run; the staged area was not verified separately; temporary copies are removed after the run.',
+          report.source === 'index'
+            ? 'Full test suite was not run; only the staged-area version was verified in temporary copies.'
+            : 'Full test suite was not run; the staged area was not verified separately; temporary copies are removed after the run.',
         ),
     );
     return lines.join('\n');
@@ -906,6 +1184,8 @@
     ACTIVE_STATUSES,
     TERMINAL_STATUSES,
     OUTCOMES,
+    SOURCES,
+    MATCH_STATUSES,
     MAX_JSON_CHARS,
     MAX_JSON_DEPTH,
     translate,
@@ -914,6 +1194,13 @@
     clean,
     isObject,
     stringList,
+    normalizeSource,
+    normalizeComparison,
+    normalizePreviewDiff,
+    comparableCounterpart,
+    normalizeCommitMatch,
+    matchStatusModel,
+    commitMatchEligible,
     normalizeSnapshot,
     normalizePreview,
     normalizeResult,

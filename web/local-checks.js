@@ -12,7 +12,10 @@
   const model =
     root.LocalChecksModel ||
     (typeof require === 'function' ? require('./local-checks-model.js') : null);
-  if (!model) return;
+  const scope =
+    root.LocalChecksScope ||
+    (typeof require === 'function' ? require('./local-checks-scope.js') : null);
+  if (!model || !scope) return;
 
   const t = (key) => model.translate(key);
   const format = (key, values = {}) => model.formatKey(key, values);
@@ -63,6 +66,16 @@
     project: '',
     host: null,
     ticket: 0,
+    source: 'worktree',
+    previewsBySource: {},
+    carriedCase: null,
+    legacyServer: false,
+    previewSeq: 0,
+    previewRequestSource: '',
+    previewDiffs: {},
+    compareOpen: false,
+    previewConsumed: false,
+    matchByRun: {},
     preview: null,
     previewLoading: false,
     previewError: '',
@@ -110,6 +123,52 @@
     else if (typeof root.warn === 'function') root.warn(message);
   }
 
+  function selectedSource() {
+    return model.normalizeSource(state.source);
+  }
+
+  function sourceLabel(source) {
+    return t(model.normalizeSource(source) === 'index' ? 'Staged area (index)' : 'Worktree');
+  }
+
+  function sourceSnapshotTitle(source) {
+    return model.normalizeSource(source) === 'index'
+      ? t('Staged area snapshot')
+      : t('Worktree snapshot');
+  }
+
+  // Switching the verified version clears authorization and any in-flight
+  // preview or confirmation for the previous source, then reads the new one.
+  function setSource(next) {
+    const value = model.normalizeSource(next);
+    if (value === selectedSource()) return;
+    const previous = state.preview;
+    state.carriedCase =
+      value === 'index' &&
+      previous &&
+      previous.source === 'worktree' &&
+      state.form.mode === 'regression' &&
+      model.safeRelativePath(state.form.casePath)
+        ? { path: model.safeRelativePath(state.form.casePath) }
+        : null;
+    state.source = value;
+    state.confirm = false;
+    state.submitError = '';
+    state.previewError = '';
+    state.preview = null;
+    state.previewDiffs = {};
+    state.compareOpen = false;
+    state.previewConsumed = false;
+    state.previewLoading = false;
+    state.previewRequestSource = '';
+    state.idempotency = { signature: '', key: '' };
+    state.previewSeq += 1;
+    if (state.refs?.confirmEl) state.refs.confirmEl.checked = false;
+    render();
+    if (!state.project) return;
+    previewLocalChecks({ source: value, clearRun: true });
+  }
+
   function newIdempotencyKey() {
     const cryptoApi = root.crypto;
     if (cryptoApi && typeof cryptoApi.randomUUID === 'function') {
@@ -144,8 +203,18 @@
   function resetProject(project) {
     clearPoll();
     state.ticket += 1;
+    state.previewSeq += 1;
     state.project = project;
     state.host = null;
+    state.source = 'worktree';
+    state.previewsBySource = {};
+    state.carriedCase = null;
+    state.legacyServer = false;
+    state.previewRequestSource = '';
+    state.matchByRun = {};
+    state.previewDiffs = {};
+    state.compareOpen = false;
+    state.previewConsumed = false;
     state.preview = null;
     state.previewLoading = false;
     state.previewError = '';
@@ -179,6 +248,11 @@
       id: report.id || prev.id || '',
       head: report.head || prev.head || '',
       fingerprint: report.fingerprint || prev.fingerprint || '',
+      source: report.source_recorded ? report.source : prev.source || report.source || 'worktree',
+      source_recorded: report.source_recorded || prev.source_recorded || false,
+      verified_tree: report.verified_tree || prev.verified_tree || '',
+      last_commit_match: report.last_commit_match || prev.last_commit_match || null,
+      selection_digest: report.selection_digest || prev.selection_digest || '',
       suite: report.suite || prev.suite || '',
       targets: report.targets.length ? report.targets : prev.targets || [],
       result:
@@ -189,7 +263,7 @@
             : null,
       error: report.error || (report.status === prev.status ? prev.error || '' : ''),
       cleanup_error: report.cleanup_error || prev.cleanup_error || '',
-      peak_bytes: report.peak_bytes !== null ? report.peak_bytes : prev.peak_bytes ?? null,
+      peak_bytes: report.peak_bytes !== null ? report.peak_bytes : (prev.peak_bytes ?? null),
     };
   }
 
@@ -231,6 +305,7 @@
     state.run = report;
     state.canceling = false;
     state.cancelError = '';
+    delete state.matchByRun[report.id];
     delete state.freshness[report.id];
     state.copyState = { id: '', loading: false, error: '', copied: false };
     state.confirm = false;
@@ -307,25 +382,53 @@
 
   async function previewLocalChecks(options = {}) {
     const project = state.project;
-    if (!project || state.previewLoading) return;
+    if (!project) return;
+    const source = model.normalizeSource(options.source || state.source);
+    if (state.previewLoading && state.previewRequestSource === source) return;
+    if (source !== selectedSource()) state.source = source;
     const ticket = state.ticket;
+    const seq = ++state.previewSeq;
     state.previewLoading = true;
+    state.previewRequestSource = source;
+    state.previewDiffs = {};
+    state.compareOpen = false;
+    state.previewConsumed = false;
     state.previewError = '';
     state.submitError = '';
     state.confirm = false;
     render();
     try {
-      const raw = await apiCall('local-checks/preview', { project });
-      if (ticket !== state.ticket) return;
+      const body = { project };
+      if (source === 'index') body.source = 'index';
+      const raw = await apiCall('local-checks/preview', body);
+      if (ticket !== state.ticket || seq !== state.previewSeq) return;
+      const capability = scope.previewCapability(raw, source);
+      if (!capability.supported) {
+        // Fail safe: never accept a worktree snapshot as staged-area proof.
+        state.preview = null;
+        state.previewLoading = false;
+        state.previewRequestSource = '';
+        state.previewError = t(
+          capability.reasonKey ||
+            'The running Navo service does not support staged-area verification. No check was started.',
+        );
+        state.confirm = false;
+        render();
+        return;
+      }
       const preview = model.normalizePreview(raw);
       if (!preview.preview_id) throw Error(t('The preview did not return a preview id.'));
       const last =
-        options.keepForm && state.preview
+        options.keepForm && state.preview && state.preview.source === source
           ? lastSelectionFromForm()
           : state.lastByProject[project] || null;
+      preview.source = source;
+      state.legacyServer = capability.legacy;
       state.preview = preview;
+      state.previewsBySource = { ...state.previewsBySource, [source]: preview };
       state.form = model.defaultForm(preview, last);
       state.previewLoading = false;
+      state.previewRequestSource = '';
       state.previewError = '';
       state.idempotency = { signature: '', key: '' };
       state.submitting = false;
@@ -340,8 +443,9 @@
       render();
       if (options.clearRun) loadHistory(true);
     } catch (error) {
-      if (ticket !== state.ticket) return;
+      if (ticket !== state.ticket || seq !== state.previewSeq) return;
       state.previewLoading = false;
+      state.previewRequestSource = '';
       state.previewError = error.message || String(error);
       render();
     }
@@ -369,7 +473,11 @@
     if (!refs?.filterEl || !refs.guardItems) return;
     const query = refs.filterEl.value.trim().toLowerCase();
     for (const item of refs.guardItems) {
-      item.hidden = !!query && !String(item.dataset.path || '').toLowerCase().includes(query);
+      item.hidden =
+        !!query &&
+        !String(item.dataset.path || '')
+          .toLowerCase()
+          .includes(query);
     }
   }
 
@@ -429,9 +537,12 @@
       const args = model.parseJsonInput(form.argsText, { mustArray: true });
       const expected = model.parseJsonInput(form.expectedText, { mustArray: false });
       if (modulePath && model.validExportName(exportName) && args.ok && expected.ok) {
-        const shortArgs = args.serialized.length > 160 ? args.serialized.slice(0, 157) + '…' : args.serialized;
+        const shortArgs =
+          args.serialized.length > 160 ? args.serialized.slice(0, 157) + '…' : args.serialized;
         const shortExpected =
-          expected.serialized.length > 160 ? expected.serialized.slice(0, 157) + '…' : expected.serialized;
+          expected.serialized.length > 160
+            ? expected.serialized.slice(0, 157) + '…'
+            : expected.serialized;
         lines.push(
           format(
             'Run temporary sample {module} · {export} with arguments {args} and expected value {expected} on HEAD and the current snapshot.',
@@ -439,7 +550,9 @@
           ),
         );
       } else {
-        lines.push(t('Enter a module, one named export, JSON arguments and an expected JSON value.'));
+        lines.push(
+          t('Enter a module, one named export, JSON arguments and an expected JSON value.'),
+        );
       }
       const guards = built.selection?.targets || [];
       if (guards.length) {
@@ -491,10 +604,7 @@
     if (refs.assertionEl) {
       const text = model.sampleAssertionText(state.form);
       refs.assertionEl.textContent =
-        text ||
-        t(
-          'Enter valid JSON arguments and expected value to preview the assertion.',
-        );
+        text || t('Enter valid JSON arguments and expected value to preview the assertion.');
     }
     if (refs.scopeEl) {
       refs.scopeEl.replaceChildren();
@@ -518,10 +628,15 @@
   function updateStartButton(built = currentBuilt()) {
     const refs = state.refs;
     if (!refs?.startBtn) return;
-    const block = state.preview ? model.startBlockReason(state.preview) : '';
+    const previewSource = state.preview
+      ? model.normalizeSource(state.preview.source)
+      : selectedSource();
+    const block = state.preview ? model.startBlockReason(state.preview, previewSource) : '';
     const disabled = !!(block || !built.valid || !state.confirm || state.submitting);
     refs.startBtn.disabled = disabled;
-    refs.startBtn.textContent = t(state.submitting ? 'Starting…' : 'Start verification');
+    const startKey =
+      previewSource === 'index' ? 'Start staged-area verification' : 'Start worktree verification';
+    refs.startBtn.textContent = t(state.submitting ? 'Starting…' : startKey);
     refs.startBtn.title = !built.valid
       ? t('Fix the highlighted fields to continue.')
       : !state.confirm
@@ -542,8 +657,21 @@
     }
     const ticket = state.ticket;
     const project = state.project;
-    const previewId = state.preview.preview_id;
-    const signature = project + '|' + previewId + '|' + model.selectionSignature(built.selection);
+    const preview = state.preview;
+    const previewSource = model.normalizeSource(preview.source);
+    if (previewSource !== selectedSource()) {
+      updateDerived();
+      return;
+    }
+    const previewId = preview.preview_id;
+    const signature =
+      project +
+      '|' +
+      previewSource +
+      '|' +
+      previewId +
+      '|' +
+      model.selectionSignature(built.selection);
     if (state.idempotency.signature !== signature)
       state.idempotency = { signature, key: newIdempotencyKey() };
     const key = state.idempotency.key;
@@ -551,24 +679,33 @@
     state.submitError = '';
     updateStartButton(built);
     try {
-      const response = await apiCall('local-checks', {
+      const body = {
         project,
         preview_id: previewId,
         idempotency_key: key,
         selection: built.selection,
-      });
+      };
+      if (previewSource === 'index') body.source = 'index';
+      const response = await apiCall('local-checks', body);
       if (ticket !== state.ticket) return;
       if (!response || typeof response.run_id !== 'string' || !response.run_id)
         throw Error(t('The local check did not return a run id.'));
       state.submitting = false;
       state.confirm = false;
-      const meta = model.metaForSelection(built.selection, state.preview);
+      state.previewConsumed = true;
+      state.previewDiffs = {};
+      const meta = model.metaForSelection(built.selection, preview);
       state.runMeta[response.run_id] = meta;
       state.run = {
         id: response.run_id,
         status: typeof response.status === 'string' ? response.status : 'queued',
-        head: state.preview.head,
-        fingerprint: state.preview.fingerprint,
+        head: preview.head,
+        fingerprint: preview.fingerprint,
+        source: previewSource,
+        source_recorded: true,
+        verified_tree: '',
+        last_commit_match: null,
+        selection_digest: '',
         suite: built.selection.suite,
         targets: Array.isArray(built.selection.targets) ? built.selection.targets.slice() : [],
         result: null,
@@ -605,8 +742,7 @@
     state.pollRunId = runId;
     state.pollTimer = null;
     const tick = async () => {
-      if (token !== state.pollToken || ticket !== state.ticket || state.pollRunId !== runId)
-        return;
+      if (token !== state.pollToken || ticket !== state.ticket || state.pollRunId !== runId) return;
       state.pollTimer = null;
       try {
         const raw = await apiCall('local-checks/' + encodeURIComponent(runId));
@@ -706,10 +842,9 @@
     };
     render();
     try {
-      const result = await apiCall(
-        'local-checks/' + encodeURIComponent(runId) + '/freshness',
-        { project },
-      );
+      const result = await apiCall('local-checks/' + encodeURIComponent(runId) + '/freshness', {
+        project,
+      });
       if (ticket !== state.ticket) return null;
       const fresh = !!(result && result.fresh === true);
       state.freshness[runId] = { fresh, loading: false, checked: true, error: '' };
@@ -760,7 +895,12 @@
   }
 
   async function copySummary(runId) {
-    if (!state.run || state.run.id !== runId || state.run.status !== 'completed' || !state.run.result)
+    if (
+      !state.run ||
+      state.run.id !== runId ||
+      state.run.status !== 'completed' ||
+      !state.run.result
+    )
       return;
     if (state.copyState.loading) return;
     const ticket = state.ticket;
@@ -768,10 +908,9 @@
     state.copyState = { id: runId, loading: true, error: '', copied: false };
     render();
     try {
-      const freshness = await apiCall(
-        'local-checks/' + encodeURIComponent(runId) + '/freshness',
-        { project },
-      );
+      const freshness = await apiCall('local-checks/' + encodeURIComponent(runId) + '/freshness', {
+        project,
+      });
       if (ticket !== state.ticket || state.run?.id !== runId) return;
       const fresh = !!(freshness && freshness.fresh === true);
       state.freshness[runId] = { fresh, loading: false, checked: true, error: '' };
@@ -779,9 +918,7 @@
         state.copyState = {
           id: runId,
           loading: false,
-          error: t(
-            'Your snapshot changed. Verify again before copying this as a current result.',
-          ),
+          error: t('Your snapshot changed. Verify again before copying this as a current result.'),
           copied: false,
         };
         render();
@@ -836,11 +973,23 @@
 
   // --- Rendering -----------------------------------------------------------
 
-  function freshnessInfo(runId) {
+  function freshnessInfo(runId, source) {
+    const index = model.normalizeSource(source) === 'index';
     const entry = state.freshness[runId];
-    if (!entry) return { key: 'Snapshot not checked yet', cls: '', loading: false, fresh: null };
+    if (!entry)
+      return {
+        key: index ? 'Staged area not checked yet' : 'Snapshot not checked yet',
+        cls: '',
+        loading: false,
+        fresh: null,
+      };
     if (entry.loading)
-      return { key: 'Checking current snapshot…', cls: 'checking', loading: true, fresh: null };
+      return {
+        key: index ? 'Checking staged area…' : 'Checking current snapshot…',
+        cls: 'checking',
+        loading: true,
+        fresh: null,
+      };
     if (entry.error)
       return {
         key: 'Freshness could not be checked',
@@ -849,13 +998,105 @@
         fresh: null,
       };
     if (entry.fresh === true)
-      return { key: 'Snapshot matches current files', cls: 'fresh', loading: false, fresh: true };
+      return {
+        key: index ? 'Staged area matches verified version' : 'Snapshot matches current files',
+        cls: 'fresh',
+        loading: false,
+        fresh: true,
+      };
     return {
-      key: 'Snapshot changed · historical result',
+      key: index
+        ? 'Staged area changed · historical result'
+        : 'Snapshot changed · historical result',
       cls: 'stale',
       loading: false,
       fresh: false,
     };
+  }
+
+  // Explicitly checks the latest local HEAD against the saved verified tree for
+  // an eligible staged-area report. Never run automatically and never changes
+  // the original verification outcome.
+  async function checkMatch(runId) {
+    if (!state.run || state.run.id !== runId) return;
+    if (!model.commitMatchEligible(state.run)) return;
+    if (state.matchByRun[runId]?.loading) return;
+    const ticket = state.ticket;
+    const project = state.project;
+    const previous = state.matchByRun[runId]?.result || state.run.last_commit_match || null;
+    state.matchByRun[runId] = { loading: true, error: '', result: previous };
+    render();
+    try {
+      const raw = await apiCall('local-checks/' + encodeURIComponent(runId) + '/match-commit', {
+        project,
+      });
+      if (ticket !== state.ticket || state.run?.id !== runId) return;
+      const result = model.normalizeCommitMatch(raw);
+      if (!result) throw Error(t('Could not check the latest commit.'));
+      state.matchByRun[runId] = { loading: false, error: '', result };
+      state.run = { ...state.run, last_commit_match: result };
+      state.history = state.history.map((row) =>
+        row.id === runId ? { ...row, last_commit_match: result } : row,
+      );
+      render();
+    } catch (error) {
+      if (ticket !== state.ticket || state.run?.id !== runId) return;
+      state.matchByRun[runId] = {
+        loading: false,
+        error: error.message || String(error),
+        result: previous,
+      };
+      render();
+    }
+  }
+
+  // On-demand bounded line diff for one path in the comparison list. Never
+  // runs checks or models; a late response for an old preview is ignored.
+  async function loadPreviewDiff(category, path) {
+    const key = category + ':' + path;
+    const existing = state.previewDiffs[key];
+    if (existing?.loading) return;
+    if (existing && (existing.result || existing.error)) {
+      const next = { ...state.previewDiffs };
+      delete next[key];
+      state.previewDiffs = next;
+      render();
+      return;
+    }
+    const previewId = state.preview?.preview_id || '';
+    if (!previewId) return;
+    const ticket = state.ticket;
+    const seq = state.previewSeq;
+    const project = state.project;
+    state.compareOpen = true;
+    state.previewDiffs = {
+      ...state.previewDiffs,
+      [key]: { loading: true, error: '', result: null },
+    };
+    render();
+    try {
+      const raw = await apiCall('local-checks/preview-diff', {
+        project,
+        preview_id: previewId,
+        path,
+        category,
+      });
+      if (ticket !== state.ticket || seq !== state.previewSeq) return;
+      const result = model.normalizePreviewDiff(raw);
+      if (!result) throw Error(t('Diff unavailable'));
+      state.previewDiffs = {
+        ...state.previewDiffs,
+        [key]: { loading: false, error: '', result },
+      };
+      render();
+    } catch (error) {
+      if (ticket !== state.ticket || seq !== state.previewSeq) return;
+      state.previewDiffs = {
+        ...state.previewDiffs,
+        [key]: { loading: false, error: error.message || String(error), result: null },
+      };
+      render();
+    }
   }
 
   function renderHeader(doc, box) {
@@ -865,6 +1106,12 @@
     const badges = make('div', 'localChecksBadges', '', titleWrap, doc);
     make('span', 'localChecksBadge', t('No model calls'), badges, doc);
     make('span', 'localChecksBadge localChecksBadgeMuted', t('Temporary copies'), badges, doc);
+    scope.renderSourceSwitch(doc, titleWrap, {
+      source: state.source,
+      previews: state.previewsBySource,
+      comparison: state.preview?.comparison,
+      onChange: setSource,
+    });
     make(
       'p',
       'localChecksSub',
@@ -891,7 +1138,11 @@
     if (state.previewLoading) {
       const loading = make('div', 'localChecksLoading', '', box, doc);
       loading.setAttribute('role', 'status');
-      loading.textContent = t('Reading the worktree snapshot…');
+      loading.textContent = t(
+        state.previewRequestSource === 'index'
+          ? 'Reading the staged area snapshot…'
+          : 'Reading the worktree snapshot…',
+      );
       return;
     }
     if (state.previewError) {
@@ -920,11 +1171,13 @@
     }
     if (!state.preview) return;
     const preview = state.preview;
-    const block = model.startBlockReason(preview);
+    const previewSource = model.normalizeSource(preview.source);
+    const block = model.startBlockReason(preview, previewSource);
     const card = make('div', 'localChecksPreview', '', box, doc);
+    card.dataset.source = previewSource;
 
     const cardHead = make('div', 'localChecksPreviewHead', '', card, doc);
-    make('strong', '', t('Worktree snapshot'), cardHead, doc);
+    make('strong', '', sourceSnapshotTitle(previewSource), cardHead, doc);
     const refresh = button(
       cardHead,
       state.previewLoading ? t('Refreshing…') : t('Refresh preview'),
@@ -944,7 +1197,13 @@
     const headCell = cell('Baseline', '');
     make('code', 'localChecksHeadHash', model.shortHash(preview.head, 7) || '—', headCell, doc);
     const fpCell = cell('Snapshot', '');
-    make('code', 'localChecksFingerprint', model.shortHash(preview.fingerprint, 12) || '—', fpCell, doc);
+    make(
+      'code',
+      'localChecksFingerprint',
+      model.shortHash(preview.fingerprint, 12) || '—',
+      fpCell,
+      doc,
+    );
     cell('Changed files', String(preview.changed.length)).append(
       make('strong', 'localChecksCount', String(preview.changed.length), null, doc),
     );
@@ -952,7 +1211,13 @@
       make('strong', 'localChecksCount', String(preview.untracked.length), null, doc),
     );
     const testsCell = cell('Available Node tests', String(preview.tests.length));
-    make('strong', 'localChecksCount localChecksTestCount', String(preview.tests.length), testsCell, doc);
+    make(
+      'strong',
+      'localChecksCount localChecksTestCount',
+      String(preview.tests.length),
+      testsCell,
+      doc,
+    );
     const bytesCell = cell('Estimated temporary space');
     make(
       'strong',
@@ -972,33 +1237,68 @@
       doc,
     );
 
-    make(
-      'p',
-      'localChecksStagingNote',
-      t(
-        'Compares the final contents on disk with HEAD, including staged and unstaged changes. This is not the same as committing only the staged area.',
-      ),
-      card,
+    if (previewSource === 'index') {
+      make(
+        'p',
+        'localChecksStagingNote',
+        t(
+          'Compares the staged area (index) with HEAD. This is the exact file tree an ordinary git commit will contain.',
+        ),
+        card,
+        doc,
+      );
+      make(
+        'p',
+        'localChecksSaveNote',
+        t("Files are read from Git's staging area, not the disk. Unstaged edits are not included."),
+        card,
+        doc,
+      );
+    } else {
+      make(
+        'p',
+        'localChecksStagingNote',
+        t(
+          'Compares the final contents on disk with HEAD, including staged and unstaged changes. This is not the same as committing only the staged area.',
+        ),
+        card,
+        doc,
+      );
+      make(
+        'p',
+        'localChecksSaveNote',
+        t('Only files already saved to disk are checked. Unsaved editor buffers are not included.'),
+        card,
+        doc,
+      );
+    }
+    if (state.legacyServer && previewSource === 'worktree') {
+      make(
+        'p',
+        'localChecksLegacyNote',
+        t('Comparison is not available in this running Navo version.'),
+        card,
+        doc,
+      );
+    }
+    scope.renderComparison(doc, card, preview, {
+      open: state.compareOpen === true,
+      onToggle: (open) => {
+        state.compareOpen = open;
+      },
+      diffs: state.previewDiffs,
+      onDiff: state.previewConsumed ? null : loadPreviewDiff,
+    });
+    scope.renderGaps(
       doc,
-    );
-    make(
-      'p',
-      'localChecksSaveNote',
-      t('Only files already saved to disk are checked. Unsaved editor buffers are not included.'),
       card,
-      doc,
+      scope.gapItems(preview, { source: previewSource, carriedCase: state.carriedCase }),
     );
 
     if (preview.partial.length) {
       const partial = make('div', 'localChecksPartial', '', card, doc);
       partial.setAttribute('role', 'status');
-      make(
-        'strong',
-        '',
-        t('Staged and then edited again'),
-        partial,
-        doc,
-      );
+      make('strong', '', t('Staged and then edited again'), partial, doc);
       make(
         'div',
         '',
@@ -1013,14 +1313,25 @@
 
     const statusRow = make('div', 'localChecksStaging', '', card, doc);
     const chip = (label, count, cls = '') => {
-      const item = make('span', 'localChecksStageChip' + (cls ? ' ' + cls : '') + (count ? '' : ' empty'), '', statusRow, doc);
+      const item = make(
+        'span',
+        'localChecksStageChip' + (cls ? ' ' + cls : '') + (count ? '' : ' empty'),
+        '',
+        statusRow,
+        doc,
+      );
       item.textContent = format('{label}: {n}', { label: t(label), n: count });
     };
     chip('Staged', preview.staged.length);
     chip('Unstaged', preview.unstaged.length);
     chip('Untracked', preview.untracked.length);
     chip('Partial', preview.partial.length, preview.partial.length ? 'warn' : '');
-    if (preview.changed.length || preview.staged.length || preview.unstaged.length || preview.untracked.length) {
+    if (
+      preview.changed.length ||
+      preview.staged.length ||
+      preview.unstaged.length ||
+      preview.untracked.length
+    ) {
       const details = make('details', 'localChecksPaths', '', card, doc);
       details.open = state.pathsOpen;
       details.ontoggle = () => {
@@ -1055,9 +1366,14 @@
         blocked,
         doc,
       );
-      for (const item of preview.blocked) make('code', 'localChecksBlockedItem', item, blocked, doc);
+      for (const item of preview.blocked)
+        make('code', 'localChecksBlockedItem', item, blocked, doc);
     }
-    if (preview.free_bytes !== null && preview.estimated_bytes > 0 && preview.free_bytes < preview.estimated_bytes * 2) {
+    if (
+      preview.free_bytes !== null &&
+      preview.estimated_bytes > 0 &&
+      preview.free_bytes < preview.estimated_bytes * 2
+    ) {
       make(
         'div',
         'localChecksSpaceWarning',
@@ -1159,7 +1475,11 @@
 
     if (form.suite === 'node' && form.mode === 'regression') {
       const section = make('div', 'localChecksRegression', '', formBox, doc);
-      if (preview.suggested_case && preview.suggested_case.path === form.casePath && preview.suggested_case.name) {
+      if (
+        preview.suggested_case &&
+        preview.suggested_case.path === form.casePath &&
+        preview.suggested_case.name
+      ) {
         make(
           'div',
           'localChecksHint localChecksSuggestedCase',
@@ -1259,7 +1579,7 @@
           moduleSelect.append(option);
         }
       }
-      moduleSelect.value = form.module || (preview.modules[0] || '');
+      moduleSelect.value = form.module || preview.modules[0] || '';
       moduleSelect.onchange = () => {
         state.form.module = moduleSelect.value;
         resetAuthorization();
@@ -1388,7 +1708,9 @@
         make(
           'div',
           'localChecksNoTests',
-          t('No Node test files are available in the preview. Use an input/output sample or Cargo.'),
+          t(
+            'No Node test files are available in the preview. Use an input/output sample or Cargo.',
+          ),
           guardsBox,
           doc,
         );
@@ -1433,6 +1755,25 @@
 
     const scopeBox = make('div', 'localChecksScopeBox', '', formBox, doc);
     make('strong', '', t('Before you run'), scopeBox, doc);
+    const previewSource = model.normalizeSource(preview.source);
+    make(
+      'div',
+      'localChecksVerifyTarget',
+      format('Selected version: {source}', { source: sourceLabel(previewSource) }),
+      scopeBox,
+      doc,
+    );
+    make(
+      'div',
+      'localChecksVerifyTargetNote',
+      t(
+        previewSource === 'index'
+          ? 'Verifies the staged area contents.'
+          : 'Verifies the worktree contents.',
+      ),
+      scopeBox,
+      doc,
+    );
     const scope = make('div', 'localChecksScope', '', scopeBox, doc);
     refs.scopeEl = scope;
     make(
@@ -1479,13 +1820,51 @@
     updateDerived();
   }
 
+  // Show the worktree and staged-area conclusions side by side only when
+  // both reports verified the same baseline and exact selection. The rows only
+  // present recorded outcomes and never infer a code-level cause.
+  function renderPairComparison(doc, card, run) {
+    const history = Array.isArray(state.history) ? state.history : [];
+    const counterpart = model.comparableCounterpart(run, [...history, run]);
+    if (!counterpart) return;
+    const box = make('div', 'localChecksPair', '', card, doc);
+    make('strong', 'localChecksPairTitle', t('Version comparison'), box, doc);
+    for (const report of [run, counterpart]) {
+      const source = model.normalizeSource(report.source);
+      const result = model.outcomeModel(report.result);
+      const row = make('div', 'localChecksPairRow tone-' + result.tone, '', box, doc);
+      row.dataset.source = source;
+      row.dataset.outcome = result.outcome;
+      make('span', 'localChecksPairSource', sourceLabel(source), row, doc);
+      make('strong', 'localChecksPairOutcome', t(result.titleKey), row, doc);
+      make(
+        'span',
+        'localChecksPairMeta',
+        model.statusText(report.result.before) + ' → ' + model.statusText(report.result.after),
+        row,
+        doc,
+      );
+    }
+    make(
+      'div',
+      'localChecksPairNote',
+      t(
+        'These rows show the recorded results for each verified version; they do not infer a code-level cause.',
+      ),
+      box,
+      doc,
+    );
+  }
+
   function renderRun(doc, box) {
     const run = state.run;
     if (!run) return;
     const active = model.isActiveStatus(run.status);
+    const runSource = model.normalizeSource(run.source);
     const card = make('div', 'localChecksResult', '', box, doc);
     card.dataset.runId = run.id;
     card.dataset.status = run.status;
+    card.dataset.source = runSource;
     if (active) {
       card.className = 'localChecksResult localChecksRun';
       const head = make('div', 'localChecksResultHead', '', card, doc);
@@ -1498,7 +1877,9 @@
         doc,
       );
       cancelBtn.disabled = state.canceling;
-      cancelBtn.title = t('Stop this run and clean up temporary copies. Cancelled runs never pass.');
+      cancelBtn.title = t(
+        'Stop this run and clean up temporary copies. Cancelled runs never pass.',
+      );
       make(
         'p',
         'localChecksRunNote',
@@ -1531,7 +1912,9 @@
         run.status === 'cancelled'
           ? t('This run was cancelled. A cancelled run is never shown as passed.')
           : run.status === 'interrupted'
-            ? t('Navo stopped before this check finished. Saved reports are not rerun automatically.')
+            ? t(
+                'Navo stopped before this check finished. Saved reports are not rerun automatically.',
+              )
             : t('The check did not complete. Review the error and verify again.');
       if (run.error) {
         const errorBox = make('div', 'localChecksError', '', card, doc);
@@ -1540,6 +1923,7 @@
       }
       renderRunMeta(doc, card, run);
       if (run.cleanup_error) renderCleanupWarning(doc, card, run);
+      renderMatchBlock(doc, card, run);
       renderResultActions(doc, card, run, null);
       return;
     }
@@ -1551,7 +1935,7 @@
     card.className = 'localChecksResult localChecksOutcome outcome-' + modelResult.tone;
     const head = make('div', 'localChecksResultHead', '', card, doc);
     make('strong', 'localChecksOutcomeTitle', t(modelResult.titleKey), head, doc);
-    const freshness = freshnessInfo(run.id);
+    const freshness = freshnessInfo(run.id, runSource);
     const freshBadge = make(
       'span',
       'localChecksFreshness ' + freshness.cls,
@@ -1566,7 +1950,9 @@
         'div',
         'localChecksStale',
         t(
-          'Your files changed after this run. This is a historical result and cannot be copied as a current result.',
+          runSource === 'index'
+            ? 'The staged area changed after this run. This is a historical result and cannot be copied as a current result.'
+            : 'Your files changed after this run. This is a historical result and cannot be copied as a current result.',
         ),
         card,
         doc,
@@ -1584,6 +1970,7 @@
     }
 
     make('p', 'localChecksOutcomeDetail', t(modelResult.detailKey), card, doc);
+    renderPairComparison(doc, card, run);
     // Only technical failure notes are shown, collapsed under a localized
     // label. Successful and duplicate outcome text is omitted so the card does
     // not display the same conclusion twice or raw English prose.
@@ -1612,8 +1999,18 @@
       strong.dataset.status = status || '';
       return cell;
     };
-    compCell('Original (HEAD)', model.statusText(run.result.before), run.result.before, 'localChecksBeforeStatus');
-    compCell('Current snapshot', model.statusText(run.result.after), run.result.after, 'localChecksAfterStatus');
+    compCell(
+      'Original (HEAD)',
+      model.statusText(run.result.before),
+      run.result.before,
+      'localChecksBeforeStatus',
+    );
+    compCell(
+      'Current snapshot',
+      model.statusText(run.result.after),
+      run.result.after,
+      'localChecksAfterStatus',
+    );
     const protectedLabel =
       run.result.protected_passed === null
         ? t('Not run')
@@ -1624,12 +2021,7 @@
       run.result.protected_passed === null ? 'not_run' : String(run.result.protected_passed),
       'localChecksProtected',
     );
-    compCell(
-      'Tests observed',
-      String(run.result.tests),
-      '',
-      'localChecksTestTotal',
-    );
+    compCell('Tests observed', String(run.result.tests), '', 'localChecksTestTotal');
 
     if (modelResult.outcome === 'protected_failed') {
       const warn = make(
@@ -1645,7 +2037,9 @@
       'div',
       'localChecksUncovered',
       t(
-        'Uncovered: the full test suite was not run, unselected tests were not checked and staged-only changes are not verified separately.',
+        runSource === 'index'
+          ? 'Uncovered: the full test suite was not run, unselected tests were not checked and unstaged worktree changes were not verified.'
+          : 'Uncovered: the full test suite was not run, unselected tests were not checked and staged-only changes are not verified separately.',
       ),
       card,
       doc,
@@ -1654,20 +2048,37 @@
     make('div', 'localChecksNext', t(modelResult.nextKey), card, doc);
     renderRunMeta(doc, card, run);
     if (run.cleanup_error) renderCleanupWarning(doc, card, run);
+    renderMatchBlock(doc, card, run);
     renderResultActions(doc, card, run, modelResult);
+  }
+
+  function renderMatchBlock(doc, parent, run) {
+    const entry = state.matchByRun[run.id] || {
+      loading: false,
+      error: '',
+      result: run.last_commit_match || null,
+    };
+    return scope.renderMatch(doc, parent, {
+      report: run,
+      entry,
+      onCheck: (id) => checkMatch(id),
+    });
   }
 
   function renderRunMeta(doc, parent, run) {
     const meta = make('div', 'localChecksRunMeta', '', parent, doc);
     const parts = [];
-    if (run.head) parts.push(format('Baseline {hash}', { hash: model.shortHash(run.head, 7) || '—' }));
+    if (run.source) parts.push(t('Source') + ': ' + sourceLabel(run.source));
+    if (run.head)
+      parts.push(format('Baseline {hash}', { hash: model.shortHash(run.head, 7) || '—' }));
     if (run.fingerprint)
       parts.push(format('Snapshot {hash}', { hash: model.shortHash(run.fingerprint, 12) || '—' }));
     if (run.suite) parts.push(run.suite === 'cargo' ? 'Cargo' : 'Node.js');
-    if (run.targets?.length)
-      parts.push(format('{n} target(s)', { n: run.targets.length }));
+    if (run.targets?.length) parts.push(format('{n} target(s)', { n: run.targets.length }));
     if (run.peak_bytes !== null && run.peak_bytes !== undefined)
-      parts.push(format('Peak temporary space: {size}', { size: model.formatBytes(run.peak_bytes) }));
+      parts.push(
+        format('Peak temporary space: {size}', { size: model.formatBytes(run.peak_bytes) }),
+      );
     if (parts.length) meta.textContent = parts.join(' · ');
   }
 
@@ -1700,7 +2111,7 @@
     );
     reverifyBtn.disabled = state.previewLoading;
     reverifyBtn.title = t(
-      'Read the worktree again and keep only non-sensitive target selections.',
+      'Re-read the selected version and keep only non-sensitive target selections.',
     );
     if (!resultModel || run.status !== 'completed') return;
     const entry = state.freshness[run.id];
@@ -1768,13 +2179,7 @@
       const errorBox = make('div', 'localChecksError', '', wrap, doc);
       errorBox.setAttribute('role', 'alert');
       errorBox.textContent = state.historyError;
-      button(
-        errorBox,
-        t('Retry'),
-        'subtle localChecksHistoryRetry',
-        () => loadHistory(),
-        doc,
-      );
+      button(errorBox, t('Retry'), 'subtle localChecksHistoryRetry', () => loadHistory(), doc);
     }
     if (!state.history.length) {
       if (state.historyLoaded)
@@ -1789,15 +2194,15 @@
     }
     for (const report of state.history) {
       const selected = state.run && state.run.id === report.id;
-      const row = make('div', 'localChecksHistoryItem' + (selected ? ' selected' : ''), '', wrap, doc);
-      row.dataset.runId = report.id;
-      const open = button(
-        row,
+      const row = make(
+        'div',
+        'localChecksHistoryItem' + (selected ? ' selected' : ''),
         '',
-        'localChecksHistoryOpen',
-        () => openHistoryReport(report),
+        wrap,
         doc,
       );
+      row.dataset.runId = report.id;
+      const open = button(row, '', 'localChecksHistoryOpen', () => openHistoryReport(report), doc);
       const result = report.result;
       const completed = report.status === 'completed' && result;
       const outcome = completed ? model.effectiveOutcome(result) : '';
@@ -1813,6 +2218,25 @@
       if (report.suite) bits.push(report.suite === 'cargo' ? 'Cargo' : 'Node.js');
       if (report.targets.length) bits.push(format('{n} target(s)', { n: report.targets.length }));
       meta.textContent = bits.join(' · ');
+      const sourceBadge = make(
+        'span',
+        'localChecksHistorySource',
+        sourceLabel(report.source),
+        open,
+        doc,
+      );
+      sourceBadge.dataset.source = model.normalizeSource(report.source);
+      if (report.last_commit_match) {
+        const matchMeta = model.matchStatusModel(report.last_commit_match.status);
+        const matchBadge = make(
+          'span',
+          'localChecksHistoryMatch tone-' + matchMeta.tone,
+          t(matchMeta.titleKey),
+          open,
+          doc,
+        );
+        matchBadge.dataset.status = matchMeta.status;
+      }
       if (completed) {
         const badge = make(
           'span',
@@ -1842,6 +2266,7 @@
           ? 'ready'
           : 'idle';
     host.dataset.project = state.project;
+    host.dataset.source = selectedSource();
     renderHeader(doc, host);
     if (state.run) {
       renderRun(doc, host);
@@ -1897,6 +2322,8 @@
     clearHistory,
     loadHistory,
     openHistoryReport,
+    checkMatch,
+    setSource,
     reverify,
     state,
     _internals: {

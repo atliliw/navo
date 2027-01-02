@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 
 use super::git_ops;
+use super::index;
 use super::scan::{self, FileDigest, ScanManifest};
 use super::SnapshotInfo;
 use crate::workspace::git::strip_verbatim_prefix;
@@ -106,6 +107,172 @@ pub(super) fn materialize_snapshot(
     let after = scan::scan_snapshot(&source_root)?;
     if after.info != initial.info || after.manifest != initial.manifest {
         bail!("The working tree changed while creating the isolated copy");
+    }
+    Ok(())
+}
+
+/// Build the isolated copy for a staged-area snapshot.
+///
+/// The destination keeps the original `HEAD` commit as its baseline commit,
+/// records the complete staged tree as its index and writes the same staged
+/// tree as ordinary worktree files. No worktree content from the source is
+/// copied, and staged additions that match `.gitignore` stay tracked in the
+/// isolated index.
+pub(super) fn materialize_index_snapshot(
+    root: &Path,
+    expected: &SnapshotInfo,
+    dest: &Path,
+) -> Result<()> {
+    git_ops::validate_commit_id(&expected.head)?;
+
+    let initial = index::scan_index(root)?;
+    if initial.info != *expected {
+        bail!(
+            "The staging area changed since the snapshot preview; preview again before verifying"
+        );
+    }
+    if !expected.blocked.is_empty() {
+        bail!("This snapshot is blocked: {}", expected.blocked.join("; "));
+    }
+
+    let source_root = fs::canonicalize(root)
+        .map(strip_verbatim_prefix)
+        .with_context(|| format!("Cannot resolve project root {}", root.display()))?;
+    let deadline = Instant::now() + MATERIALIZE_TIMEOUT;
+
+    // Collect the HEAD commit, its full tree and every blob referenced by the
+    // final staged tree so the isolated pack is fully self-contained.
+    let raw_tree = git_ops::list_head_tree(&source_root, &expected.head, deadline)?;
+    let root_tree = git_ops::head_tree_oid(&source_root, &expected.head, deadline)?;
+    let mut object_ids: BTreeSet<String> = BTreeSet::new();
+    object_ids.insert(expected.head.clone());
+    object_ids.insert(root_tree);
+    for entry in raw_tree {
+        if entry.kind == "tree" {
+            object_ids.insert(entry.oid);
+            continue;
+        }
+        let path = scan::validate_git_path(&entry.path).map_err(|reason| {
+            anyhow!(
+                "Unsafe tracked path in HEAD ({reason}): {}",
+                entry.path.replace('\0', "\\0")
+            )
+        })?;
+        if entry.kind != "blob" || (entry.mode != "100644" && entry.mode != "100755") {
+            bail!("Unsupported tracked entry in HEAD: {path}");
+        }
+        if entry.size.is_none() {
+            bail!("Missing tracked file size for {path}");
+        }
+        object_ids.insert(entry.oid.to_ascii_lowercase());
+    }
+    for entry in initial.entries.values() {
+        object_ids.insert(entry.oid.to_ascii_lowercase());
+    }
+
+    let object_format = git_ops::object_format(&source_root, &expected.head, deadline)?;
+    let expected_len = if object_format == "sha256" { 64 } else { 40 };
+    if expected.head.len() != expected_len {
+        bail!("HEAD commit does not match the repository object format");
+    }
+    let dest = prepare_dest(&source_root, dest)?;
+    create_git_scaffold(&dest, &expected.head, &object_format)?;
+    let pack_base = dest.join(".git").join("objects").join("pack").join("pack");
+    git_ops::pack_objects(&source_root, &pack_base, &object_ids, deadline)?;
+
+    let actual_head = git_ops::head_commit(&dest, deadline)?;
+    if actual_head != expected.head {
+        bail!("Isolated repository was created at an unexpected commit");
+    }
+
+    // Build the isolated index from the complete staged tree, then write the
+    // same files into its worktree as raw bytes.
+    let index_entries: Vec<(String, String, String)> = initial
+        .entries
+        .iter()
+        .map(|(path, entry)| (entry.mode.clone(), entry.oid.clone(), path.clone()))
+        .collect();
+    git_ops::write_index_entries(&dest, &index_entries, deadline)?;
+    let worktree_entries: Vec<(String, String, String)> = initial
+        .entries
+        .iter()
+        .map(|(path, entry)| (path.clone(), entry.oid.clone(), entry.mode.clone()))
+        .collect();
+    git_ops::write_blobs_to_worktree(&dest, &worktree_entries, deadline)?;
+    verify_index_dest(&dest, &expected.head, &initial, deadline)?;
+
+    // Confirm the staged source did not change while the isolated copy was
+    // being prepared.
+    let after = index::scan_index(&source_root)?;
+    if after.info != initial.info || after.changes != initial.changes {
+        bail!("The staging area changed while creating the isolated copy");
+    }
+    Ok(())
+}
+
+/// Verify that the isolated index and worktree exactly match the staged tree.
+fn verify_index_dest(
+    dest: &Path,
+    head: &str,
+    scanned: &index::IndexScan,
+    deadline: Instant,
+) -> Result<()> {
+    let actual_head = git_ops::head_commit(dest, deadline)?;
+    if actual_head != head {
+        bail!("Isolated repository HEAD does not match the expected commit");
+    }
+    let status = git_ops::run_git_text_config(
+        dest,
+        &[],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ],
+        None,
+        deadline,
+        "git status",
+    )?;
+    let output = git_ops::require_success(status, "git status")?;
+    let mut staged_paths: BTreeSet<String> = BTreeSet::new();
+    for entry in output.stdout.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.len() < 4 || entry[2] != b' ' {
+            bail!("Unexpected git status entry in the isolated copy");
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let path = std::str::from_utf8(&entry[3..])
+            .context("Non-UTF-8 path in isolated copy status")?
+            .to_owned();
+        if matches!(x, b'?' | b'!') || matches!(y, b'?' | b'!') {
+            bail!("Isolated copy contains an unexpected untracked path: {path}");
+        }
+        if y != b' ' {
+            bail!("Isolated copy worktree differs from the staged index: {path}");
+        }
+        if x != b' ' {
+            staged_paths.insert(path);
+        }
+    }
+    let expected: BTreeSet<String> = scanned.changes.keys().cloned().collect();
+    if staged_paths != expected {
+        bail!("Isolated copy does not represent the verified staged tree");
+    }
+    let diff = git_ops::run_git_text_config(
+        dest,
+        &[],
+        &["diff", "--quiet", "--no-ext-diff", "--no-textconv"],
+        None,
+        deadline,
+        "git diff",
+    )?;
+    if !diff.success {
+        bail!("Isolated copy worktree differs from the staged index");
     }
     Ok(())
 }

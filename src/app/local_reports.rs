@@ -18,8 +18,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::delivery::local_check::LocalResult;
 use crate::delivery::Suite;
+use crate::workspace::local_snapshot::{CommitMatch, SnapshotSource, TreeChange};
 
-const REPORT_VERSION: u32 = 1;
+/// Schema version written for new reports. Older reports remain readable and
+/// default their missing source fields to a legacy worktree report.
+pub(super) const REPORT_VERSION: u32 = 2;
 const REPORTS_DIR: &str = "reports";
 const ACTIVE_DIR: &str = "active";
 const SCRATCH_OWNER_FILE: &str = ".navo-verify-owner";
@@ -50,6 +53,29 @@ pub(super) struct StoredReport {
     pub status: String,
     pub head: String,
     pub fingerprint: String,
+    /// Which snapshot source was verified. Legacy reports were worktree runs.
+    #[serde(default)]
+    pub source: SnapshotSource,
+    /// Full tree digest of the verified content when the source supports one.
+    #[serde(default)]
+    pub verified_tree: Option<String>,
+    /// Staged path changes relative to the baseline, used only to locate
+    /// differing paths during a later commit check. Paths, modes and object
+    /// ids are stored; file contents are never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_changes: Option<Vec<TreeChange>>,
+    /// Most recent manual match against the local HEAD commit.
+    #[serde(default)]
+    pub last_commit_match: Option<CommitMatch>,
+    /// Digest of the verified content that ignores staging bookkeeping. Used
+    /// to keep worktree reports fresh after the same changes are staged.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_hash: String,
+    /// SHA-256 of the exact validated selection (suite, targets, case/sample)
+    /// so two reports on the same baseline can be shown side by side only when
+    /// their verification scope is identical.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub selection_digest: String,
     pub suite: Suite,
     #[serde(default)]
     pub targets: Vec<String>,
@@ -84,6 +110,10 @@ impl StoredReport {
             status: self.status.clone(),
             head: self.head.clone(),
             fingerprint: self.fingerprint.clone(),
+            source: self.source,
+            verified_tree: self.verified_tree.clone(),
+            last_commit_match: self.last_commit_match.clone(),
+            selection_digest: self.selection_digest.clone(),
             suite: self.suite,
             targets: self.targets.clone(),
             result: self.result.clone(),
@@ -101,6 +131,10 @@ pub(super) struct ReportView {
     pub status: String,
     pub head: String,
     pub fingerprint: String,
+    pub source: SnapshotSource,
+    pub verified_tree: Option<String>,
+    pub last_commit_match: Option<CommitMatch>,
+    pub selection_digest: String,
     pub suite: Suite,
     pub targets: Vec<String>,
     pub result: Option<LocalResult>,
@@ -491,6 +525,12 @@ mod tests {
             status: status.into(),
             head: "abc123".into(),
             fingerprint: "fingerprint".into(),
+            source: SnapshotSource::Worktree,
+            verified_tree: None,
+            verified_changes: None,
+            last_commit_match: None,
+            content_hash: String::new(),
+            selection_digest: String::new(),
             suite: Suite::Node,
             targets: vec!["shipping.test.cjs".into()],
             result: None,
@@ -531,6 +571,51 @@ mod tests {
         assert_eq!(loaded[0].run_id, "run-1");
         delete_report_file(dir.path(), "run-1").unwrap();
         assert!(load_reports(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn legacy_report_without_source_fields_defaults_to_worktree() {
+        let legacy = r#"{
+            "version": 1,
+            "run_id": "run-old",
+            "project_id": "project-hash",
+            "status": "completed",
+            "head": "abc123",
+            "fingerprint": "fingerprint",
+            "suite": "node",
+            "targets": ["shipping.test.cjs"],
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        }"#;
+        let loaded: StoredReport = serde_json::from_str(legacy).unwrap();
+        assert_eq!(loaded.source, SnapshotSource::Worktree);
+        assert!(loaded.verified_tree.is_none());
+        assert!(loaded.last_commit_match.is_none());
+        let view = loaded.view();
+        assert_eq!(view.source, SnapshotSource::Worktree);
+        assert!(view.verified_tree.is_none());
+    }
+
+    #[test]
+    fn report_roundtrip_preserves_source_and_last_commit_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stored = report("run-index", "completed");
+        stored.source = SnapshotSource::Index;
+        stored.verified_tree = Some("tree-digest".into());
+        stored.last_commit_match = Some(CommitMatch {
+            status: "matched".into(),
+            commit: "abc1234".into(),
+            base: "base123".into(),
+            tree_matches: true,
+            parent_matches: true,
+            changed_paths: Vec::new(),
+        });
+        persist_report(dir.path(), &stored).unwrap();
+        let loaded = load_reports(dir.path());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].source, SnapshotSource::Index);
+        assert_eq!(loaded[0].verified_tree.as_deref(), Some("tree-digest"));
+        assert_eq!(loaded[0].last_commit_match, stored.last_commit_match);
     }
 
     #[test]

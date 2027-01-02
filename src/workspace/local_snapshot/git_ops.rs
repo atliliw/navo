@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use sha2::{Digest, Sha256};
 
 use crate::workspace::git::git_path;
 
@@ -85,8 +86,11 @@ fn git_command(cwd: &Path, config_overrides: &[OsString], args: &[OsString]) -> 
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         // Deny every transport and lazy fetch so no command can reach a remote.
+        // Also ignore replace refs so commit checks always see the real commit
+        // and tree stored in the local object database.
         .env("GIT_ALLOW_PROTOCOL", "none")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .stdin(Stdio::null());
     command.args(args);
@@ -573,7 +577,9 @@ pub(super) fn list_head_tree_with(
             .ok_or_else(|| anyhow!("Missing object id in git ls-tree entry"))?
             .to_owned();
         let size_text = fields.next().unwrap_or("-");
-        let size = if size_text == "-" {
+        // `-` marks trees and `BAD` marks a missing or unreadable object; both
+        // are reported conservatively by callers instead of failing the parse.
+        let size = if size_text == "-" || size_text == "BAD" {
             None
         } else {
             Some(
@@ -592,6 +598,225 @@ pub(super) fn list_head_tree_with(
         });
     }
     Ok(entries)
+}
+
+/// Whether the Git index lock file currently exists for this work tree.
+///
+/// The lock is only inspected; it is never removed or modified.
+pub(super) fn index_lock_exists(root: &Path, deadline: Instant) -> Result<bool> {
+    let output = run_git_text(
+        root,
+        &["rev-parse", "--git-path", "index.lock"],
+        None,
+        deadline,
+        "git rev-parse --git-path",
+    )?;
+    if !output.success {
+        return Ok(false);
+    }
+    let text = trimmed_stdout(&output);
+    if text.is_empty() {
+        return Ok(false);
+    }
+    let path = Path::new(&text);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("Cannot inspect the Git index lock"),
+    }
+}
+
+/// Read `git ls-files --stage -z` bytes without touching the index.
+pub(super) fn ls_files_stage(
+    root: &Path,
+    config_overrides: &[OsString],
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    let args = text_args(&["ls-files", "--stage", "-z"]);
+    let output = run_git(
+        root,
+        config_overrides,
+        &args,
+        None,
+        DEFAULT_STDOUT_LIMIT,
+        deadline,
+        "git ls-files --stage",
+    )?;
+    Ok(require_success(output, "git ls-files --stage")?.stdout)
+}
+
+/// Read `git ls-files --stage -z` bytes for one literal path only.
+pub(super) fn ls_files_stage_path(root: &Path, path: &str, deadline: Instant) -> Result<Vec<u8>> {
+    let args = vec![
+        OsString::from("ls-files"),
+        OsString::from("--stage"),
+        OsString::from("-z"),
+        OsString::from("--"),
+        crate::workspace::git::literal_pathspec(path),
+    ];
+    let output = run_git(
+        root,
+        &[],
+        &args,
+        None,
+        1024 * 1024,
+        deadline,
+        "git ls-files --stage",
+    )?;
+    Ok(require_success(output, "git ls-files --stage")?.stdout)
+}
+
+/// Read `git ls-files --debug -z` bytes to detect intent-to-add placeholders.
+pub(super) fn ls_files_debug(
+    root: &Path,
+    config_overrides: &[OsString],
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    let args = text_args(&["ls-files", "--debug", "-z"]);
+    let output = run_git(
+        root,
+        config_overrides,
+        &args,
+        None,
+        DEFAULT_STDOUT_LIMIT * 4,
+        deadline,
+        "git ls-files --debug",
+    )?;
+    Ok(require_success(output, "git ls-files --debug")?.stdout)
+}
+
+/// Look up blob sizes for the given object ids in one Git process.
+///
+/// Returns `None` for missing objects and non-blob objects.
+pub(super) fn blob_sizes(
+    root: &Path,
+    oids: &[String],
+    config_overrides: &[OsString],
+    deadline: Instant,
+) -> Result<Vec<Option<u64>>> {
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let args = text_args(&["cat-file", "--batch-check"]);
+    let mut input = Vec::new();
+    for oid in oids {
+        input.extend_from_slice(oid.as_bytes());
+        input.push(b'\n');
+    }
+    let output = run_git(
+        root,
+        config_overrides,
+        &args,
+        Some(&input),
+        DEFAULT_STDOUT_LIMIT,
+        deadline,
+        "git cat-file --batch-check",
+    )?;
+    let output = require_success(output, "git cat-file --batch-check")?;
+    let mut lines = output.stdout.split(|byte| *byte == b'\n');
+    let mut results = Vec::with_capacity(oids.len());
+    for oid in oids {
+        let Some(line) = lines.next() else {
+            bail!("git cat-file returned fewer results than requested");
+        };
+        let text = std::str::from_utf8(line).context("Non-UTF-8 git cat-file output")?;
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        if fields.len() == 3 && fields[0].eq_ignore_ascii_case(oid) && fields[1] == "blob" {
+            let size = fields[2]
+                .parse::<u64>()
+                .with_context(|| format!("Invalid object size for {oid}"))?;
+            results.push(Some(size));
+        } else {
+            results.push(None);
+        }
+    }
+    Ok(results)
+}
+
+/// Replace the index of an isolated repository with exactly `entries`.
+///
+/// Each tuple is `(mode, blob_oid, path)`. This is only called inside a
+/// freshly created isolated copy, never in the user's project.
+pub(super) fn write_index_entries(
+    dest: &Path,
+    entries: &[(String, String, String)],
+    deadline: Instant,
+) -> Result<()> {
+    if entries.is_empty() {
+        let output = run_git_text(
+            dest,
+            &["read-tree", "--empty"],
+            None,
+            deadline,
+            "git read-tree",
+        )?;
+        require_success(output, "git read-tree --empty")?;
+        return Ok(());
+    }
+    let mut input = Vec::new();
+    for (mode, oid, path) in entries {
+        input.extend_from_slice(mode.as_bytes());
+        input.push(b' ');
+        input.extend_from_slice(oid.as_bytes());
+        input.extend_from_slice(b" 0\t");
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let args = text_args(&["update-index", "--add", "--replace", "-z", "--index-info"]);
+    let output = run_git(
+        dest,
+        &[],
+        &args,
+        Some(&input),
+        8 * 1024,
+        deadline,
+        "git update-index",
+    )?;
+    require_success(output, "git update-index --index-info")?;
+    Ok(())
+}
+
+/// Resolve the parent commits of `head` without honoring replace refs.
+///
+/// Returns `Ok(None)` when Git cannot resolve the commit or its history.
+pub(super) fn commit_parents(
+    root: &Path,
+    head: &str,
+    deadline: Instant,
+) -> Result<Option<Vec<String>>> {
+    validate_commit_id(head)?;
+    let no_replace = [OsString::from("--no-replace-objects")];
+    let output = run_git(
+        root,
+        &no_replace,
+        &text_args(&["rev-list", "--parents", "-n", "1", head]),
+        None,
+        DEFAULT_STDOUT_LIMIT,
+        deadline,
+        "git rev-list",
+    )?;
+    if !output.success {
+        return Ok(None);
+    }
+    let text = trimmed_stdout(&output);
+    let mut fields = text.split_whitespace();
+    let Some(first) = fields.next() else {
+        return Ok(None);
+    };
+    if !first.eq_ignore_ascii_case(head) {
+        return Ok(None);
+    }
+    let mut parents = Vec::new();
+    for token in fields {
+        validate_commit_or_object_id(token)?;
+        parents.push(token.to_ascii_lowercase());
+    }
+    Ok(Some(parents))
 }
 
 fn validate_commit_or_object_id(oid: &str) -> Result<()> {
@@ -660,6 +885,140 @@ pub(super) fn read_blob_with(
         "git cat-file blob",
     )?;
     Ok(require_success(output, "git cat-file blob")?.stdout)
+}
+
+/// Compute `(size, sha256)` for the requested blob ids in one Git process.
+///
+/// Returns `None` for missing objects and non-blob objects. Used by the
+/// worktree/staged comparison so many same-size files do not start one Git
+/// process each.
+pub(super) fn hash_blobs_batch(
+    root: &Path,
+    oids: &[String],
+    config_overrides: &[OsString],
+    deadline: Instant,
+) -> Result<Vec<Option<(u64, String)>>> {
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let args = text_args(&["cat-file", "--batch"]);
+    let mut command = git_command(root, config_overrides, &args);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow!("Git was not found on PATH")
+        } else {
+            anyhow!("Cannot run git cat-file --batch: {error}")
+        }
+    })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("Cannot open stdin for git cat-file"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("Cannot capture stdout for git cat-file"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("Cannot capture stderr for git cat-file"))?;
+    let stderr_reader = thread::spawn(move || read_limited(stderr, STDERR_LIMIT));
+    let result = hash_batch_stream(oids, deadline, &mut stdin, stdout);
+    drop(stdin);
+    let stderr_text = match stderr_reader.join() {
+        Ok(Ok((bytes, _))) => String::from_utf8_lossy(&bytes).trim().to_owned(),
+        _ => String::new(),
+    };
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return result;
+    }
+    let status = wait_child(&mut child, deadline, "git cat-file")?;
+    let hashes = result?;
+    if !status.success() {
+        if stderr_text.is_empty() {
+            bail!("git cat-file failed while reading blobs");
+        }
+        bail!("git cat-file failed while reading blobs: {stderr_text}");
+    }
+    Ok(hashes)
+}
+
+fn hash_batch_stream(
+    oids: &[String],
+    deadline: Instant,
+    stdin: &mut std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+) -> Result<Vec<Option<(u64, String)>>> {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(stdout);
+    let mut results = Vec::with_capacity(oids.len());
+    let mut buffer = [0u8; 64 * 1024];
+    for oid in oids {
+        command_timeout(deadline, "git cat-file")?;
+        stdin
+            .write_all(oid.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
+            .with_context(|| format!("Cannot request Git blob {oid}"))?;
+        let mut header = Vec::new();
+        let read = reader
+            .read_until(b'\n', &mut header)
+            .with_context(|| "Cannot read Git blob header")?;
+        if read == 0 {
+            bail!("git cat-file ended before reading {oid}");
+        }
+        let header_text = String::from_utf8_lossy(&header);
+        let header_text = header_text.trim_end_matches(&['\r', '\n'][..]);
+        let fields: Vec<&str> = header_text.split(' ').collect();
+        if fields.len() == 2 && fields[1] == "missing" {
+            results.push(None);
+            continue;
+        }
+        if fields.len() != 3 {
+            bail!("Malformed git cat-file response for {oid}");
+        }
+        if !fields[0].eq_ignore_ascii_case(oid) {
+            bail!("Unexpected Git blob response order for {oid}");
+        }
+        let kind = fields[1];
+        let size: u64 = fields[2]
+            .parse()
+            .with_context(|| format!("Invalid Git blob size for {oid}"))?;
+        let mut remaining = size;
+        let mut hasher = (kind == "blob").then(Sha256::new);
+        while remaining > 0 {
+            command_timeout(deadline, "git cat-file")?;
+            let want = remaining.min(buffer.len() as u64) as usize;
+            let read = reader
+                .read(&mut buffer[..want])
+                .with_context(|| format!("Cannot read Git object {oid}"))?;
+            if read == 0 {
+                bail!("Git object ended early for {oid}");
+            }
+            if let Some(hasher) = hasher.as_mut() {
+                hasher.update(&buffer[..read]);
+            }
+            remaining -= read as u64;
+        }
+        let mut newline = [0u8; 1];
+        let read = reader
+            .read(&mut newline)
+            .with_context(|| format!("Cannot finish Git response for {oid}"))?;
+        if read == 0 || newline[0] != b'\n' {
+            bail!("Malformed Git batch response for {oid}");
+        }
+        match hasher {
+            Some(hasher) => results.push(Some((size, format!("{:x}", hasher.finalize())))),
+            None => results.push(None),
+        }
+    }
+    Ok(results)
 }
 
 /// Detect whether the repository uses SHA-1 or SHA-256 object identifiers.

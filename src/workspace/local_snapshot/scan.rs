@@ -4,16 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use sha2::{Digest, Sha256};
 
 use super::git_ops;
 use super::SnapshotInfo;
 use crate::delivery::Suite;
+use crate::workspace::is_link_metadata;
 use crate::workspace::patch::{exclusion_for, is_protected_test_path, ExclusionReason};
-use crate::workspace::{is_link_metadata, sha256_hex};
 
 /// Maximum number of files in the baseline or final snapshot.
 pub(super) const MAX_SNAPSHOT_FILES: usize = 20_000;
@@ -64,6 +65,14 @@ struct StatusRecord {
     x: u8,
     y: u8,
     path: Vec<u8>,
+}
+
+/// A same-size worktree file whose content must be compared with the HEAD
+/// blob. Collected first so all HEAD blobs are hashed in one Git process.
+struct PendingCompare {
+    path: String,
+    digest: FileDigest,
+    oid: String,
 }
 
 /// Inspect the project and build its snapshot metadata.
@@ -181,6 +190,7 @@ pub(super) fn scan_snapshot(root: &std::path::Path) -> Result<ScanResult> {
     let mut manifest = ScanManifest {
         files: BTreeMap::new(),
     };
+    let mut pending_compare: Vec<PendingCompare> = Vec::new();
 
     for record in records {
         if record.x == b'!' && record.y == b'!' {
@@ -242,7 +252,7 @@ pub(super) fn scan_snapshot(root: &std::path::Path) -> Result<ScanResult> {
                 &mut changed,
                 &mut manifest,
                 &mut blocked,
-                deadline,
+                &mut pending_compare,
             )?;
             continue;
         }
@@ -274,37 +284,49 @@ pub(super) fn scan_snapshot(root: &std::path::Path) -> Result<ScanResult> {
             }
         };
         let head_entry = head_files.get(&path);
-        let final_state = match (head_entry, disk) {
-            (None, DiskState::Missing) => None,
-            (None, DiskState::Present(digest)) => Some(Some(digest)),
-            (Some(_), DiskState::Missing) => Some(None),
+        match (head_entry, disk) {
+            (None, DiskState::Missing) => {}
+            (None, DiskState::Present(digest)) => {
+                apply_final_change(
+                    &path,
+                    Some(digest),
+                    &mut changed,
+                    &mut manifest,
+                    &mut blocked,
+                );
+            }
+            (Some(_), DiskState::Missing) => {
+                apply_final_change(&path, None, &mut changed, &mut manifest, &mut blocked);
+            }
             (Some(head_file), DiskState::Present(digest)) => {
                 if digest.size == head_file.size {
-                    let blob = git_ops::read_blob_with(
-                        &project_root,
-                        &head_file.oid,
-                        head_file.size as usize,
-                        &filter_config,
-                        deadline,
-                    )
-                    .with_context(|| format!("Cannot read HEAD content for {path}"))?;
-                    let matches =
-                        blob.len() as u64 == head_file.size && sha256_hex(&blob) == digest.sha256;
-                    if matches {
-                        None
-                    } else {
-                        Some(Some(digest))
-                    }
+                    pending_compare.push(PendingCompare {
+                        path: path.clone(),
+                        digest,
+                        oid: head_file.oid.clone(),
+                    });
                 } else {
-                    Some(Some(digest))
+                    apply_final_change(
+                        &path,
+                        Some(digest),
+                        &mut changed,
+                        &mut manifest,
+                        &mut blocked,
+                    );
                 }
             }
-        };
-
-        if let Some(state) = final_state {
-            apply_final_change(&path, state, &mut changed, &mut manifest, &mut blocked);
         }
     }
+
+    resolve_pending_compare(
+        &project_root,
+        &filter_config,
+        deadline,
+        pending_compare,
+        &mut changed,
+        &mut manifest,
+        &mut blocked,
+    )?;
 
     let final_files = build_final_files(&head_files, &manifest);
     let estimated_bytes = validate_final_files(&final_files)?;
@@ -371,18 +393,52 @@ pub(super) fn scan_snapshot(root: &std::path::Path) -> Result<ScanResult> {
     })
 }
 
+/// Hash all pending HEAD blobs in one Git process and apply files whose
+/// content differs from the HEAD version.
+fn resolve_pending_compare(
+    project_root: &Path,
+    filter_config: &[OsString],
+    deadline: Instant,
+    pending: Vec<PendingCompare>,
+    changed: &mut BTreeSet<String>,
+    manifest: &mut ScanManifest,
+    blocked: &mut BTreeSet<String>,
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let oids: Vec<String> = pending
+        .iter()
+        .map(|item| item.oid.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let results = git_ops::hash_blobs_batch(project_root, &oids, filter_config, deadline)?;
+    let hashes: BTreeMap<String, Option<(u64, String)>> = oids.into_iter().zip(results).collect();
+    for item in pending {
+        let matches = matches!(
+            hashes.get(&item.oid),
+            Some(Some((size, sha256))) if *size == item.digest.size && sha256 == &item.digest.sha256
+        );
+        if !matches {
+            apply_final_change(&item.path, Some(item.digest), changed, manifest, blocked);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_untracked(
     root: &std::path::Path,
     path: &str,
     head_files: &BTreeMap<String, HeadFile>,
     unsupported_head_paths: &BTreeSet<String>,
-    config_overrides: &[OsString],
+    _config_overrides: &[OsString],
     untracked: &mut BTreeSet<String>,
     changed: &mut BTreeSet<String>,
     manifest: &mut ScanManifest,
     blocked: &mut BTreeSet<String>,
-    deadline: Instant,
+    pending_compare: &mut Vec<PendingCompare>,
 ) -> Result<()> {
     match exclusion_for(path) {
         Some((ExclusionReason::NavoArtifact, _))
@@ -407,28 +463,15 @@ fn process_untracked(
         return Ok(());
     };
     untracked.insert(path.to_owned());
-    let final_state = match head_files.get(path) {
+    match head_files.get(path) {
         Some(head_file) if digest.size == head_file.size => {
-            let blob = git_ops::read_blob_with(
-                root,
-                &head_file.oid,
-                head_file.size as usize,
-                config_overrides,
-                deadline,
-            )
-            .with_context(|| format!("Cannot read HEAD content for {path}"))?;
-            let matches = blob.len() as u64 == head_file.size && sha256_hex(&blob) == digest.sha256;
-            if matches {
-                None
-            } else {
-                Some(Some(digest))
-            }
+            pending_compare.push(PendingCompare {
+                path: path.to_owned(),
+                digest,
+                oid: head_file.oid.clone(),
+            });
         }
-        Some(_) => Some(Some(digest)),
-        None => Some(Some(digest)),
-    };
-    if let Some(state) = final_state {
-        apply_final_change(path, state, changed, manifest, blocked);
+        _ => apply_final_change(path, Some(digest), changed, manifest, blocked),
     }
     Ok(())
 }
@@ -503,7 +546,7 @@ fn validate_final_files(files: &BTreeMap<String, u64>) -> Result<u64> {
     Ok(total)
 }
 
-fn reject_case_collisions<'a, I>(paths: I, blocked: &mut BTreeSet<String>)
+pub(super) fn reject_case_collisions<'a, I>(paths: I, blocked: &mut BTreeSet<String>)
 where
     I: IntoIterator<Item = &'a String>,
 {
@@ -524,7 +567,10 @@ where
     }
 }
 
-fn reject_file_directory_conflicts(files: &BTreeMap<String, u64>, blocked: &mut BTreeSet<String>) {
+pub(super) fn reject_file_directory_conflicts(
+    files: &BTreeMap<String, u64>,
+    blocked: &mut BTreeSet<String>,
+) {
     for path in files.keys() {
         let parts: Vec<&str> = path.split('/').collect();
         let mut prefix = String::new();
@@ -583,6 +629,38 @@ fn snapshot_fingerprint(
 fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
+}
+
+/// Digest of the verified worktree content that ignores staging bookkeeping.
+///
+/// The digest covers the baseline commit, every final changed file digest or
+/// deletion, and the blocker list. Moving the same changes between the
+/// worktree and the index does not change it, while any content edit, new
+/// untracked draft or new blocker does.
+pub(super) fn worktree_content_hash(scan: &ScanResult) -> String {
+    let mut hasher = Sha256::new();
+    hash_bytes(&mut hasher, b"navo-local-worktree-content-v1");
+    hash_bytes(&mut hasher, scan.info.head.as_bytes());
+    hash_bytes(
+        &mut hasher,
+        &(scan.manifest.files.len() as u64).to_le_bytes(),
+    );
+    for (path, state) in &scan.manifest.files {
+        hash_bytes(&mut hasher, path.as_bytes());
+        match state {
+            None => hash_bytes(&mut hasher, &[0]),
+            Some(digest) => {
+                hash_bytes(&mut hasher, &[1]);
+                hash_bytes(&mut hasher, &digest.size.to_le_bytes());
+                hash_bytes(&mut hasher, digest.sha256.as_bytes());
+            }
+        }
+    }
+    hash_bytes(&mut hasher, &(scan.info.blocked.len() as u64).to_le_bytes());
+    for entry in &scan.info.blocked {
+        hash_bytes(&mut hasher, entry.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 fn parse_status_records(bytes: &[u8]) -> Result<Vec<StatusRecord>> {
